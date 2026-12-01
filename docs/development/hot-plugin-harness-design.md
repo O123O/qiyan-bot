@@ -1,6 +1,6 @@
 # Design: Hot Plugin Harness (providers + chat apps) and the self-change loop
 
-Status: draft (revision 6: goal custody added)
+Status: draft (revision 5, review complete)
 
 Goal: one extension point that both worker providers (Codex, Claude, Cursor) and chat apps
 (Telegram, Slack, WeChat) register through, where a plugin's code can be replaced in a running QiYan
@@ -117,8 +117,8 @@ is the **Codex** path; a Claude goal has no self-terminating budget.
 So the swap rule narrows to what is provable:
 
 > A provider plugin is swappable only for sessions with **no in-flight turn, no background tasks, and no
-> installed goal**. An endpoint holding a goal-driven session is restart-only until the goal is cleared —
-> by the owner, or by QiYan under **goal custody** (§2.1), which is opt-in.
+> installed goal**. An endpoint holding a goal-driven session is restart-only until the owner clears the
+> goal.
 
 `quiesce()` is therefore a two-clause primitive the host *can* implement: (i) refuse further `send`, and
 (ii) answer "quiesced, N sessions, all empty, none goal-driven", with a per-session `goalDriven` flag so
@@ -129,43 +129,6 @@ that will never arrive. Even this does not exist today: `ClaudeHost` offers only
 the machinery is mostly there — `isEvictable()` is already `activity() === "idle"` (`session.ts:289`) and
 `evictIdle` already closes idle sessions in production without losing work. Building `quiesce` is P3 work
 and is the thing that proves the drain contract.
-
-### 2.1 Goal custody (opt-in): making a goal-driven endpoint swappable
-
-The loop cannot be paused, but it can be **ended and restored**, and `confirmGoal` makes each step
-provable: it polls the session's own transcript until it agrees and returns applied-or-pending rather
-than assuming (`claude-runtime.ts:1056-1074`).
-
-```
-1. read the objective from the transcript (readNativeGoal)
-2. WRITE THE CUSTODY ROW (durable) -- objective, thread, endpoint, swap id
-3. send `/goal clear`; confirmGoal until it agrees      -> the Stop hook stops firing
-4. quiesce + swap, exactly as for a goal-free session
-5. send `/goal <objective>`; confirmGoal until it agrees
-6. delete the custody row
-```
-
-Rules, each covering a crash window:
-
-- **The row is written before the clear, deleted after the confirmed reinstall.** QiYan stores no goal
-  today by design; between steps 3 and 5 it holds the only copy, so a crash there would silently cost the
-  worker its goal. The row is what makes that recoverable, and it is the one piece of new owned state this
-  feature adds.
-- **Startup recovery reads the row before reinstalling.** If the session already carries that objective,
-  the row is deleted without sending anything — otherwise recovery would queue a second `/goal` and spend
-  a turn restating a goal that is already installed.
-- **Never overwrite the owner.** If recovery finds a *different* goal installed, QiYan leaves it alone,
-  drops the custody row, and warns. The owner's intent outranks a swap's bookkeeping.
-- **Opt-in, never ambient.** Custody mutates the owner's session: it costs two extra turns (the clear and
-  the reinstall, each an ordinary queued message) and writes two markers into their transcript. It runs
-  only when the owner asked for the swap or enabled it in config — never as a side effect of QiYan
-  deciding to update itself.
-- **Progress is not restored.** Reinstalling starts a fresh goal marker; the SDK surfaces no iteration or
-  token progress anyway (`claude-runtime.ts:558-562`), and the work itself is in the transcript, so the
-  objective resumes with context but not with a counter.
-- **Step 3 is bounded by one turn, not by the goal.** The clear applies the next time the session runs,
-  which for a goal-driven session is imminent — but that turn may be long, and the swap reports
-  `drain_deferred(goal_clear_pending)` while it waits rather than appearing stuck.
 
 **Order matters: gate first, host second.** Core has a window where a turn is starting and the host does
 not yet hold it — `abandonStartingTurn` exists for exactly that state (`claude-runtime.ts:1025-1030`),
@@ -312,7 +275,7 @@ Rules:
 | Hot-swappable | Condition | Restart-required core |
 | --- | --- | --- |
 | Codex adapter | none — the app-server survives; this is the existing reconnect path | dispatcher, conversation/delivery stores, schema |
-| Claude, Cursor | a quiesce window: no in-flight turn, no background tasks, and no installed goal — or goal custody (§2.1) if the owner opted in | the plugin harness and swap path itself |
+| Claude, Cursor | a quiesce window: no in-flight turn, no background tasks, **no installed goal** | the plugin harness and swap path itself |
 | chat plugins | drain + `recoverAfterSwap` + `reconcileUncertain` (§5 rule 5), not idleness | config schema, assistant runtime |
 
 **The harness never swaps itself.** A core change is staged and waits for a guarded restart in a window
@@ -334,9 +297,7 @@ to main.
 5. **Self-review** — one reviewer subagent on the aggregate diff, findings fixed, re-reviewed until
    clean. Same reviewer throughout; no gate beyond this loop.
 6. **Canary swap on a dedicated endpoint with no user work on it.** Precondition: the target endpoint has
-   **no busy worker and no installed goal** (§2) — a goal-driven endpoint defers the swap immediately, so
-   selecting one would silently disable this gate rather than run it. The canary never uses goal custody:
-   the loop must not mutate a session's goal to validate its own change. The exercise must produce
+   no busy worker (a swap interrupts nothing only if nothing is running — §2). The exercise must produce
    three named artifacts, so "validated" has something to check: a turn id, a steer ack, and a cancel
    terminal event. Any failure rolls back to the previous digest.
 7. **Merge** — the loop opens a PR and **never merges it itself**; merge requires CI `npm run check`
@@ -374,9 +335,7 @@ the existing auth-warning path.
   falsified revision 1's invariant. Proving the drain against new Cursor code only would prove nothing.
   P3's value is **proving the contract Cursor inherits**, not making Claude swaps routine: if the
   measurement in §10 shows goals are common, Claude swaps are rare-but-possible and this phase should be
-  judged on the contract, not on swap frequency. P3 also builds **goal custody** (§2.1) — the custody row,
-  its startup recovery, and the opt-in — which is what converts "goal-driven endpoints are restart-only"
-  into "swappable if the owner lets QiYan borrow the goal".
+  judged on the contract, not on swap frequency.
 - **P4 — Cursor as a plugin**, once the drain contract is proven.
 - **P5 — chat plugins.** Telegram first (already a `ChatApp`), then Slack and WeChat. Named now rather
   than discovered: an out-of-process chat plugin cannot keep today's inbound exactly-once, because
@@ -408,6 +367,26 @@ lifecycle. Registering it through the registry is enough.
   `:187-193` is sound.)
 - **Open:** the per-adapter `DeliveryWorker` pause (§5 rule 5) needs a test that kills a plugin
   mid-send and proves neither a drop nor a duplicate results.
+- **Rejected, kept on the record: "goal custody"** — QiYan reads the objective, takes durable custody,
+  sends `/goal clear`, swaps, then reinstalls. Reviewed and cut, because three things the code
+  contradicts or cannot establish:
+  1. **The objective cannot be recovered faithfully.** `claudeNativeGoal` parses the CLI's echo with
+     `/Goal set:\s*([^<\n]+)/u` (`src/sessions/claude-thread.ts:329-343`), so a multi-line objective —
+     the normal shape — truncates at its first newline. Custody would clear the owner's real goal and
+     reinstall its first line, and `T → T` is stable afterwards, so nothing would ever detect the loss.
+  2. **The clear needs a gap the goal removes.** `/goal clear` is delivered as ordinary text via
+     `turnStart`, and a send arriving mid-turn is absorbed into the running turn
+     (`src/claude-host/session.ts:453-470`); a goal-driven session auto-continues, so there is no gap for
+     it to land in. Whether a folded slash command still executes is CLI-internal.
+  3. **Whether a confirmed clear stops the hook is unknowable from here.** QiYan installs no hooks —
+     `settingSources` is deliberately omitted (`src/claude-host/sdk-query.ts:46-47`) — so the loop is the
+     CLI's own, observed and never controlled (`claude-runtime.ts:1360`).
+
+  Entry condition if it is ever revisited: a spike answering (a) can a mid-turn `/goal clear` be confirmed
+  to stop continuation, and (b) can the objective be captured verbatim — with custody storing the verbatim
+  objective from `set_goal` (`production-app.ts:6199`) and **refusing** whenever it has no verbatim record.
+  Also unresolved: `confirmGoal` gives up after `GOAL_CONFIRM_MS` (15s, `claude-runtime.ts:98`) and returns
+  false rather than throwing, so the "wait for the clear" path needs its own outer bound and an expiry rule.
 - **Open:** how often endpoints are goal-free in practice. If goal-driven sessions are the norm, the
   provider hot path is narrow enough that Codex-style reconnect and scheduled restarts carry most of the
   value — worth measuring before P3 rather than after.
