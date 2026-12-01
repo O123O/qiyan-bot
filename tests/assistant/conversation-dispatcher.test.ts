@@ -541,9 +541,12 @@ test("startup recovery retries a terminal attempt until authoritative history is
 
   await recoveredDispatcher.recover();
   await waitFor(() => recovered.length === 1);
+  // Stopped BEFORE the count is read. With `retryMs: 0` the loop is free to take another read
+  // between the wait resolving and the assertion running, which made the exact count a race the
+  // suite lost under load.
+  await recoveredDispatcher.stop();
   assert.equal(recoveryRunner.historyReads, 3);
   assert.equal(recovered[0]?.id, "terminal");
-  await recoveredDispatcher.stop();
 });
 
 test("native recovery preserves its exact failure until authoritative evidence replaces it", async () => {
