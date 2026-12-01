@@ -31,14 +31,31 @@ test("a send that began and never returned is unresolved", () => {
 // Unresolved forever would leave the row spinning in the ready queue at 1Hz against a database
 // on NFS. The bound takes the same choice QiYan already makes for an adapter with no reconcile —
 // re-send — but as a last resort rather than a first move.
-test("an unresolvable send stops being asked forever and falls back to re-sending", () => {
+//
+// `resend_unproven`, never `resume_safe`: the latter means PROVEN not sent, and the worker
+// answers it by putting the row back to `prepared`, where the `[recovery retry]` envelope no
+// longer applies. The owner would then get a second copy with no way to tell it from the first.
+test("an unresolvable send gives up as unproven, so the re-send stays marked", () => {
   const store = new OutboundAttemptStore(createTestDatabase());
   store.begin("telegram", "d1");
 
   assert.deepEqual(store.reconcile("telegram", "d1", 2), { outcome: "unresolved" });
   assert.deepEqual(store.reconcile("telegram", "d1", 2), { outcome: "unresolved" });
-  assert.deepEqual(store.reconcile("telegram", "d1", 2), { outcome: "resume_safe" },
-    "a visible duplicate beats a silent drop for a mandatory message to the owner");
+  assert.deepEqual(store.reconcile("telegram", "d1", 2), { outcome: "resend_unproven" },
+    "a visible duplicate beats a silent drop — but only while it stays visible");
+});
+
+// The bound is per attempt, not per row. Spent once and never reset, a second ambiguous failure
+// would be given up on its first read with no reconcile attempted at all.
+test("a fresh attempt gets a fresh bound", () => {
+  const store = new OutboundAttemptStore(createTestDatabase());
+  store.begin("telegram", "d1");
+  store.reconcile("telegram", "d1", 1);
+  assert.deepEqual(store.reconcile("telegram", "d1", 1), { outcome: "resend_unproven" });
+
+  store.begin("telegram", "d1");
+
+  assert.deepEqual(store.reconcile("telegram", "d1", 1), { outcome: "unresolved" });
 });
 
 test("adapters do not read each other's ledgers", () => {

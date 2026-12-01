@@ -69,7 +69,15 @@ export class DeliveryWorker {
         await this.notify(this.store.get(id)!);
         return;
       }
-      throw new AppError("DELIVERY_UNCERTAIN", `delivery ${id} may already have been sent`);
+      // Deliberately NOT resumeUncertain: leaving the row `uncertain` is what keeps the
+      // `[recovery retry]` envelope on it below. An adapter that has given up proving whether
+      // its send landed is asking for a possible duplicate to be sent, and the owner is owed
+      // the marking that says so.
+      if (resolution.outcome !== "resend_unproven") {
+        throw new AppError("DELIVERY_UNCERTAIN", `delivery ${id} may already have been sent`);
+      }
+      // `resend_unproven` falls through to the send path with the row STILL `uncertain`, which
+      // is what puts the recovery envelope on it.
     }
     if (delivery.state === "uncertain" && !delivery.mandatory) {
       this.store.abandonUncertain(id);
@@ -83,11 +91,14 @@ export class DeliveryWorker {
         ? await this.sendAttachment(adapter, delivery, body)
         : await adapter.sendMessage(delivery.binding.destination, body, delivery.binding.reply, { deliveryId: delivery.id });
       this.store.confirm(id, receipt);
+      // Confirmed is terminal, so whatever the adapter was keeping to answer a reconcile with
+      // has nothing left to answer.
+      adapter.forgetDelivery?.(id);
       await this.notify(this.store.get(id)!);
     } catch (error) {
       const safeToRetry = adapter.isSafeToRetry?.(error) ?? isRateLimitError(error);
       if (safeToRetry) this.store.markPrepared(id);
-      else if (isDeterministicDeliveryError(error)) this.store.fail(id);
+      else if (isDeterministicDeliveryError(error)) { this.store.fail(id); adapter.forgetDelivery?.(id); }
       else this.store.markUncertain(id);
       if (!delivery.mandatory && !safeToRetry && !adapter.reconcileUncertain) {
         this.store.abandonUncertain(id);

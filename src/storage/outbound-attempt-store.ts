@@ -24,7 +24,12 @@ export class OutboundAttemptStore {
     const at = this.now();
     this.db.prepare(`INSERT INTO outbound_attempts (adapter_id, delivery_id, state, created_at, updated_at)
       VALUES (?, ?, 'began', ?, ?)
-      ON CONFLICT(adapter_id, delivery_id) DO UPDATE SET state = 'began', updated_at = excluded.updated_at`)
+      ON CONFLICT(adapter_id, delivery_id) DO UPDATE SET
+        state = 'began', updated_at = excluded.updated_at,
+        -- Reset, or the bound is spent for the life of the row rather than per attempt: after
+        -- one give-up and re-send, a second ambiguous failure would be given up on its FIRST
+        -- read, with no reconcile attempted at all.
+        unresolved_reads = 0`)
       .run(adapterId, deliveryId, at, at);
   }
 
@@ -53,6 +58,13 @@ export class OutboundAttemptStore {
   // with the worker's `[recovery retry]` envelope — because for a mandatory message to the owner
   // a visible duplicate is less harmful than a silent drop. The difference is that it is now the
   // last resort rather than the first move.
+  //
+  // `resend_unproven`, NOT `resume_safe`. They look interchangeable and are not: `resume_safe`
+  // means the send is PROVEN not to have happened, which is what WeChat returns it for, and the
+  // worker answers it by putting the row back to `prepared` — where the recovery envelope no
+  // longer applies. Returning it here would re-send an unproven duplicate with a plain body, so
+  // the owner would have no way to tell the second copy from the first. That is the one shape
+  // the "a duplicate beats a drop" trade cannot be defended in.
   reconcile(adapterId: string, deliveryId: string, maxUnresolved = 3): UncertainDeliveryResolution {
     const row = this.db.prepare("SELECT state, receipt_json FROM outbound_attempts WHERE adapter_id = ? AND delivery_id = ?")
       .get(adapterId, deliveryId) as { state: string; receipt_json: string | null } | undefined;
@@ -60,7 +72,7 @@ export class OutboundAttemptStore {
     if (row.state === "succeeded") {
       return { outcome: "confirmed", receipt: row.receipt_json ? JSON.parse(row.receipt_json) as JsonValue : null };
     }
-    if (this.countUnresolved(adapterId, deliveryId) > maxUnresolved) return { outcome: "resume_safe" };
+    if (this.countUnresolved(adapterId, deliveryId) > maxUnresolved) return { outcome: "resend_unproven" };
     return { outcome: "unresolved" };
   }
 }

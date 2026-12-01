@@ -13,7 +13,14 @@ export interface ChatHistoryProvider {
 
 export type UncertainDeliveryResolution =
   | { outcome: "confirmed"; receipt: JsonValue }
+  // PROVEN not sent. The row goes back to `prepared` and is sent as itself, with no recovery
+  // marking, because there is nothing for the reader to reconcile with.
   | { outcome: "resume_safe" }
+  // Not proven either way, and the adapter has given up proving it. The row stays `uncertain`,
+  // so the worker's `[recovery retry]` envelope still goes on it: the owner may be about to
+  // receive a second copy of something, and an unlabelled duplicate is the one shape that trade
+  // cannot be defended in.
+  | { outcome: "resend_unproven" }
   | { outcome: "unresolved" };
 
 export interface UncertainDeliveryContext {
@@ -25,6 +32,10 @@ export interface UncertainDeliveryContext {
 
 export interface ChatDeliveryAdapter {
   readonly id: string;
+  // Told that a delivery has reached a terminal state and will never be reconciled again, so an
+  // adapter keeping its own record of it can drop that record. Without it, an adapter's ledger
+  // grows for the life of the database on the outbound path of every message.
+  forgetDelivery?(deliveryId: string): void;
   reconcileUncertain?(delivery: UncertainDeliveryContext): Promise<UncertainDeliveryResolution>;
   sendMessage(destination: JsonValue, body: string, reply?: JsonValue, options?: { deliveryId: string }): Promise<JsonValue>;
   sendDocument?(destination: JsonValue, file: {

@@ -294,13 +294,84 @@ test("telegram is swappable only when it has a ledger to reconcile from", async 
   assert.equal(registry.swappable("telegram"), true);
   assert.equal(new ChatAdapterRegistry([{ delivery: new TelegramDeliveryAdapter(api) }]).swappable("telegram"), false);
 
-  // A row the adapter actually sent reconciles as confirmed rather than being sent a second time.
-  const worker = new DeliveryWorker(store, registry);
+  // A send the adapter completed reconciles as confirmed rather than being sent a second time.
+  // Asserted against the adapter directly, because the worker forgets the ledger entry as soon
+  // as the delivery reaches a terminal state — the window this answers in is the one where the
+  // send landed and the row did not reach `confirmed`.
+  void store;
+  await ledgered.sendMessage({ chatId: "owner" }, "hello", undefined, { deliveryId: "d1" });
+  assert.deepEqual(attempts.reconcile("telegram", "d1"), { outcome: "confirmed", receipt: { messageId: 11 } });
+});
+
+// The duplicate this project has already lived through once, in its worst shape: a second copy
+// of an owner message with nothing to mark it as one. An adapter that gives up proving whether
+// its send landed must leave the row `uncertain`, because that is what puts the envelope on it.
+test("a re-send the adapter could not prove is marked as a recovery retry", async () => {
+  const store = new DeliveryStore(createTestDatabase());
+  const sent: string[] = [];
+  const adapter: ChatDeliveryAdapter = {
+    id: "telegram",
+    async reconcileUncertain() { return { outcome: "resend_unproven" }; },
+    async sendMessage(_destination, body) { sent.push(body); return { messageId: 1 }; },
+  };
+  const worker = new DeliveryWorker(store, new ChatAdapterRegistry([{ delivery: adapter }]));
+  store.prepare({
+    id: "d1", kind: "chat", mandatory: true, body: "the answer is 42",
+    binding: { adapterId: "telegram", conversationKey: "owner", destination: { chatId: "owner" } },
+  });
+  store.markDispatched("d1");
+  store.markUncertain("d1");
+
+  await worker.processOne("d1");
+
+  assert.deepEqual(sent, ["[recovery retry d1] the answer is 42"]);
+  assert.equal(store.get("d1")?.state, "confirmed");
+});
+
+// And the contrast that gives the distinction its meaning: proven-not-sent goes out as itself,
+// because there is nothing for the reader to reconcile it with.
+test("a re-send the adapter proved never happened goes out unmarked", async () => {
+  const store = new DeliveryStore(createTestDatabase());
+  const sent: string[] = [];
+  const adapter: ChatDeliveryAdapter = {
+    id: "telegram",
+    async reconcileUncertain() { return { outcome: "resume_safe" }; },
+    async sendMessage(_destination, body) { sent.push(body); return { messageId: 1 }; },
+  };
+  const worker = new DeliveryWorker(store, new ChatAdapterRegistry([{ delivery: adapter }]));
+  store.prepare({
+    id: "d2", kind: "chat", mandatory: true, body: "the answer is 42",
+    binding: { adapterId: "telegram", conversationKey: "owner", destination: { chatId: "owner" } },
+  });
+  store.markDispatched("d2");
+  store.markUncertain("d2");
+
+  await worker.processOne("d2");
+  await worker.processOne("d2");
+
+  assert.deepEqual(sent, ["the answer is 42"]);
+});
+
+// An adapter's own ledger is on the outbound path of every message, so a row that is never
+// removed is a table that grows for the life of the database — on storage this project already
+// has lock-contention history with.
+test("a terminal delivery is forgotten by the adapter that was tracking it", async () => {
+  const db = createTestDatabase();
+  const store = new DeliveryStore(db);
+  const attempts = new OutboundAttemptStore(db);
+  const adapter = new TelegramDeliveryAdapter({
+    async sendMessage() { return { message_id: 5 }; },
+    async sendDocument() { return { message_id: 6 }; },
+  }, attempts);
+  const worker = new DeliveryWorker(store, new ChatAdapterRegistry([{ delivery: adapter }]));
   store.prepare({
     id: "d1", kind: "chat", mandatory: true, body: "hello",
     binding: { adapterId: "telegram", conversationKey: "owner", destination: { chatId: "owner" } },
   });
+
   await worker.processOne("d1");
+
   assert.equal(store.get("d1")?.state, "confirmed");
-  assert.deepEqual(attempts.reconcile("telegram", "d1"), { outcome: "confirmed", receipt: { messageId: 11 } });
+  assert.deepEqual(attempts.reconcile("telegram", "d1"), { outcome: "resume_safe" },
+    "the ledger no longer holds it, which is what an empty ledger reads as");
 });

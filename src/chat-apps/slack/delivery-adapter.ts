@@ -28,6 +28,10 @@ export class SlackDeliveryAdapter implements ChatDeliveryAdapter {
 
   reconcileUncertain?: (delivery: UncertainDeliveryContext) => Promise<UncertainDeliveryResolution>;
 
+  forgetDelivery(deliveryId: string): void {
+    this.attempts?.forget(this.id, deliveryId);
+  }
+
   // Recorded around the call, never after it.
   private async record(deliveryId: string, send: () => Promise<JsonValue>): Promise<JsonValue> {
     if (!this.attempts) return await send();

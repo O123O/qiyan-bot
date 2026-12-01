@@ -26,6 +26,10 @@ export class TelegramDeliveryAdapter implements ChatDeliveryAdapter {
       attempts.reconcile(this.id, delivery.id);
   }
 
+  forgetDelivery(deliveryId: string): void {
+    this.attempts?.forget(this.id, deliveryId);
+  }
+
   // Present only when the adapter was given a ledger to answer from.
   reconcileUncertain?: (delivery: UncertainDeliveryContext) => Promise<UncertainDeliveryResolution>;
 

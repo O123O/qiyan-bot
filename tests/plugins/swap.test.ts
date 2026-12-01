@@ -34,7 +34,8 @@ test("a successful swap serves the new build and retires the old one in order", 
   const result = await runPluginSwap({ unit: "box-a", digest: DIGEST, retiredDigest: OLD_DIGEST, ports: p, drainTimeoutMs: 1_000 });
 
   assert.equal(result.outcome, "serving");
-  assert.deepEqual(log, [`start:${DIGEST}`, "closeAdmission", "drain", "promote", "retire"]);
+  assert.deepEqual(log, [`start:${DIGEST}`, "closeAdmission", "drain", "promote", "reopenAdmission", "retire"],
+    "a swap that closed admission to drain the old build must reopen it for the new one");
   assert.deepEqual(result.transitions.map((transition) => transition.to),
     ["staged", "started", "attested", "draining", "serving", "retired"]);
   if (result.outcome !== "serving") return;
@@ -141,6 +142,18 @@ test("a retire that fails still reports the new build as serving", async () => {
 
   assert.equal(result.outcome, "serving");
   assert.equal(reasons.includes("retire_failed"), true, "reported, not silent");
+});
+
+// The silent failure this ordering exists to prevent: a healthy new build serving a unit that
+// can never be handed any work, because the gate closed to drain its predecessor stayed closed.
+test("a successful swap that cannot reopen admission is reported as failed, not as serving", async () => {
+  const { ports: p } = ports({ reopenAdmission: () => { throw new Error("gate is wedged"); } });
+  const result = await runPluginSwap({ unit: "box-a", digest: DIGEST, ports: p, drainTimeoutMs: 1_000 });
+
+  assert.equal(result.outcome, "failed");
+  if (result.outcome !== "failed") return;
+  assert.equal(result.reason, "admission_stuck");
+  assert.match(result.detail, /serving but accepts no work/u);
 });
 
 test("a lost plugin is recovered by starting the previous digest, not by undoing anything", async () => {

@@ -144,6 +144,20 @@ export async function runPluginSwap<Handle>(options: SwapOptions<Handle>): Promi
   }
   move("serving");
 
+  // Reopened here, not left to `promote`. Promoting installs the new build; it does not reopen
+  // the gate that was closed to drain the old one, and the two are not the same act. Without
+  // this a SUCCESSFUL swap left the unit serving a healthy new build that could never be given
+  // any work: a chat adapter whose rows are all filtered out as paused, delivering nothing and
+  // not even spinning its retry timer, or an endpoint whose gate answers ENDPOINT_UNAVAILABLE to
+  // every send. Both silent.
+  if (!await reopen(options.ports)) {
+    // The new build IS serving, so this is not a failure to swap — it is a unit that now
+    // accepts nothing, which an operator has to be told about in the loudest terms available.
+    // Reported as failed rather than serving for that reason alone.
+    return failed("admission_stuck",
+      `${options.unit} promoted ${options.digest} and could not reopen admission; it is serving but accepts no work`);
+  }
+
   // Retiring is the one step whose failure cannot un-happen: the new build is already serving.
   // A stuck old build is reported, never rolled back over a healthy new one.
   try {
