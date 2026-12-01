@@ -5,6 +5,7 @@ import type { CanonicalChatSource } from "../../core/types.ts";
 import { TelegramPoller } from "./poller.ts";
 import { createTelegramTransports, type TelegramTransports } from "./transport.ts";
 import { TelegramDeliveryAdapter } from "./delivery-adapter.ts";
+import { OutboundAttemptStore } from "../../storage/outbound-attempt-store.ts";
 import type { OperationalEventSink } from "../../core/operational-log.ts";
 
 interface TelegramChatAdapterDependencies {
@@ -32,7 +33,11 @@ export class TelegramChatAdapter implements ChatAdapter {
     dependencies: TelegramChatAdapterDependencies = {},
   ) {
     this.transports = (dependencies.createTransports ?? createTelegramTransports)(options.token);
-    this.delivery = new TelegramDeliveryAdapter(this.transports.delivery);
+    // The ledger is what gives this adapter a `reconcileUncertain`, and so what makes it
+    // swappable rather than permanently pinned (design §5 rule 5). Telegram's Bot API offers no
+    // idempotency key and no way for a bot to look up what it sent, so our own record is the
+    // only evidence there will ever be.
+    this.delivery = new TelegramDeliveryAdapter(this.transports.delivery, new OutboundAttemptStore(db));
     this.poller = new TelegramPoller(db, this.transports.polling, attachments, {
       ownerId: options.ownerId,
       maxMessageBytes: options.maxMessageBytes,

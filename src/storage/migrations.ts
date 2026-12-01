@@ -910,4 +910,22 @@ export const migrations: readonly Migration[] = [
   // per-adapter recovery is a full scan of a table on NFS-latency-sensitive storage -- on a path
   // that runs while the adapter is closed to new work.
   `CREATE INDEX IF NOT EXISTS deliveries_adapter_state_idx ON deliveries(adapter_id, state);`,
+  // What an adapter did with a delivery, recorded by the adapter itself around its own transport
+  // call. This is what lets an adapter answer `reconcileUncertain` on a transport that offers no
+  // idempotency key and no lookup by delivery id -- Telegram has neither -- without assuming
+  // anything about the remote API.
+  //
+  // `began` is written and COMMITTED before the call. A record written afterwards would make a
+  // death between the call and the record look identical to a send that never started, and the
+  // reconcile would then resume it: one message delivered twice.
+  `CREATE TABLE IF NOT EXISTS outbound_attempts (
+      adapter_id TEXT NOT NULL,
+      delivery_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('began', 'succeeded')),
+      receipt_json TEXT,
+      unresolved_reads INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (adapter_id, delivery_id)
+    );`,
 ];

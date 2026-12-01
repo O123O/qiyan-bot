@@ -6,6 +6,8 @@ import { ChatAdapterRegistry } from "../../src/chat-apps/shared/adapter-registry
 import { DeliveryWorker } from "../../src/chat-apps/shared/delivery-worker.ts";
 import { createTestDatabase } from "../../src/storage/database.ts";
 import { DeliveryStore } from "../../src/storage/delivery-store.ts";
+import { OutboundAttemptStore } from "../../src/storage/outbound-attempt-store.ts";
+import { TelegramDeliveryAdapter } from "../../src/chat-apps/telegram/delivery-adapter.ts";
 
 class FakeAdapter implements ChatDeliveryAdapter {
   readonly sent: Array<{ destination: JsonValue; body: string; deliveryId?: string }> = [];
@@ -271,4 +273,34 @@ test("the delivery worker is woken by the queue and runs no timer while idle", a
   assert.equal(reads, settled, "no polling once the queue is empty");
   assert.ok(readsWhileIdle <= 2, `an idle start reads at most once, got ${readsWhileIdle}`);
   await worker.stop();
+});
+
+// A Telegram adapter with a ledger gains reconcileUncertain, which is what makes it swappable at
+// all (design §5 rule 5). Without one it has none, and the swap machinery refuses to retire it.
+test("telegram is swappable only when it has a ledger to reconcile from", async () => {
+  const db = createTestDatabase();
+  const attempts = new OutboundAttemptStore(db);
+  const api = {
+    async sendMessage() { return { message_id: 11 }; },
+    async sendDocument() { return { message_id: 12 }; },
+  };
+
+  assert.equal(new TelegramDeliveryAdapter(api).reconcileUncertain, undefined);
+  const ledgered = new TelegramDeliveryAdapter(api, attempts);
+  assert.notEqual(ledgered.reconcileUncertain, undefined);
+
+  const store = new DeliveryStore(db);
+  const registry = new ChatAdapterRegistry([{ delivery: ledgered }]);
+  assert.equal(registry.swappable("telegram"), true);
+  assert.equal(new ChatAdapterRegistry([{ delivery: new TelegramDeliveryAdapter(api) }]).swappable("telegram"), false);
+
+  // A row the adapter actually sent reconciles as confirmed rather than being sent a second time.
+  const worker = new DeliveryWorker(store, registry);
+  store.prepare({
+    id: "d1", kind: "chat", mandatory: true, body: "hello",
+    binding: { adapterId: "telegram", conversationKey: "owner", destination: { chatId: "owner" } },
+  });
+  await worker.processOne("d1");
+  assert.equal(store.get("d1")?.state, "confirmed");
+  assert.deepEqual(attempts.reconcile("telegram", "d1"), { outcome: "confirmed", receipt: { messageId: 11 } });
 });

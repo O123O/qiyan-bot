@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { JsonValue } from "../shared/binding.ts";
-import type { ChatDeliveryAdapter } from "../shared/contracts.ts";
+import type { ChatDeliveryAdapter, UncertainDeliveryContext, UncertainDeliveryResolution } from "../shared/contracts.ts";
+import type { OutboundAttemptStore } from "../../storage/outbound-attempt-store.ts";
 import { SlackApiError, type SlackBotClient } from "./clients.ts";
 
 interface SlackDestination {
@@ -13,7 +14,28 @@ export class SlackDeliveryAdapter implements ChatDeliveryAdapter {
   readonly id = "slack";
   private teamId: string | undefined;
 
-  constructor(private readonly client: SlackBotClient) {}
+  // Same ledger as Telegram's, for a different reason. Slack DOES stamp each send with a
+  // deterministic `client_msg_id` derived from the delivery id, so a server-side reconcile via
+  // conversations.history looks possible — but whether Slack echoes that field back on a bot's
+  // own message is not something this project will assert without having watched it happen. The
+  // ledger needs no such assumption, so it is what ships; the lookup stays available as a strict
+  // improvement once someone can confirm it against a live workspace.
+  constructor(private readonly client: SlackBotClient, private readonly attempts?: OutboundAttemptStore) {
+    if (!attempts) return;
+    this.reconcileUncertain = async (delivery: UncertainDeliveryContext): Promise<UncertainDeliveryResolution> =>
+      attempts.reconcile(this.id, delivery.id);
+  }
+
+  reconcileUncertain?: (delivery: UncertainDeliveryContext) => Promise<UncertainDeliveryResolution>;
+
+  // Recorded around the call, never after it.
+  private async record(deliveryId: string, send: () => Promise<JsonValue>): Promise<JsonValue> {
+    if (!this.attempts) return await send();
+    this.attempts.begin(this.id, deliveryId);
+    const receipt = await send();
+    this.attempts.succeed(this.id, deliveryId, receipt);
+    return receipt;
+  }
 
   bindWorkspace(teamId: string): void {
     if (this.teamId === undefined) {
@@ -31,16 +53,18 @@ export class SlackDeliveryAdapter implements ChatDeliveryAdapter {
   ): Promise<JsonValue> {
     const target = this.destination(destination);
     if (!options?.deliveryId) throw new TypeError("Slack delivery requires a delivery ID");
-    const result = await this.client.postMessage({
-      channel: target.channelId,
-      text: body,
-      ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
-      client_msg_id: slackClientMessageId(options.deliveryId),
+    return await this.record(options.deliveryId, async () => {
+      const result = await this.client.postMessage({
+        channel: target.channelId,
+        text: body,
+        ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+        client_msg_id: slackClientMessageId(options.deliveryId!),
+      });
+      const messageTs = stringField(result, "ts");
+      const channelId = stringField(result, "channel") ?? target.channelId;
+      if (!messageTs) throw new SlackApiError("Slack chat.postMessage returned no message identity", undefined, undefined, false, false);
+      return { channelId, messageTs };
     });
-    const messageTs = stringField(result, "ts");
-    const channelId = stringField(result, "channel") ?? target.channelId;
-    if (!messageTs) throw new SlackApiError("Slack chat.postMessage returned no message identity", undefined, undefined, false, false);
-    return { channelId, messageTs };
   }
 
   async sendDocument(destination: JsonValue, file: {

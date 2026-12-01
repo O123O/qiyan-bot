@@ -467,3 +467,75 @@ lifecycle. Registering it through the registry is enough.
   removed on the strength of this: `goalNeedsRestartResume`, `resumeGoalDrivenClaudeWorker` and the
   `drain_deferred(goal_driven)` rule all stay, because "not in use at present" is a fact about today's
   usage, not about the code. Entry condition for the spike: a Claude worker is run under `/goal`.
+
+## 11. What is built, and what is not
+
+Written after P1–P6 were implemented, because a design that does not say which of it exists is a
+document someone will act on as though all of it does.
+
+### Built and test-pinned
+
+- **P1 — the provider registry.** `src/endpoints/provider-registry.ts`. The ~12 provider branches
+  above the endpoint layer are capability questions. An endpoint's provider is pinned at
+  activation, so editing or removing a catalog entry cannot change what a live endpoint is.
+- **P2 — the harness.** `src/plugins/`: manifest and protocol check, the content-addressed
+  artifact store, `PluginProcess` (spawn, manifest-before-traffic, every in-flight request
+  settled on death), and `runPluginSwap`.
+- **P3 — the provider drain contract.** `ClaudeHost.quiesce()` plus
+  `src/plugins/provider-drain.ts`: gate first, then leases, then host emptiness, with an
+  installed goal deferring at once.
+- **P4 — the Cursor host.** `src/cursor-host/`, complete and unit-tested against a fake SDK:
+  sessions, steer with its true outcome, cancel, resume by agent id, quiesce, the plugin entry
+  point, and `qiyan-bot cursor-login`.
+- **P5 — the chat drain contract.** Per-adapter pause in `DeliveryWorker`,
+  `DeliveryStore.recoverAfterSwap`, `ChatAdapterRegistry.replace`/`swappable`, and
+  `src/plugins/chat-drain.ts`.
+- **P6 — the self-change gates.** `src/plugins/self-change.ts`: the path allowlist, which refuses
+  to widen itself, and the canary artifact check.
+
+### Decided while building, and not in the sections above
+
+- **An abandoned swap must reopen admission, and a failure to reopen is louder than the deferral
+  that caused it.** §5 said what to do when a drain defers but not what happens to the gate that
+  was closed for it. Left as it was, a deferred swap would leave the unit alive, healthy and
+  unable to accept anything again. Reopening is now part of every exit, and a reopen that fails
+  reports `admission_stuck` rather than a retryable deferral.
+- **`historyFromRollout` could not survive a third provider.** As a boolean it forced Cursor to
+  claim one of the two existing answers, and "not a rollout" would have routed Cursor threads
+  into Claude's reader. It is now `historySource: "rollout" | "ready-work" | "plugin"`.
+- **The chat drain's step (a) is "the delivery cycle has settled", not "no rows are dispatched".**
+  Waiting for the dispatched count to reach zero would have made step (b) dead code, since the
+  count only reaches zero when there is nothing left to convert. The real invariant is that once
+  no `processOne` is executing, any row still `dispatched` is stranded rather than in flight —
+  and that had to include sends entered through a DIRECT `processOne`, which the web surface
+  uses and which the worker's global drain promise does not track.
+- **Telegram and Slack reconcile from a local ledger** (`outbound_attempts`), which answers §5
+  rule 5's open question. Both transports lack an idempotency key, and Telegram also has no way
+  for a bot to look up what it sent, so an adapter that could only reconcile by ASKING could
+  never reconcile at all. WeChat's existing implementation already works this way; this
+  generalizes it. The genuinely unresolvable window — the call began and never returned — is
+  reported as unresolved for a bounded number of reads and then falls back to re-sending, which
+  is the choice QiYan already makes for an adapter with no reconcile, now as a last resort
+  rather than a first move.
+- **Slack's `client_msg_id` is NOT used for reconciliation.** Every send already carries a
+  deterministic id derived from the delivery id, so a `conversations.history` lookup looks
+  possible — but whether Slack echoes that field back on a bot's own message has not been
+  watched happening, and this project does not ship on "looks possible". It stays available as a
+  strict improvement once someone can confirm it against a live workspace.
+
+### Not built
+
+- **A Cursor endpoint cannot yet be driven end to end.** The host is complete; what is missing is
+  the integration above it — an `EndpointManager` runtime that starts the plugin for a `cursor`
+  catalog entry, and the pool wiring that routes turns to it. A `cursor` entry parses and
+  resolves today, and the paths that cannot serve it throw by name rather than taking another
+  provider's route.
+- **Plugin-owned history is not readable.** `historySource: "plugin"` throws
+  UNSUPPORTED_CAPABILITY naming the reason. Reading it means adding history methods to the
+  plugin protocol.
+- **Nothing drives a swap yet.** `runPluginSwap` and both drain contracts exist and are tested;
+  no operator surface, tool or scheduler calls them. That is deliberate: a swap path with no
+  caller is inert, while a swap path wired to a live endpoint before the Cursor integration
+  exists would have nothing safe to practise on.
+- **No canary has run,** so §7's three artifacts have never been produced by a real swap. The
+  check that demands them exists; the thing it checks does not yet happen.

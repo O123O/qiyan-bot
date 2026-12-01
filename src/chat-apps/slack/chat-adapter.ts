@@ -12,6 +12,7 @@ import type { DeliveryStore } from "../../storage/delivery-store.ts";
 import { createSlackClients, SlackApiError, validateSlackStartup, type SlackClients, type SlackStartupIdentity } from "./clients.ts";
 import { SlackContextService } from "./context-service.ts";
 import { SlackDeliveryAdapter } from "./delivery-adapter.ts";
+import { OutboundAttemptStore } from "../../storage/outbound-attempt-store.ts";
 import { SlackEnvelopeHandler } from "./envelope-handler.ts";
 import { SlackInboxStore } from "./inbox-store.ts";
 import { SlackIngressWorker } from "./ingress-worker.ts";
@@ -120,7 +121,7 @@ export class SlackChatAdapter implements ChatAdapter {
     this.now = dependencies.now ?? Date.now;
     this.setReconnectTimer = dependencies.setReconnectTimer ?? ((callback, delayMs) => setTimeout(callback, delayMs));
     this.clearReconnectTimer = dependencies.clearReconnectTimer ?? ((timer) => clearTimeout(timer as NodeJS.Timeout));
-    this.delivery = new SlackDeliveryAdapter(this.clients.bot);
+    this.delivery = new SlackDeliveryAdapter(this.clients.bot, new OutboundAttemptStore(db));
     this.history = { getHistory: (binding, request) => this.context.getHistory(binding, request) };
     this.inbox = new SlackInboxStore(db);
     this.workspace = new SlackWorkspaceStore(db);
