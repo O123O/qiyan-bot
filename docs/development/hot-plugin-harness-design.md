@@ -1,6 +1,6 @@
 # Design: Hot Plugin Harness (providers + chat apps) and the self-change loop
 
-Status: draft (revision 5, review complete)
+Status: draft (revision 6: goal custody added)
 
 Goal: one extension point that both worker providers (Codex, Claude, Cursor) and chat apps
 (Telegram, Slack, WeChat) register through, where a plugin's code can be replaced in a running QiYan
@@ -117,8 +117,8 @@ is the **Codex** path; a Claude goal has no self-terminating budget.
 So the swap rule narrows to what is provable:
 
 > A provider plugin is swappable only for sessions with **no in-flight turn, no background tasks, and no
-> installed goal**. An endpoint holding a goal-driven session is restart-only until the owner clears the
-> goal.
+> installed goal**. An endpoint holding a goal-driven session is restart-only until the goal is cleared —
+> by the owner, or by QiYan under **goal custody** (§2.1), which is opt-in.
 
 `quiesce()` is therefore a two-clause primitive the host *can* implement: (i) refuse further `send`, and
 (ii) answer "quiesced, N sessions, all empty, none goal-driven", with a per-session `goalDriven` flag so
@@ -129,6 +129,43 @@ that will never arrive. Even this does not exist today: `ClaudeHost` offers only
 the machinery is mostly there — `isEvictable()` is already `activity() === "idle"` (`session.ts:289`) and
 `evictIdle` already closes idle sessions in production without losing work. Building `quiesce` is P3 work
 and is the thing that proves the drain contract.
+
+### 2.1 Goal custody (opt-in): making a goal-driven endpoint swappable
+
+The loop cannot be paused, but it can be **ended and restored**, and `confirmGoal` makes each step
+provable: it polls the session's own transcript until it agrees and returns applied-or-pending rather
+than assuming (`claude-runtime.ts:1056-1074`).
+
+```
+1. read the objective from the transcript (readNativeGoal)
+2. WRITE THE CUSTODY ROW (durable) -- objective, thread, endpoint, swap id
+3. send `/goal clear`; confirmGoal until it agrees      -> the Stop hook stops firing
+4. quiesce + swap, exactly as for a goal-free session
+5. send `/goal <objective>`; confirmGoal until it agrees
+6. delete the custody row
+```
+
+Rules, each covering a crash window:
+
+- **The row is written before the clear, deleted after the confirmed reinstall.** QiYan stores no goal
+  today by design; between steps 3 and 5 it holds the only copy, so a crash there would silently cost the
+  worker its goal. The row is what makes that recoverable, and it is the one piece of new owned state this
+  feature adds.
+- **Startup recovery reads the row before reinstalling.** If the session already carries that objective,
+  the row is deleted without sending anything — otherwise recovery would queue a second `/goal` and spend
+  a turn restating a goal that is already installed.
+- **Never overwrite the owner.** If recovery finds a *different* goal installed, QiYan leaves it alone,
+  drops the custody row, and warns. The owner's intent outranks a swap's bookkeeping.
+- **Opt-in, never ambient.** Custody mutates the owner's session: it costs two extra turns (the clear and
+  the reinstall, each an ordinary queued message) and writes two markers into their transcript. It runs
+  only when the owner asked for the swap or enabled it in config — never as a side effect of QiYan
+  deciding to update itself.
+- **Progress is not restored.** Reinstalling starts a fresh goal marker; the SDK surfaces no iteration or
+  token progress anyway (`claude-runtime.ts:558-562`), and the work itself is in the transcript, so the
+  objective resumes with context but not with a counter.
+- **Step 3 is bounded by one turn, not by the goal.** The clear applies the next time the session runs,
+  which for a goal-driven session is imminent — but that turn may be long, and the swap reports
+  `drain_deferred(goal_clear_pending)` while it waits rather than appearing stuck.
 
 **Order matters: gate first, host second.** Core has a window where a turn is starting and the host does
 not yet hold it — `abandonStartingTurn` exists for exactly that state (`claude-runtime.ts:1025-1030`),
@@ -275,7 +312,7 @@ Rules:
 | Hot-swappable | Condition | Restart-required core |
 | --- | --- | --- |
 | Codex adapter | none — the app-server survives; this is the existing reconnect path | dispatcher, conversation/delivery stores, schema |
-| Claude, Cursor | a quiesce window: no in-flight turn, no background tasks, **no installed goal** | the plugin harness and swap path itself |
+| Claude, Cursor | a quiesce window: no in-flight turn, no background tasks, and no installed goal — or goal custody (§2.1) if the owner opted in | the plugin harness and swap path itself |
 | chat plugins | drain + `recoverAfterSwap` + `reconcileUncertain` (§5 rule 5), not idleness | config schema, assistant runtime |
 
 **The harness never swaps itself.** A core change is staged and waits for a guarded restart in a window
@@ -298,7 +335,8 @@ to main.
    clean. Same reviewer throughout; no gate beyond this loop.
 6. **Canary swap on a dedicated endpoint with no user work on it.** Precondition: the target endpoint has
    **no busy worker and no installed goal** (§2) — a goal-driven endpoint defers the swap immediately, so
-   selecting one would silently disable this gate rather than run it. The exercise must produce
+   selecting one would silently disable this gate rather than run it. The canary never uses goal custody:
+   the loop must not mutate a session's goal to validate its own change. The exercise must produce
    three named artifacts, so "validated" has something to check: a turn id, a steer ack, and a cancel
    terminal event. Any failure rolls back to the previous digest.
 7. **Merge** — the loop opens a PR and **never merges it itself**; merge requires CI `npm run check`
@@ -336,7 +374,9 @@ the existing auth-warning path.
   falsified revision 1's invariant. Proving the drain against new Cursor code only would prove nothing.
   P3's value is **proving the contract Cursor inherits**, not making Claude swaps routine: if the
   measurement in §10 shows goals are common, Claude swaps are rare-but-possible and this phase should be
-  judged on the contract, not on swap frequency.
+  judged on the contract, not on swap frequency. P3 also builds **goal custody** (§2.1) — the custody row,
+  its startup recovery, and the opt-in — which is what converts "goal-driven endpoints are restart-only"
+  into "swappable if the owner lets QiYan borrow the goal".
 - **P4 — Cursor as a plugin**, once the drain contract is proven.
 - **P5 — chat plugins.** Telegram first (already a `ChatApp`), then Slack and WeChat. Named now rather
   than discovered: an out-of-process chat plugin cannot keep today's inbound exactly-once, because
