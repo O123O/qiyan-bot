@@ -540,6 +540,12 @@ document someone will act on as though all of it does.
   UNSUPPORTED_CAPABILITY naming the reason. Reading it means adding history methods to the
   plugin protocol, backed by the SDK's `Agent.messages.list()` — whose response shape has not
   been observed here, so it is not built on a guess at it.
+- **An unresolvable delivery costs about four reads at 1 Hz, measured and accepted.** A row the
+  ledger cannot resolve stays in the ready queue and is re-read on the worker's retry interval
+  until the bound gives up on it — so it self-terminates in a few seconds rather than spinning
+  until something intervenes, which is what it did before the bound. Not worth new shared retry
+  machinery on a path that only opens after an ambiguous transport failure. What would change
+  the answer: uncertain deliveries ceasing to be rare.
 - **What `revert_to_followup` means is unverified, and QiYan takes the cautious reading.** The
   SDK answers a steer with `complete_delivered` or `revert_to_followup`, and the second has two
   possible meanings that differ in the direction that matters: either the SDK has already queued

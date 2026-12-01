@@ -3820,9 +3820,8 @@ export async function buildProductionApp(
             args: [cursorHostAsset, "--sdk", cursorSdkPath(process.env), "--self", cursorHostAsset],
             // The plugin inherits an explicit allowlist, not this process's whole environment.
             env: cursorPluginEnv(process.env),
-            // The plugin's event frames ARE CursorSessionEvents — `cursor-host/bin.ts` writes
-            // them straight through — but they arrive as plain frames, so they are narrowed
-            // here rather than asserted. A frame that is not one is dropped, not projected.
+            // Frames are forwarded, not vetted: `CursorRuntime.project` owns the event type and
+            // narrows on it. The sessionId check is belt and braces for the cast alone.
             onEvent: (event) => {
               if (typeof event.sessionId === "string") handlers.onEvent(event as unknown as CursorSessionEvent);
             },
