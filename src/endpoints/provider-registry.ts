@@ -16,7 +16,9 @@ export interface ProviderCapabilities {
   // anyone can observe the mapping. Independent of where history lives: a provider whose resume
   // recreates an unmaterialized thread never needs this, and refuses `thread/name/set`.
   readonly requiresThreadMaterialization: boolean;
-  // `thread/resume` needs the project cwd passed with it.
+  // `thread/resume` needs the project cwd passed with it. Governs the MANAGED resume path
+  // specifically (`managedResumeParams`); the other two resume sites pass no cwd for any
+  // provider today.
   readonly resumeNeedsCwd: boolean;
   // A start must capture the latest turn id before dispatch, so recovery can bound the suffix
   // it searches. Independent of `turnIdIsClientMessageId`, which picks a turn WITHIN whatever

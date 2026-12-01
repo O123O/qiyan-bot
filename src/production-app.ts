@@ -3727,10 +3727,11 @@ export async function buildProductionApp(
           },
           ...claudeRuntimeOptions(localClaudeDef.id),
         });
-        // The local worker's `monitor` check runs on this host.
         // Built once at startup from its definition and never rebuilt (a local endpoint change
-        // requires a restart), so this is its activation.
+        // requires a restart), so this is its activation — and the one activation path that does
+        // not pass through `createRemote`, since `prepareCandidate` returns builtins early.
         if (localClaudeDef) providerRegistry.pin(localClaudeDef.id, localClaudeDef.provider);
+        // The local worker's `monitor` check runs on this host.
         if (localClaudeDef) monitorCheckRunners.set(localClaudeDef.id, (command) => runMonitorCheck(command));
         if (localClaudeDef) {
           // A local session runs inside the Agent SDK, which never surfaces its pid, so the
@@ -3762,7 +3763,9 @@ export async function buildProductionApp(
           createRemote: async (definition) => {
             // Activation is the one moment an endpoint's provider is authoritative: the manager
             // has just re-read the catalog for it. Pinning here is what keeps a later edit or
-            // removal of the entry from changing what this live endpoint is.
+            // removal of the entry from changing what this live endpoint is. Deliberately before
+            // the refusal below: the pin records what the catalog authoritatively said, and an
+            // entry rejected here is unusable either way until a corrected one re-pins.
             providerRegistry.pin(definition.id, definition.provider);
             // Local endpoints are built at startup as builtins; only ssh endpoints reach here. A
             // transport:local entry added to endpoints.json after startup is not in the frozen
@@ -4656,7 +4659,9 @@ export async function buildProductionApp(
         // be resolved, and a throw between the retain and the `try` below would leak the holds:
         // the catch that releases them only covers `sessions.send` itself, and
         // `isProvenSendNoEffect` does not count ENDPOINT_UNAVAILABLE — nor should it, since the
-        // same code can also come from a lease lost mid-turn, which proves nothing.
+        // same code can come from `pool.request` losing the transport AFTER the runtime accepted
+        // the turn, which proves nothing about dispatch. Releasing holds there would be a
+        // use-after-release traded for a leak.
         const needsBaselineTurn = providerRegistry.require(worker.endpoint).capabilities.recoveryNeedsBaselineTurn;
         const resolvedAttachments: Array<{ contextId: string; attachmentId: FileHandleId }> = (args.attachment_ids as string[])
           .map((id) => attemptScope.resolveAttachment(context.attemptId, id));
