@@ -130,7 +130,14 @@ the machinery is mostly there — `isEvictable()` is already `activity() === "id
 `evictIdle` already closes idle sessions in production without losing work. Building `quiesce` is P3 work
 and is the thing that proves the drain contract.
 
-### 2.1 The paused-goal window (a hypothesis, pending a spike)
+### 2.1 The paused-goal window (a hypothesis; spike deferred — no Claude goal is in use)
+
+> **Deferred 2026-12-01.** The owner does not currently run Claude workers under `/goal`, so this
+> section buys nothing today and its spike is not worth paying for. It is kept whole, because the day a
+> goal is installed is the day the §2 restriction starts costing something, and the analysis below is
+> what that day needs. The rule it lands on — a paused goal is treated exactly like an active one — is
+> already today's behaviour and needs no code either way.
+
 
 Claude does have a paused goal state — `pauseActiveGoal(reason)` is observed in the `claude` 2.1.333
 binary to set a `paused` field carrying a reason (observed, not quoted: the surrounding code is minified
@@ -398,7 +405,8 @@ the existing auth-warning path.
   falsified revision 1's invariant. Proving the drain against new Cursor code only would prove nothing.
   P3's value is **proving the contract Cursor inherits**, not making Claude swaps routine: if the
   measurement in §10 shows goals are common, Claude swaps are rare-but-possible and this phase should be
-  judged on the contract, not on swap frequency.
+  judged on the contract, not on swap frequency. (Measured since: no Claude goal is in use, so goal-free
+  is the common case and Claude swaps are not rare — see §10.)
 - **P4 — Cursor as a plugin**, once the drain contract is proven.
 - **P5 — chat plugins.** Telegram first (already a `ChatApp`), then Slack and WeChat. Named now rather
   than discovered: an out-of-process chat plugin cannot keep today's inbound exactly-once, because
@@ -450,11 +458,12 @@ lifecycle. Registering it through the registry is enough.
   objective from `set_goal` (`production-app.ts:6199`) and **refusing** whenever it has no verbatim record.
   Also unresolved: `confirmGoal` gives up after `GOAL_CONFIRM_MS` (15s, `claude-runtime.ts:98`) and returns
   false rather than throwing, so the "wait for the clear" path needs its own outer bound and an expiry rule.
-- **Open:** the §2.1 spike, in three parts — (1) is a `Goal paused` notice observable in the transcript
-  at all (expect no: the `<local-command-stdout>` wrapper is the slash-command output path), (2) does the
-  marker carry the *full* notice text, without which `usage limit reached · continues automatically when
-  it resets` cannot be excluded and the window cannot be taken safely, and (3) does an ordinary send
-  resume the goal?
-- **Open:** how often endpoints are goal-free in practice. If goal-driven sessions are the norm, the
-  provider hot path is narrow enough that Codex-style reconnect and scheduled restarts carry most of the
-  value — worth measuring before P3 rather than after.
+- **Answered (2026-12-01, by the owner): Claude `/goal` is not in use at present.** This was the
+  question of how often endpoints are goal-free in practice, and it decides the §2.1 spike with it. The
+  goal-free restriction in §2 costs nothing today: every Claude session is swappable whenever it is
+  idle, and the drain contract P3 proves is exercised by ordinary idle sessions rather than by a rare
+  window. **The §2.1 spike is therefore deferred, not cancelled** — it buys nothing while no goal is
+  installed, and its three parts stand unchanged for whenever one is. Nothing in the goal machinery is
+  removed on the strength of this: `goalNeedsRestartResume`, `resumeGoalDrivenClaudeWorker` and the
+  `drain_deferred(goal_driven)` rule all stay, because "not in use at present" is a fact about today's
+  usage, not about the code. Entry condition for the spike: a Claude worker is run under `/goal`.
