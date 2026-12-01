@@ -1,0 +1,402 @@
+import { EventEmitter } from "node:events";
+import { randomUUID } from "node:crypto";
+import { AppError } from "../core/errors.ts";
+import type { QuiesceReport } from "../claude-host/protocol.ts";
+import type { CursorSessionEvent } from "../cursor-host/session.ts";
+import type { PermissionBlockedEvent } from "../app-server/managed-endpoint.ts";
+import type { EndpointLossKind, ManagedAppServerEndpoint } from "./types.ts";
+
+// A Cursor endpoint, speaking the app-server surface the dispatcher above already knows.
+//
+// Everything specific to Cursor lives in the plugin process; this translates. The translation is
+// where the two providers' differences are reconciled, and the three that matter are:
+//
+//   - **A thread IS a Cursor agent.** The agent id returned by `Agent.create` is used as QiYan's
+//     thread id, so the durable identity is Cursor's own and QiYan stores no mapping. A resume
+//     is `Agent.resume(threadId)`. (Claude can reserve its own session id; Cursor cannot.)
+//   - **A turn id is the caller's `clientUserMessageId`.** Cursor's run ids are its own, and
+//     QiYan's turn ids for this provider are whatever this file says they are — so choosing the
+//     caller's id makes correlation exact instead of inferred.
+//   - **There is no native queue.** The Claude host accepts a second send and runs it in order;
+//     Cursor's SDK has one live run per agent. A `turn/start` while a turn is running is refused
+//     rather than silently queued, and the dispatcher's own steer path covers the live case.
+
+export interface CursorPluginClient {
+  start(): Promise<{ contentDigest: string }>;
+  stop(): Promise<void>;
+  request<T>(method: string, params?: readonly unknown[]): Promise<T>;
+  readonly running: boolean;
+}
+
+interface ThreadState {
+  cwd: string;
+  // The plugin's handle for this thread's loaded session. A per-process detail: the durable
+  // identity is the thread id itself.
+  sessionId: string;
+  running: string[];
+  items: Map<string, Array<{ type: string; id: string; text: string; phase: string }>>;
+}
+
+export interface CursorRuntimeOptions {
+  readonly id: string;
+  readonly model: string;
+  // Built per activation, so a restart gets a new process rather than a revived one.
+  readonly createPlugin: (handlers: {
+    onEvent(event: CursorSessionEvent): void;
+    onExit(reason: string): void;
+  }) => CursorPluginClient;
+  readonly now?: () => number;
+}
+
+export class CursorRuntime implements ManagedAppServerEndpoint {
+  readonly id: string;
+  // The plugin is a child of this process and dies with it, exactly as the local Claude host
+  // does. There is no detached runtime to prove the identity of or to shut down separately.
+  readonly daemonless = true;
+  private endpointState: "starting" | "ready" | "unavailable" | "stopped" = "starting";
+  private readonly emitter = new EventEmitter();
+  private readonly threads = new Map<string, ThreadState>();
+  private plugin: CursorPluginClient | undefined;
+  private digest: string | undefined;
+
+  constructor(private readonly options: CursorRuntimeOptions) {
+    this.id = options.id;
+  }
+
+  get state(): "starting" | "ready" | "unavailable" | "stopped" { return this.endpointState; }
+
+  async start(): Promise<void> {
+    if (this.plugin?.running) return;
+    const plugin = this.options.createPlugin({
+      onEvent: (event) => { this.project(event); },
+      // runtime-lost, not connection-lost: the plugin IS this endpoint's runtime, so its exit
+      // is the runtime going away rather than a transport that can be redialled.
+      onExit: (reason) => { this.lose("runtime-lost", reason); },
+    });
+    this.plugin = plugin;
+    const manifest = await plugin.start();
+    this.digest = manifest.contentDigest;
+    this.endpointState = "ready";
+    this.emitter.emit("ready");
+  }
+
+  async closeConnection(): Promise<void> {
+    this.endpointState = "stopped";
+    // Every loaded thread goes with the process. Settling them here rather than letting the
+    // caller discover it means a turn in flight is reported interrupted instead of simply never
+    // answering.
+    for (const [threadId, state] of this.threads) {
+      for (const turnId of state.running) this.settleTurn(threadId, turnId, "interrupted");
+    }
+    this.threads.clear();
+    await this.plugin?.stop().catch(() => undefined);
+    this.plugin = undefined;
+  }
+
+  // Daemonless: there is no runtime that outlives this process, so there is nothing to destroy
+  // by identity and nothing to report having destroyed.
+  async shutdownRuntime(): Promise<undefined> {
+    await this.closeConnection();
+    return undefined;
+  }
+
+  async runtimeIdentity(): Promise<undefined> { return undefined; }
+
+  onNotification(listener: (method: string, params: unknown) => void): () => void {
+    this.emitter.on("notification", listener);
+    return () => this.emitter.off("notification", listener);
+  }
+  onReady(listener: () => void): () => void {
+    this.emitter.on("ready", listener);
+    return () => this.emitter.off("ready", listener);
+  }
+  onUnavailable(listener: (kind: EndpointLossKind) => void): () => void {
+    this.emitter.on("unavailable", listener);
+    return () => this.emitter.off("unavailable", listener);
+  }
+  onPermissionBlocked(listener: (event: PermissionBlockedEvent) => void): () => void {
+    this.emitter.on("permissionBlocked", listener);
+    return () => this.emitter.off("permissionBlocked", listener);
+  }
+
+  async request<T>(method: string, params: unknown): Promise<T> {
+    if (this.endpointState !== "ready") throw new AppError("ENDPOINT_UNAVAILABLE", `cursor endpoint not ready: ${this.id}`);
+    const args = (params ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "thread/start": return await this.threadStart(args) as T;
+      case "thread/resume": return await this.threadResume(args) as T;
+      case "thread/read": return this.threadRead(args) as T;
+      case "turn/start": return await this.turnStart(args) as T;
+      case "turn/steer": return await this.turnSteer(args) as T;
+      case "turn/interrupt": return await this.turnInterrupt(args) as T;
+      case "thread/unsubscribe": return this.threadUnsubscribe(args) as T;
+      // Cursor exposes no model catalogue to QiYan, and the endpoint's model is fixed at
+      // configuration time, so the one it was configured with is the honest whole answer.
+      case "model/list": return { data: [{ id: this.options.model }], nextCursor: null } as T;
+      // A Cursor agent list is not reachable from the SDK surface this host uses. Empty, not an
+      // error: discovery asks every endpoint, and a throw would degrade the endpoint for a
+      // question it merely cannot answer.
+      case "thread/list": return { data: [], nextCursor: null } as T;
+      case "thread/turns/list":
+      case "thread/archive":
+      case "thread/name/set":
+      case "thread/compact/start":
+      case "thread/goal/get":
+      case "thread/goal/set":
+      case "thread/goal/clear":
+      case "thread/tasks/stop":
+        throw new AppError("UNSUPPORTED_CAPABILITY", `cursor endpoint does not implement ${method}`);
+      default:
+        throw new AppError("UNSUPPORTED_CAPABILITY", `cursor endpoint does not implement ${method}`);
+    }
+  }
+
+  // Whether this endpoint can be replaced right now, in the shape the drain contract expects.
+  async quiesce(): Promise<QuiesceReport> {
+    if (!this.plugin?.running) return { empty: true, sessions: [] };
+    return await this.plugin.request<QuiesceReport>("quiesce");
+  }
+
+  get contentDigest(): string | undefined { return this.digest; }
+
+  // Creating the agent IS the materialization: it exists from this moment and can be resumed by
+  // the id returned here, which is why `requiresThreadMaterialization` is false for this
+  // provider. There is no window in which the thread is nameable but not durable.
+  private async threadStart(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const cwd = requireString(params.cwd, "cwd");
+    const sessionId = randomUUID();
+    await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model }]);
+    const agentId = await this.pluginRequest<string | undefined>("agentId", [sessionId]);
+    if (!agentId) {
+      throw new AppError("ENDPOINT_UNAVAILABLE", "cursor agent was created without an id to resume it by");
+    }
+    this.threads.set(agentId, { cwd, sessionId, running: [], items: new Map() });
+    return this.threadView(agentId, cwd);
+  }
+
+  private async threadResume(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const cwd = requireString(params.cwd, "cwd");
+    const existing = this.threads.get(threadId);
+    if (existing) return this.threadView(threadId, existing.cwd);
+    const sessionId = randomUUID();
+    await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
+    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map() });
+    return this.threadView(threadId, cwd);
+  }
+
+  // A live view, with no turns: this provider's history belongs to the plugin and is not served
+  // yet (`historySource: "plugin"`). Reporting an empty list is not a claim that the thread is
+  // empty — `historyReadable` answers false for this provider, so nothing reads it as one.
+  private threadRead(params: Record<string, unknown>): Record<string, unknown> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    return this.threadView(threadId, state.cwd);
+  }
+
+  private async turnStart(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    const turnId = requireString(params.clientUserMessageId, "clientUserMessageId");
+    const text = inputToText(params.input);
+    if (state.running.length > 0) {
+      // Refused rather than queued. The SDK runs one turn per agent, so a queue here would be
+      // QiYan's own invention — and one the dispatcher would have no way to observe.
+      throw new AppError("SESSION_BUSY", `${threadId} already has a turn in flight`);
+    }
+    state.running.push(turnId);
+    try {
+      const accepted = await this.pluginRequest<boolean>("send", [state.sessionId, turnId, text]);
+      if (!accepted) {
+        // The plugin already holds this uuid: a retry of a send that was accepted before an
+        // ambiguous transport failure. Reporting it as a fresh start would double-count it.
+        return { turn: { id: turnId, status: "inProgress" } };
+      }
+    } catch (error) {
+      state.running = state.running.filter((id) => id !== turnId);
+      throw error;
+    }
+    this.emitter.emit("notification", "turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
+    return { turn: { id: turnId, status: "inProgress" } };
+  }
+
+  // `revert_to_followup` is reported as OPERATION_CONFLICT on purpose: that is the code the pool
+  // reads as "that turn is no longer steerable", which makes the caller send the text as its own
+  // turn — which is exactly what the SDK means by it. Reporting it as a delivered steer would
+  // drop the user's message into a turn that never received it.
+  private async turnSteer(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    const text = inputToText(params.input);
+    if (text.length === 0) throw new AppError("CONFIGURATION_ERROR", "turn/steer requires input text");
+    const running = state.running[0];
+    if (!running) throw new AppError("SESSION_IDLE", `${threadId} has no turn to steer`);
+    const expected = typeof params.expectedTurnId === "string" ? params.expectedTurnId : undefined;
+    if (expected !== undefined && expected !== running) {
+      throw new AppError("OPERATION_CONFLICT",
+        `turn ${expected} is no longer running (${running} is); send it as a new turn instead`);
+    }
+    const outcome = await this.pluginRequest<string>("steer", [state.sessionId, text]);
+    if (outcome !== "complete_delivered") {
+      throw new AppError("OPERATION_CONFLICT",
+        `turn ${running} did not take the steer (${outcome}); send it as a new turn instead`);
+    }
+    return { turnId: running };
+  }
+
+  private async turnInterrupt(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const turnId = requireString(params.turnId, "turnId");
+    const state = this.requireThread(threadId);
+    if (state.running[0] !== turnId) {
+      throw new AppError("SESSION_IDLE", `turn ${turnId} is not the running turn on ${threadId}`);
+    }
+    await this.pluginRequest("interrupt", [state.sessionId]);
+    return {};
+  }
+
+  private threadUnsubscribe(params: Record<string, unknown>): Record<string, never> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.threads.get(threadId);
+    if (!state) return {};
+    this.threads.delete(threadId);
+    void this.pluginRequest("close", [state.sessionId]).catch(() => undefined);
+    return {};
+  }
+
+  private threadView(threadId: string, cwd: string): Record<string, unknown> {
+    const running = this.threads.get(threadId)?.running ?? [];
+    return {
+      thread: {
+        id: threadId,
+        cwd,
+        itemsView: "full",
+        status: { type: running.length > 0 ? "active" : "idle" },
+        turns: [],
+      },
+      model: this.options.model,
+    };
+  }
+
+  // Plugin events become app-server notifications. This is the only place the two vocabularies
+  // meet, so a Cursor-shaped event never reaches anything above.
+  private project(event: CursorSessionEvent): void {
+    const threadId = this.threadOf(event.sessionId);
+    if (!threadId) return;
+    if (event.type === "content/assistant") {
+      const text = assistantText(event.message);
+      if (text.length === 0) return;
+      const state = this.threads.get(threadId);
+      const turnId = state?.running[0];
+      if (!state || !turnId) return;
+      const items = state.items.get(turnId) ?? [];
+      items.push({ type: "agentMessage", id: `${turnId}:${items.length}`, text, phase: "response" });
+      state.items.set(turnId, items);
+      this.emitter.emit("notification", "item/completed", {
+        threadId, turnId, item: { type: "agentMessage", id: `${turnId}:${items.length - 1}`, text },
+      });
+      return;
+    }
+    if (event.type === "turn/completed" && event.uuid) {
+      this.settleTurn(threadId, event.uuid, event.status === "completed" ? "completed" : "interrupted");
+      return;
+    }
+    if (event.type === "session/error") {
+      this.emitter.emit("notification", "thread/status/changed", { threadId, status: { type: "idle" } });
+    }
+  }
+
+  private settleTurn(threadId: string, turnId: string, status: "completed" | "interrupted"): void {
+    const state = this.threads.get(threadId);
+    if (!state || !state.running.includes(turnId)) return;
+    state.running = state.running.filter((id) => id !== turnId);
+    const items = state.items.get(turnId) ?? [];
+    state.items.delete(turnId);
+    // The terminal carries the turn's text when this endpoint streamed it, so the relay reads
+    // what Cursor actually said rather than going looking for a transcript it cannot read.
+    this.emitter.emit("notification", "turn/completed", {
+      threadId,
+      turn: items.length > 0
+        ? { id: turnId, status, itemsView: "full", items: finalAnswer(items, status) }
+        : { id: turnId, status },
+    });
+    this.emitter.emit("notification", "thread/status/changed", { threadId, status: { type: "idle" } });
+  }
+
+  private threadOf(sessionId: string): string | undefined {
+    for (const [threadId, state] of this.threads) if (state.sessionId === sessionId) return threadId;
+    return undefined;
+  }
+
+  private lose(kind: EndpointLossKind, reason: string): void {
+    if (this.endpointState === "stopped") return;
+    this.endpointState = "unavailable";
+    // Every turn the dead process was running is settled as interrupted. A caller waiting on one
+    // would otherwise wait for a request timeout to learn what the exit already said.
+    for (const [threadId, state] of this.threads) {
+      for (const turnId of [...state.running]) this.settleTurn(threadId, turnId, "interrupted");
+    }
+    this.threads.clear();
+    this.lastLossReason = reason;
+    // Emitted without the reason slot: that parameter is a closed `EndpointLossReason` union of
+    // transport faults, and a plugin's exit string is not one of them. It is kept here instead,
+    // so the reason is still answerable rather than being forced into a type that cannot hold it.
+    this.emitter.emit("unavailable", kind);
+  }
+
+  // Why the plugin went away, in its own words — `exit_1`, `signal_SIGKILL`, `spawn_failed:…`.
+  get lossReason(): string | undefined { return this.lastLossReason; }
+  private lastLossReason: string | undefined;
+
+  private async pluginRequest<T>(method: string, params: readonly unknown[] = []): Promise<T> {
+    const plugin = this.plugin;
+    if (!plugin?.running) throw new AppError("ENDPOINT_UNAVAILABLE", `cursor plugin is not running: ${this.id}`);
+    return await plugin.request<T>(method, params);
+  }
+
+  private requireThread(threadId: string): ThreadState {
+    const state = this.threads.get(threadId);
+    // THREAD_NOT_FOUND, not a silent create: a thread this process has not opened is one the
+    // caller must resume, and resuming is a different act from starting.
+    if (!state) throw new AppError("THREAD_NOT_FOUND", `cursor thread is not loaded: ${threadId}`);
+    return state;
+  }
+}
+
+function finalAnswer(
+  items: ReadonlyArray<{ type: string; id: string; text: string; phase: string }>,
+  status: "completed" | "interrupted",
+): Array<{ type: string; id: string; text: string; phase: string }> {
+  if (status !== "completed") return [...items];
+  const last = items.map((item, index) => ({ item, index })).filter(({ item }) => item.type === "agentMessage").at(-1);
+  if (!last) return [...items];
+  return items.map((item, index) => (index === last.index ? { ...item, phase: "final_answer" } : item));
+}
+
+function assistantText(message: Record<string, unknown>): string {
+  const content = message.content ?? message.text;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => (typeof part === "object" && part !== null && typeof (part as { text?: unknown }).text === "string"
+      ? (part as { text: string }).text
+      : ""))
+    .join("");
+}
+
+function inputToText(input: unknown): string {
+  if (typeof input === "string") return input;
+  if (!Array.isArray(input)) return "";
+  return input
+    .map((item) => (typeof item === "object" && item !== null && typeof (item as { text?: unknown }).text === "string"
+      ? (item as { text: string }).text
+      : ""))
+    .join("");
+}
+
+function requireString(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new AppError("CONFIGURATION_ERROR", `cursor endpoint: missing ${field}`);
+  }
+  return value;
+}

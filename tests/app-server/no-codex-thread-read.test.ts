@@ -16,7 +16,11 @@ async function typescriptFiles(root: string): Promise<string[]> {
 test("production Codex paths never request thread/read", async () => {
   const files = (await typescriptFiles("src")).filter((path) =>
     !path.includes(`${join("src", "app-server", "generated")}${process.platform === "win32" ? "\\" : "/"}`)
-    && path !== join("src", "endpoints", "claude-runtime.ts"));
+    // The provider runtimes ANSWER thread/read; they never ask a Codex app-server for it, which
+    // is what this guard is about. A string scan cannot tell the two apart, so each one that
+    // serves the method is named here.
+    && path !== join("src", "endpoints", "claude-runtime.ts")
+    && path !== join("src", "endpoints", "cursor-runtime.ts"));
   const offenders: string[] = [];
   for (const path of files) {
     const source = await readFile(path, "utf8");

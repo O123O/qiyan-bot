@@ -27,12 +27,19 @@ const entry = z.discriminatedUnion("provider", [
   // REQUIRED, unlike the others: the SDK refuses to pick a model for a local agent, so an
   // endpoint without one could be configured and would then fail at its first turn.
   z.object({
-    provider: z.literal("cursor"), transport: z.enum(["local", "ssh"]),
-    host: sshAlias.optional(), projects_root: projectRoot.optional(),
+    // Local only, and refused here rather than at activation: the Cursor plugin runs beside
+    // QiYan and dies with it. A remote Cursor endpoint needs the tmux-supervised, identity-proven
+    // runtime that remote Claude has, which does not exist for this provider — so an ssh entry
+    // would configure cleanly and then fail at its first turn.
+    provider: z.literal("cursor"), transport: z.literal("local"),
+    projects_root: projectRoot.optional(),
     model: z.string().min(1),
   }).strict(),
 ]).superRefine((value, ctx) => {
-  if ((value.transport === "ssh") !== (value.host !== undefined)) {
+  // `cursor` has no `host` field at all (it is local only), so this reads it off the union
+  // defensively rather than narrowing per arm.
+  const host = (value as { host?: string }).host;
+  if ((value.transport === "ssh") !== (host !== undefined)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "host is required for ssh transport and forbidden for local", path: ["host"] });
   }
 });
@@ -76,10 +83,7 @@ function resolve(id: string, value: RawEntry): EndpointDefinition {
     };
   }
   if (value.provider === "cursor") {
-    return {
-      id, provider: "cursor", transport: value.transport, projectsRoot, model: value.model,
-      ...(value.host === undefined ? {} : { host: value.host }),
-    };
+    return { id, provider: "cursor", transport: value.transport, projectsRoot, model: value.model };
   }
   return {
     id, provider: "claude", transport: value.transport, projectsRoot,

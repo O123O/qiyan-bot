@@ -85,13 +85,16 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // An agent is durable from the moment it is created; there is no unmaterialized window to
     // close by naming it.
     requiresThreadMaterialization: false,
-    // The cwd is given to `Agent.create` and carried by the agent itself, so a resume does not
-    // restate it.
-    resumeNeedsCwd: false,
-    // Cursor's run ids are its own; QiYan cannot name a turn, so recovery needs the baseline to
-    // bound the suffix it searches.
+    // The SDK's own resume does not need it — the agent carries its cwd — but QiYan's does: the
+    // runtime holds no durable thread state across a restart, so a resumed thread has no cwd to
+    // report until the caller supplies the authoritative one.
+    resumeNeedsCwd: true,
+    // Cursor's run ids are its own, so the runtime uses the caller's clientUserMessageId as the
+    // turn id it reports — which makes correlation exact by construction rather than inferred.
+    // The baseline is still captured, because this provider serves no durable history and a
+    // recovery that cannot see past turns has nothing else to bound its search with.
     recoveryNeedsBaselineTurn: true,
-    turnIdIsClientMessageId: false,
+    turnIdIsClientMessageId: true,
     // No goal mechanism at all, so nothing restarts itself after a gap.
     goalNeedsRestartResume: false,
   },

@@ -41,9 +41,9 @@ test("the built-in providers answer every capability question", () => {
     historySource: "plugin",
     settingsPersistNatively: false,
     requiresThreadMaterialization: false,
-    resumeNeedsCwd: false,
+    resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,
-    turnIdIsClientMessageId: false,
+    turnIdIsClientMessageId: true,
     goalNeedsRestartResume: false,
   });
   assert.deepEqual(BUILT_IN_PROVIDERS.map((provider) => provider.id), ["codex", "claude", "cursor"]);

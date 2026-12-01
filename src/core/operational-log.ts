@@ -34,6 +34,10 @@ export type OperationalEventCode =
   // A managed Claude session inherits the user's own permission settings; "default" mode
   // denies every tool call, so an unattended worker silently does nothing without this.
   | "claude_permission_mode"
+  // The Cursor plugin writing to stderr: a prerequisite it could not satisfy, or a warning from
+  // the SDK. Surfaced rather than swallowed, because the plugin is a separate process whose
+  // output nobody else is reading.
+  | "cursor_plugin_stderr"
   | "endpoint_recovery_paused"
   | "endpoint_reconnect_gave_up"
   | "endpoint_connection_lost"

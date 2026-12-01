@@ -529,14 +529,23 @@ document someone will act on as though all of it does.
 
 ### Not built
 
-- **A Cursor endpoint cannot yet be driven end to end.** The host is complete; what is missing is
-  the integration above it — an `EndpointManager` runtime that starts the plugin for a `cursor`
-  catalog entry, and the pool wiring that routes turns to it. A `cursor` entry parses and
-  resolves today, and the paths that cannot serve it throw by name rather than taking another
-  provider's route.
+- **Cursor history is not readable, and nothing else about Cursor is missing.** `CursorRuntime`
+  (`src/endpoints/cursor-runtime.ts`) answers the app-server surface for a `cursor` catalog
+  entry, and a configured endpoint is built at startup as a builtin — the plugin is a child of
+  QiYan, so there is no remote runtime to supervise. What a Cursor worker cannot do is show its
+  past: `historySource: "plugin"`, and the plugin serves no history yet, so `thread/turns/list`
+  refuses by name and `historyReadable` answers false rather than offering a view that cannot be
+  filled.
 - **Plugin-owned history is not readable.** `historySource: "plugin"` throws
   UNSUPPORTED_CAPABILITY naming the reason. Reading it means adding history methods to the
-  plugin protocol.
+  plugin protocol, backed by the SDK's `Agent.messages.list()` — whose response shape has not
+  been observed here, so it is not built on a guess at it.
+- **No Cursor turn has been run against the real SDK.** Everything below the SDK boundary is
+  exercised, including the SHIPPED bundle: `tests/cursor-host/plugin-process.test.ts` spawns
+  `assets/qiyan-cursor-host.mjs` itself, with a stand-in SDK on disk, and drives the handshake,
+  agent creation, resume, a settled turn, both steer outcomes, quiesce and the no-key failure.
+  What that cannot prove is the real SDK's behaviour, because minting the API key it needs is an
+  interactive login on the owner's account.
 - **Nothing drives a swap yet.** `runPluginSwap` and both drain contracts exist and are tested;
   no operator surface, tool or scheduler calls them. That is deliberate: a swap path with no
   caller is inert, while a swap path wired to a live endpoint before the Cursor integration

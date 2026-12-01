@@ -120,6 +120,9 @@ import { authorizationIncident, WeixinChatAdapter } from "./chat-apps/weixin/cha
 import { WeixinIncidentRouter } from "./chat-apps/weixin/incident-router.ts";
 import { EndpointCatalog } from "./endpoints/catalog.ts";
 import { ProviderRegistry } from "./endpoints/provider-registry.ts";
+import { CursorRuntime } from "./endpoints/cursor-runtime.ts";
+import type { CursorSessionEvent } from "./cursor-host/session.ts";
+import { PluginProcess } from "./plugins/process-host.ts";
 import { EndpointBindingStore } from "./endpoints/binding-store.ts";
 import { EndpointManager, type EndpointLifecycleObservation, type EndpointLifecycleOutcome, type EndpointRecoveryPause } from "./endpoints/manager.ts";
 import { SshGenerationPlanner, buildSshStreamArgs, type SshConnectionPlan } from "./endpoints/ssh-config.ts";
@@ -173,6 +176,21 @@ function runMonitorCheck(command: string, timeoutMs = 20_000): Promise<boolean> 
 const assistantAssetRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/assistant");
 const remoteAssetRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/remote");
 const webuiStaticRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/webui");
+// Local, not under assets/remote/: the Cursor plugin runs beside QiYan and is never installed
+// over ssh.
+const cursorHostAsset = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/qiyan-cursor-host.mjs");
+
+// Where the plugin finds @cursor/sdk. The bundle lives outside any node_modules tree, so a bare
+// specifier cannot resolve there and NODE_PATH does not apply to ESM — the path is resolved here
+// and passed down, exactly as the ssh helper does for the Claude SDK.
+function cursorSdkPath(env: NodeJS.ProcessEnv): string {
+  const explicit = env.CURSOR_SDK_PATH;
+  if (explicit) return explicit;
+  // The conventional global install location, so an operator who ran `npm i -g @cursor/sdk` needs
+  // no further configuration. A wrong guess fails closed inside the plugin with an actionable
+  // message rather than silently degrading.
+  return "@cursor/sdk";
+}
 const fullAccessWarning = "QiYan assistant is running non-interactively with full filesystem access and approvals disabled.";
 const assistantMappingId = "assistant";
 // How many consecutive failed recovery attempts retire an endpoint-lifecycle operation. It is a
@@ -2838,6 +2856,7 @@ export async function buildProductionApp(
   let dashboardStore!: SessionDashboardStore;
   let dashboard!: SessionDashboard;
   let localClaudeEndpointId: string | undefined; // the local Claude endpoint id, if configured (for web file-browse locality)
+  let localCursorEndpointId: string | undefined; // the cursor endpoint id, if configured
   let webSshRuntimeRoot: string | undefined; // the ssh ControlMaster runtime root (for the web UI's remote file reads)
   let observations!: SessionObservationProcessor;
   let attachments!: AttachmentStore;
@@ -2854,6 +2873,7 @@ export async function buildProductionApp(
   let endpoint!: ManagedAppServerEndpoint;
   let assistantEndpoint!: ManagedAppServerEndpoint;
   let claudeEndpoint: ClaudeCodeRuntime | undefined;
+  let cursorEndpoint: CursorRuntime | undefined;
   let scheduling: SchedulingService | undefined;
   let workerMemoryWatch: WorkerMemoryWatch | undefined;
   let claudeArchives: ClaudeArchiveStore | undefined;
@@ -3552,6 +3572,22 @@ export async function buildProductionApp(
         }
         const localClaudeDef = localClaudeDefs[0];
         localClaudeEndpointId = localClaudeDef?.id;
+        // Cursor is local-only (the catalog refuses any other transport), and singular for the
+        // same reason the local Claude endpoint is: the wiring below is scalar.
+        const localCursorDefs = endpointDefinitions.filter((definition) => definition.provider === "cursor");
+        if (localCursorDefs.length > 1) {
+          throw new AppError("CONFIGURATION_ERROR", `at most one cursor endpoint is allowed; found: ${localCursorDefs.map((definition) => definition.id).join(", ")}`);
+        }
+        const localCursorDef = localCursorDefs[0];
+        localCursorEndpointId = localCursorDef?.id;
+        const localCursorWorkspaces = localCursorDef
+          ? new ProjectWorkspacePolicy({
+            ...localWorkspacePolicyOptions,
+            defaultProjectsRoot: localCursorDef.projectsRoot.startsWith("~/")
+              ? resolve(localWorkspacePolicyOptions.userHome, localCursorDef.projectsRoot.slice(2))
+              : localCursorDef.projectsRoot,
+          })
+          : undefined;
         const localClaudeWorkspaces = localClaudeDef
           ? new ProjectWorkspacePolicy({
             ...localWorkspacePolicyOptions,
@@ -3736,6 +3772,37 @@ export async function buildProductionApp(
           },
           ...claudeRuntimeOptions(localClaudeDef.id),
         });
+        // The Cursor endpoint, if one is configured. Its turns run in a plugin process that is a
+        // child of this one, so it is a builtin like the local Claude endpoint rather than
+        // something `createRemote` builds.
+        cursorEndpoint = localCursorDef === undefined ? undefined : new CursorRuntime({
+          id: localCursorDef.id,
+          model: localCursorDef.model!,
+          createPlugin: (handlers) => new PluginProcess({
+            id: "cursor",
+            command: process.execPath,
+            args: [cursorHostAsset, "--sdk", cursorSdkPath(process.env), "--self", cursorHostAsset],
+            // The plugin inherits only what it needs to find the SDK and the user's own Cursor
+            // credentials. HOME is not a convenience: the minted API key lives under it, and the
+            // whole point of this provider is that it uses the user's existing login.
+            env: {
+              HOME: process.env.HOME ?? "",
+              PATH: process.env.PATH ?? "",
+              ...(process.env.CURSOR_API_KEY ? { CURSOR_API_KEY: process.env.CURSOR_API_KEY } : {}),
+            },
+            // The plugin's event frames ARE CursorSessionEvents — `cursor-host/bin.ts` writes
+            // them straight through — but they arrive as plain frames, so they are narrowed
+            // here rather than asserted. A frame that is not one is dropped, not projected.
+            onEvent: (event) => {
+              if (typeof event.sessionId === "string") handlers.onEvent(event as unknown as CursorSessionEvent);
+            },
+            onExit: (reason) => { handlers.onExit(reason); },
+            onStderr: (line) => reportOperationalSafely(report, {
+              level: "warn", code: "cursor_plugin_stderr", component: "cursor_host", reason: line,
+            }),
+          }),
+        });
+        if (localCursorDef) providerRegistry.pin(localCursorDef.id, localCursorDef.provider);
         // Built once at startup from its definition and never rebuilt (a local endpoint change
         // requires a restart), so this is its activation — and the one activation path that does
         // not pass through `createRemote`, since `prepareCandidate` returns builtins early.
@@ -3767,7 +3834,10 @@ export async function buildProductionApp(
         const sshSocketRedirects = new Set<string>();
         endpointManager = new EndpointManager({
           localEndpoint: endpoint,
-          ...(claudeEndpoint ? { builtinEndpoints: [claudeEndpoint] } : {}),
+          builtinEndpoints: [
+            ...(claudeEndpoint ? [claudeEndpoint] : []),
+            ...(cursorEndpoint ? [cursorEndpoint] : []),
+          ],
           catalog: endpointCatalog,
           createRemote: async (definition) => {
             // Activation is the one moment an endpoint's provider is authoritative: the manager
@@ -3781,6 +3851,16 @@ export async function buildProductionApp(
             // builtins map — reject it loudly rather than mis-run it as remote ssh (it has no host).
             if (definition.transport === "local") {
               throw new AppError("CONFIGURATION_ERROR", `local endpoint '${definition.id}' cannot be activated remotely; local endpoint changes require a restart`);
+            }
+            // Every provider this path can actually build, named. Without it a provider the
+            // catalog has learned to PARSE but this path cannot build falls through to the
+            // Codex branch below and is activated as a Codex app-server — installing the Codex
+            // runtime on the host and speaking the Codex protocol to it. That is the same
+            // "quietly routed into another provider's path" failure `historySource` was changed
+            // to prevent, on the one path where it costs a remote install rather than a read.
+            if (definition.provider !== "codex" && definition.provider !== "claude") {
+              throw new AppError("UNSUPPORTED_CAPABILITY",
+                `endpoint '${definition.id}' is provider '${definition.provider}', which has no remote runtime in this build`);
             }
             // host drives the ssh alias (ssh -G, ControlMaster path); id stays the identity/binding key.
             const generation = await planner.createGeneration(definition.id, definition.host!);
@@ -3927,6 +4007,7 @@ export async function buildProductionApp(
         workspaceRouter = new WorkspaceRouter(async (id) => {
           if (id === "local") return localCodexWorkspaces;
           if (id === localClaudeDef?.id) return localClaudeWorkspaces!;
+          if (id === localCursorDef?.id) return localCursorWorkspaces!;
           await endpointManager.ensureReady(id);
           const context = remoteContexts.get(id);
           if (!context) throw new AppError("ENDPOINT_UNAVAILABLE", `SSH workspace host is unavailable: ${id}`);

@@ -1,0 +1,417 @@
+#!/usr/bin/env node
+
+// src/cursor-host/bin.ts
+import { pathToFileURL } from "node:url";
+
+// src/core/errors.ts
+var AppError = class extends Error {
+  constructor(code, message, details) {
+    super(message);
+    this.code = code;
+    this.details = details;
+    this.name = "AppError";
+  }
+  code;
+  details;
+};
+
+// src/plugins/frames.ts
+function encodeFrame(frame) {
+  return `${JSON.stringify(frame)}
+`;
+}
+function decodeFrames(buffer) {
+  const frames = [];
+  let rest = buffer;
+  let index;
+  while ((index = rest.indexOf("\n")) >= 0) {
+    const line = rest.slice(0, index).trim();
+    rest = rest.slice(index + 1);
+    if (!line) continue;
+    try {
+      frames.push(JSON.parse(line));
+    } catch {
+    }
+  }
+  return { frames, rest };
+}
+
+// src/plugins/artifact.ts
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+async function digestFile(path) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return `sha256:${hash.digest("hex")}`;
+}
+
+// src/plugins/manifest.ts
+var PLUGIN_PROTOCOL_VERSION = 1;
+
+// src/cursor-host/session.ts
+var CursorSession = class {
+  constructor(sdk, options) {
+    this.sdk = sdk;
+    this.options = options;
+  }
+  sdk;
+  options;
+  agent;
+  run;
+  activeUuid;
+  closed = false;
+  accepted = /* @__PURE__ */ new Set();
+  listeners = /* @__PURE__ */ new Set();
+  settling;
+  get now() {
+    return (this.options.now ?? Date.now)();
+  }
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  // `resume` reopens an existing agent rather than forking one, so a worker that QiYan restarts
+  // continues its own conversation instead of starting a second one beside it.
+  async open() {
+    if (this.agent) return this.status();
+    this.agent = this.options.agentId === void 0 ? await this.sdk.Agent.create({
+      apiKey: this.options.apiKey,
+      // Required for a local agent, not optional: the SDK refuses to pick one.
+      model: { id: this.options.model },
+      local: { cwd: this.options.cwd },
+      // Inline, per session. The alternative is writing `.cursor/mcp.json` into the user's
+      // own repository, which is not QiYan's file to create.
+      ...this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {}
+    }) : await this.sdk.Agent.resume(this.options.agentId, { apiKey: this.options.apiKey });
+    this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { agentId: this.agent.id, cwd: this.options.cwd, model: this.options.model } });
+    return this.status();
+  }
+  get agentId() {
+    return this.agent?.id;
+  }
+  // False when this uuid was already accepted, so a retry after an ambiguous transport failure
+  // reports "already accepted" instead of queueing a second turn.
+  async send(uuid, text) {
+    if (this.closed) throw new AppError("SESSION_DETACHED", `cursor session is closed: ${this.options.sessionId}`);
+    if (this.accepted.has(uuid)) return false;
+    const agent = this.agent;
+    if (!agent) throw new AppError("UNKNOWN_SESSION", `cursor session is not open: ${this.options.sessionId}`);
+    if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
+    this.accepted.add(uuid);
+    const run = await agent.send(text);
+    this.run = run;
+    this.activeUuid = uuid;
+    this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid });
+    this.settling = this.consume(run, uuid);
+    return true;
+  }
+  // A steer is reported as delivered ONLY when the SDK says `complete_delivered`.
+  // `revert_to_followup` means the text will arrive as a new turn instead, which is a different
+  // outcome and would be a lie to report as a steer.
+  async steer(text) {
+    const run = this.run;
+    if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
+    return await run.steer(text);
+  }
+  async interrupt() {
+    const run = this.run;
+    if (!run) return;
+    await run.cancel();
+    await this.settling;
+  }
+  status() {
+    return {
+      sessionId: this.options.sessionId,
+      activity: this.run ? "working" : "idle",
+      inFlightTurns: this.activeUuid ? [this.activeUuid] : [],
+      backgroundTasks: []
+    };
+  }
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.run) await this.run.cancel().catch(() => void 0);
+    await this.settling?.catch(() => void 0);
+    this.emit({ type: "session/closed", sessionId: this.options.sessionId, at: this.now });
+    this.listeners.clear();
+  }
+  // Drains the run's event stream and settles the turn exactly once, whatever the stream does.
+  // A turn that ends without a terminal event is reported as failed rather than left in flight:
+  // core is waiting on it, and "no answer" is not a state it can reconcile.
+  async consume(run, uuid) {
+    let status = "failed";
+    let result;
+    try {
+      for await (const event of run.stream()) {
+        this.project(event);
+      }
+      const outcome = await run.wait();
+      result = outcome;
+      status = terminalStatus(outcome.status);
+    } catch (error) {
+      status = this.closed ? "interrupted" : "failed";
+      this.emit({
+        type: "session/error",
+        sessionId: this.options.sessionId,
+        at: this.now,
+        message: error instanceof Error ? error.message : String(error)
+      });
+    } finally {
+      this.run = void 0;
+      this.activeUuid = void 0;
+      this.emit({
+        type: "turn/completed",
+        sessionId: this.options.sessionId,
+        at: this.now,
+        uuid,
+        status,
+        ...result === void 0 ? {} : { result }
+      });
+    }
+  }
+  project(event) {
+    if (event.type === "assistant" && event.message) {
+      this.emit({ type: "content/assistant", sessionId: this.options.sessionId, at: this.now, message: event.message });
+      return;
+    }
+    if (event.type === "system" && event.subtype === "init") {
+      this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { ...event } });
+    }
+  }
+  emit(event) {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+      }
+    }
+  }
+};
+function terminalStatus(value) {
+  if (value === "completed" || value === "success") return "completed";
+  if (value === "cancelled" || value === "canceled" || value === "interrupted") return "interrupted";
+  return "failed";
+}
+
+// src/cursor-host/host.ts
+var LocalCursorHost = class {
+  constructor(sdk, options) {
+    this.sdk = sdk;
+    this.options = options;
+  }
+  sdk;
+  options;
+  sessions = /* @__PURE__ */ new Map();
+  unsubscribes = /* @__PURE__ */ new Map();
+  listeners = /* @__PURE__ */ new Set();
+  async open(request) {
+    const existing = this.sessions.get(request.sessionId);
+    if (existing) return existing.status();
+    const session = new CursorSession(this.sdk, {
+      sessionId: request.sessionId,
+      cwd: request.cwd,
+      model: request.model,
+      apiKey: this.options.apiKey,
+      ...this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {},
+      ...request.agentId === void 0 ? {} : { agentId: request.agentId },
+      ...this.options.now ? { now: this.options.now } : {}
+    });
+    this.sessions.set(request.sessionId, session);
+    this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
+      for (const listener of this.listeners) listener(event);
+    }));
+    return await session.open();
+  }
+  async close(sessionId) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    this.sessions.delete(sessionId);
+    await session.close();
+    this.unsubscribes.get(sessionId)?.();
+    this.unsubscribes.delete(sessionId);
+  }
+  async send(sessionId, uuid, text) {
+    return await this.require(sessionId).send(uuid, text);
+  }
+  async steer(sessionId, text) {
+    return await this.require(sessionId).steer(text);
+  }
+  async interrupt(sessionId) {
+    await this.require(sessionId).interrupt();
+  }
+  async status(sessionId) {
+    return this.require(sessionId).status();
+  }
+  async agentId(sessionId) {
+    return this.require(sessionId).agentId;
+  }
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  // The same reading the Claude host gives, in the same shape, so one drain contract serves both
+  // providers and neither one's quirks leak into it.
+  async quiesce() {
+    const sessions = [...this.sessions.values()].map((session) => session.status());
+    const working = sessions.find((session) => session.inFlightTurns.length > 0);
+    return working ? { empty: false, sessions, reason: "turn_in_flight" } : { empty: true, sessions };
+  }
+  async shutdown() {
+    for (const sessionId of [...this.sessions.keys()]) await this.close(sessionId);
+  }
+  require(sessionId) {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new AppError("UNKNOWN_SESSION", `cursor session is not loaded: ${sessionId}`);
+    return session;
+  }
+};
+
+// src/cursor-host/requirements.ts
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+var CURSOR_SDK_AUTH_PATH = join(homedir(), ".cursor", "sdk", "auth.json");
+async function loadCursorSdk(importer) {
+  let module;
+  try {
+    module = await importer();
+  } catch (error) {
+    throw new AppError(
+      "UNSUPPORTED_CAPABILITY",
+      `@cursor/sdk is not installed on this machine: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+  const sdk = module;
+  if (!sdk.Agent || typeof sdk.Agent.create !== "function") {
+    throw new AppError("UNSUPPORTED_CAPABILITY", "@cursor/sdk is installed but exposes no Agent.create");
+  }
+  return sdk;
+}
+async function readCursorApiKey(path = CURSOR_SDK_AUTH_PATH, env = process.env) {
+  const fromEnv = env.CURSOR_API_KEY;
+  if (fromEnv) return { apiKey: fromEnv };
+  let raw;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch {
+    throw new AppError(
+      "CONFIGURATION_ERROR",
+      `no Cursor API key: run \`qiyan-bot cursor-login\` (the Cursor CLI's own login does not produce one)`
+    );
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new AppError("CONFIGURATION_ERROR", `Cursor API key store at ${path} is not valid JSON`);
+  }
+  const record = parsed;
+  if (typeof record.apiKey !== "string" || record.apiKey.length === 0) {
+    throw new AppError("CONFIGURATION_ERROR", `Cursor API key store at ${path} holds no apiKey`);
+  }
+  return {
+    apiKey: record.apiKey,
+    ...typeof record.apiKeyExpiresAtMs === "number" ? { apiKeyExpiresAtMs: record.apiKeyExpiresAtMs } : {}
+  };
+}
+
+// src/cursor-host/bin.ts
+function parseCursorHostArgs(argv) {
+  const value = (name) => {
+    const index = argv.indexOf(name);
+    const found = index < 0 ? void 0 : argv[index + 1];
+    return found === void 0 || found.startsWith("--") ? void 0 : found;
+  };
+  const sdkPath = value("--sdk");
+  if (!sdkPath) throw new AppError("CONFIGURATION_ERROR", "qiyan-cursor-host requires --sdk <path>");
+  return {
+    sdkPath,
+    selfPath: value("--self") ?? process.argv[1] ?? "",
+    ...value("--mcp-config") === void 0 ? {} : { mcpConfig: value("--mcp-config") }
+  };
+}
+async function serveCursorHost(options, io) {
+  const sdk = await loadCursorSdk(() => import(pathToFileURL(options.sdkPath).href));
+  const { apiKey } = await readCursorApiKey();
+  const host = new LocalCursorHost(sdk, {
+    apiKey,
+    ...options.mcpConfig ? { mcpServers: JSON.parse(options.mcpConfig) } : {}
+  });
+  io.write(encodeFrame({
+    manifest: {
+      id: "cursor",
+      protocolVersion: PLUGIN_PROTOCOL_VERSION,
+      contentDigest: await digestFile(options.selfPath),
+      // Data, not identity: the dispatcher asks these, never `provider === "cursor"`.
+      capabilities: { steer: true, cancel: true, resume: true }
+    }
+  }));
+  host.subscribe((event) => {
+    io.write(encodeFrame({ event: { ...event } }));
+  });
+  let buffer = "";
+  for await (const chunk of io.input) {
+    buffer += chunk;
+    const { frames, rest } = decodeFrames(buffer);
+    buffer = rest;
+    for (const frame of frames) await dispatch(host, frame, io.write);
+  }
+}
+async function dispatch(host, frame, write) {
+  const request = frame.request;
+  if (!request) return;
+  if (request.method === "shutdown") {
+    await host.shutdown().catch(() => void 0);
+    process.exit(0);
+  }
+  if (frame.id === void 0) return;
+  try {
+    write(encodeFrame({ id: frame.id, result: await invoke(host, request.method, request.params ?? []) }));
+  } catch (error) {
+    const code = error instanceof AppError ? error.code : "ENDPOINT_UNAVAILABLE";
+    write(encodeFrame({ id: frame.id, error: { code, message: error instanceof Error ? error.message : String(error) } }));
+  }
+}
+async function invoke(host, method, params) {
+  switch (method) {
+    case "open":
+      return await host.open(params[0]);
+    case "close":
+      return await host.close(params[0]);
+    case "send":
+      return await host.send(params[0], params[1], params[2]);
+    case "steer":
+      return await host.steer(params[0], params[1]);
+    case "interrupt":
+      return await host.interrupt(params[0]);
+    case "status":
+      return await host.status(params[0]);
+    case "agentId":
+      return await host.agentId(params[0]);
+    case "quiesce":
+      return await host.quiesce();
+    default:
+      throw new AppError("UNSUPPORTED_CAPABILITY", `cursor host does not implement ${method}`);
+  }
+}
+if (process.argv[1] !== void 0 && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.stdin.setEncoding("utf8");
+  void serveCursorHost(parseCursorHostArgs(process.argv.slice(2)), {
+    write: (line) => {
+      process.stdout.write(line);
+    },
+    input: process.stdin
+  }).catch((error) => {
+    process.stderr.write(`qiyan-cursor-host: ${error instanceof Error ? error.message : String(error)}
+`);
+    process.exit(1);
+  });
+}
+export {
+  parseCursorHostArgs,
+  serveCursorHost
+};

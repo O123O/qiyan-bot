@@ -1,9 +1,43 @@
 {
-  // The key is an alias from your OpenSSH configuration.
+  // Every endpoint has an orthogonal PROVIDER (which agent runs the turns) and TRANSPORT
+  // (where it runs). The key is the endpoint id; for ssh endpoints it is matched with `host`,
+  // an alias from your OpenSSH configuration.
   "version": 1,
   "endpoints": {
+    // Codex over ssh.
     "devbox": {
-      "type": "ssh",
+      "provider": "codex",
+      "transport": "ssh",
+      "host": "devbox",
+      "projects_root": "~/qiyan-projects"
+    },
+
+    // Claude on this machine. `command` is the Claude CLI the Agent SDK drives.
+    "claude-local": {
+      "provider": "claude",
+      "transport": "local",
+      "command": "claude",
+      "projects_root": "~/qiyan-projects"
+    },
+
+    // Cursor on this machine, run through @cursor/sdk in a plugin process.
+    //
+    // Two prerequisites, both on this machine and neither managed by QiYan:
+    //   1. `npm i -g @cursor/sdk` — not bundled, because it is yours, the same way the Claude
+    //      Agent SDK is. Set CURSOR_SDK_PATH if it is not globally installed.
+    //   2. `qiyan-bot cursor-login` — the Cursor CLI's own login does NOT produce what the SDK
+    //      needs. `cursor-agent` can be working perfectly on this machine and the SDK still has
+    //      no credential: the CLI holds OAuth tokens, while the SDK accepts a minted user API
+    //      key and nothing else. The key is account-level, so one login covers every endpoint.
+    //
+    // `model` is required here where it is optional elsewhere: the SDK refuses to pick one for
+    // a local agent, so an endpoint without it would configure cleanly and fail at its first
+    // turn. Local only — a remote Cursor endpoint would need a supervised runtime on the far
+    // machine, which does not exist yet.
+    "cursor-local": {
+      "provider": "cursor",
+      "transport": "local",
+      "model": "composer-1",
       "projects_root": "~/qiyan-projects"
     }
   }
