@@ -436,8 +436,12 @@ lifecycle. Registering it through the registry is enough.
   that `sendAttachment` would re-open (`delivery-worker.ts:156`). Pre-existing, but rule 5 makes it
   reachable far more often. (`confirm` is idempotent at `:117`, and the double-release guard at
   `:187-193` is sound.)
-- **Open:** the per-adapter `DeliveryWorker` pause (§5 rule 5) needs a test that kills a plugin
-  mid-send and proves neither a drop nor a duplicate results.
+- **Closed:** the per-adapter `DeliveryWorker` pause (§5 rule 5) now has the test that kills a
+  plugin mid-send and proves neither a drop nor a duplicate results
+  (`tests/plugins/chat-drain.test.ts`). It also found a hole while being written: the pause
+  awaited the worker's global drain cycle, which does not track a send entered through a DIRECT
+  `processOne` — the path the web surface uses — so it could return while one was still inside
+  `sendMessage`.
 - **Rejected, kept on the record: "goal custody"** — QiYan reads the objective, takes durable custody,
   sends `/goal clear`, swaps, then reinstalls. Reviewed and cut, because three things the code
   contradicts or cannot establish:
@@ -537,5 +541,12 @@ document someone will act on as though all of it does.
   no operator surface, tool or scheduler calls them. That is deliberate: a swap path with no
   caller is inert, while a swap path wired to a live endpoint before the Cursor integration
   exists would have nothing safe to practise on.
+- **Telegram still has no core-side durable inbox,** so an out-of-process Telegram plugin
+  remains impossible for the reason P5 gives: `acceptChatSource` commits its native checkpoint
+  inside a synchronous sqlite transaction, which a cross-process RPC cannot be awaited in. The
+  ledger above makes Telegram's OUTBOUND half swappable; the inbound half still needs the inbox.
+- **The chat protocol has no chunked `sendDocument` framing** (§3 item 2). It is only needed once
+  a chat adapter actually runs out of process, which nothing does yet, and a streaming protocol
+  with no consumer would be designed against guesses.
 - **No canary has run,** so §7's three artifacts have never been produced by a real swap. The
   check that demands them exists; the thing it checks does not yet happen.

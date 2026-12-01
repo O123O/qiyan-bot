@@ -71,32 +71,41 @@ test("the newest migration reaches a database that stopped at the entry before i
   };
   assert.equal(columns().has("recovery_started_at"), true);
 
-  // Rewind to the state of a deployed ledger that ran every entry but the last: drop what that
-  // entry adds, and forget it ran. The artifact is whatever the NEWEST entry creates — today the
-  // per-adapter delivery index a chat plugin swap needs; this assertion moves with the list.
-  const indexes = (): Set<string> => {
-    const db = new DatabaseSync(path);
+  // Rewind to the state of a deployed ledger that ran every entry but the last, WITHOUT naming
+  // what that entry does. Two earlier versions of this test named its artifact — a column, then
+  // an index — and each was broken by the next migration appended after it, which is the same
+  // shape of mistake it exists to catch. So: build a ledger that ran entries 1..N-1 and nothing
+  // else, open it, and require the schema to match a fresh database exactly.
+  built.close();
+  const schemaOf = (file: string): string => {
+    const db = new DatabaseSync(file);
     try {
-      return new Set((db.prepare("PRAGMA index_list(deliveries)").all() as Array<{ name: string }>).map((row) => row.name));
+      return (db.prepare(`SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`).all() as Array<Record<string, unknown>>)
+        .map((row) => JSON.stringify(row)).join("\n");
     } finally { db.close(); }
   };
-  assert.equal(indexes().has("deliveries_adapter_state_idx"), true, "a fresh database has it");
-  built.exec("DROP INDEX deliveries_adapter_state_idx");
-  built.prepare("DELETE FROM schema_migrations WHERE version = ?").run(version);
-  built.close();
+  const fresh = schemaOf(path);
 
-  const upgraded = openDatabase(path);
+  const stalePath = join(root, "stale.sqlite3");
+  const stale = new DatabaseSync(stalePath);
+  stale.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)");
+  for (const [index, migration] of migrations.slice(0, -1).entries()) {
+    if (typeof migration === "function") migration(stale as never); else stale.exec(migration ?? "");
+    stale.prepare("INSERT INTO schema_migrations(version) VALUES (?)").run(index + 1);
+  }
+  stale.close();
+
+  const upgraded = openDatabase(stalePath);
   t.after(() => { upgraded.close(); });
-  assert.equal(indexes().has("deliveries_adapter_state_idx"), true,
-    "the newest migration must be reachable, or an existing database never receives it");
   assert.equal(
     Number((upgraded.prepare("SELECT MAX(version) AS v FROM schema_migrations").get() as { v: number }).v),
     migrations.length,
-    "and the ledger is back at the newest version",
+    "the newest migration must be reachable, or an existing database never receives it",
   );
-  // The column from the entry before it is untouched, which is what makes the rewind above a
-  // test of reachability rather than of repair.
-  assert.equal(columns().has("recovery_started_at"), true);
+  assert.equal(schemaOf(stalePath), fresh,
+    "and it must leave the same schema a fresh database has, whatever that entry creates");
+
   const operations = new OperationStore(upgraded);
   operations.createSourceContext({ id: "ctx", kind: "telegram", sourceId: "s", rawText: "/restart", attachmentIds: [] });
   const record = operations.prepare({
