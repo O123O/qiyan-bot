@@ -61,6 +61,10 @@ var CursorSession = class {
   activeUuid;
   closed = false;
   accepted = /* @__PURE__ */ new Set();
+  // The live task set, keyed so a repeat report replaces rather than appends. The SDK's task
+  // message carries no id of its own, so the key is its text — which is what distinguishes one
+  // task from another in the only information the message provides.
+  tasks = /* @__PURE__ */ new Map();
   listeners = /* @__PURE__ */ new Set();
   settling;
   get now() {
@@ -107,13 +111,20 @@ var CursorSession = class {
     this.settling = this.consume(run, uuid);
     return true;
   }
-  // A steer is reported as delivered ONLY when the SDK says `complete_delivered`.
-  // `revert_to_followup` means the text will arrive as a new turn instead, which is a different
-  // outcome and would be a lie to report as a steer.
+  // Normalised to the three things the CALLER has to do, because that is what the outcome is
+  // for: "delivered" (the turn has it, or the server queued it — either way ownership has
+  // transferred and nothing more is sent) or "resend" (the SDK did not take it).
   async steer(text) {
     const run = this.run;
     if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
-    return await run.steer(text);
+    const outcome = await run.steer(text);
+    if (outcome === "complete_delivered") return "delivered";
+    if (outcome === "revert_to_followup") return "resend";
+    if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") return "delivered";
+    throw new AppError(
+      "OPERATION_UNCERTAIN",
+      `cursor returned an unrecognised steer outcome: ${JSON.stringify(outcome)}`
+    );
   }
   async interrupt() {
     const run = this.run;
@@ -126,8 +137,20 @@ var CursorSession = class {
       sessionId: this.options.sessionId,
       activity: this.run ? "working" : "idle",
       inFlightTurns: this.activeUuid ? [this.activeUuid] : [],
-      backgroundTasks: []
+      // Reported as "subagent" because that is what a Cursor task is — a `Task` child with its
+      // own session. QiYan's two kinds exist because the Web UI reports them separately.
+      backgroundTasks: [...this.tasks.values()].map((task) => ({ kind: "subagent", ...task }))
     };
+  }
+  // The manual half of compaction, which is the CLI's `/summarize`. The automatic half arrives
+  // through the same `summary` message and needs no caller.
+  async compact() {
+    const agent = this.agent;
+    if (!agent) throw new AppError("UNKNOWN_SESSION", `cursor session is not open: ${this.options.sessionId}`);
+    if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
+    const run = await agent.summarize();
+    for await (const event of run.stream()) this.project(event);
+    await run.wait();
   }
   async close() {
     if (this.closed) return;
@@ -161,6 +184,10 @@ var CursorSession = class {
     } finally {
       this.run = void 0;
       this.activeUuid = void 0;
+      if (this.tasks.size > 0) {
+        this.tasks.clear();
+        this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [] });
+      }
       this.emit({
         type: "turn/completed",
         sessionId: this.options.sessionId,
@@ -172,6 +199,19 @@ var CursorSession = class {
     }
   }
   project(event) {
+    if (event.type === "summary") {
+      if (event.status === "running") return;
+      if (event.status === "error") {
+        this.emit({ type: "session/error", sessionId: this.options.sessionId, at: this.now, message: "cursor summarization failed" });
+        return;
+      }
+      this.emit({ type: "session/compacted", sessionId: this.options.sessionId, at: this.now, trigger: "summary" });
+      return;
+    }
+    if (event.type === "task") {
+      this.trackTask(event);
+      return;
+    }
     if (event.type === "assistant" && event.message) {
       this.emit({ type: "content/assistant", sessionId: this.options.sessionId, at: this.now, message: event.message });
       return;
@@ -179,6 +219,21 @@ var CursorSession = class {
     if (event.type === "system" && event.subtype === "init") {
       this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { ...event } });
     }
+  }
+  // A task message carries a status and text and no id. "completed"/"done"/"error" retire it;
+  // anything else is a task that is still live. The whole set is republished on every change so
+  // a consumer never keeps its own counters.
+  trackTask(event) {
+    const text = typeof event.text === "string" ? event.text : "";
+    const key = text || "task";
+    const status = typeof event.status === "string" ? event.status : "running";
+    if (status === "completed" || status === "done" || status === "error" || status === "cancelled") {
+      if (!this.tasks.delete(key)) return;
+    } else {
+      if (this.tasks.has(key)) return;
+      this.tasks.set(key, { taskId: key, ...text ? { description: text } : {}, startedAt: this.now });
+    }
+    this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [...this.tasks.values()] });
   }
   emit(event) {
     for (const listener of this.listeners) {
@@ -241,6 +296,9 @@ var LocalCursorHost = class {
   async interrupt(sessionId) {
     await this.require(sessionId).interrupt();
   }
+  async compact(sessionId) {
+    await this.require(sessionId).compact();
+  }
   async status(sessionId) {
     return this.require(sessionId).status();
   }
@@ -258,7 +316,10 @@ var LocalCursorHost = class {
   async quiesce() {
     const sessions = [...this.sessions.values()].map((session) => session.status());
     const working = sessions.find((session) => session.inFlightTurns.length > 0);
-    return working ? { empty: false, sessions, reason: "turn_in_flight" } : { empty: true, sessions };
+    if (working) return { empty: false, sessions, reason: "turn_in_flight" };
+    const busy = sessions.find((session) => session.backgroundTasks.length > 0);
+    if (busy) return { empty: false, sessions, reason: "background_tasks" };
+    return { empty: true, sessions };
   }
   async shutdown() {
     for (const sessionId of [...this.sessions.keys()]) await this.close(sessionId);
@@ -388,6 +449,8 @@ async function invoke(host, method, params) {
       return await host.steer(params[0], params[1]);
     case "interrupt":
       return await host.interrupt(params[0]);
+    case "compact":
+      return await host.compact(params[0]);
     case "status":
       return await host.status(params[0]);
     case "agentId":

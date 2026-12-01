@@ -9,6 +9,11 @@ import type { CursorAgent, CursorRun, CursorSdk, CursorStreamEvent } from "./sdk
 
 export type CursorSessionEvent =
   | { type: "session/init"; sessionId: string; at: number; message: Record<string, unknown> }
+  // Compaction happened — automatically, or because `summarize()` asked for it. QiYan drives
+  // compaction through a tool and needs the boundary to know the command actually took effect.
+  | { type: "session/compacted"; sessionId: string; at: number; trigger: string }
+  // The live task set after any change, so a consumer never maintains its own counters.
+  | { type: "task/set"; sessionId: string; at: number; tasks: Array<{ taskId: string; description?: string; startedAt: number }> }
   | { type: "session/error"; sessionId: string; at: number; message: string }
   | { type: "session/closed"; sessionId: string; at: number }
   | { type: "turn/accepted"; sessionId: string; at: number; uuid: string }
@@ -19,10 +24,7 @@ export interface CursorSessionStatus {
   sessionId: string;
   activity: "idle" | "working";
   inFlightTurns: string[];
-  // Cursor has no equivalent of Claude's backgrounded tasks, so this is always empty. It is
-  // reported anyway so a quiesce reading has the same shape for both providers and the drain
-  // contract does not need to know which it is looking at.
-  backgroundTasks: never[];
+  backgroundTasks: Array<{ taskId: string; kind: "subagent" | "background"; description?: string; startedAt: number }>;
 }
 
 export interface CursorSessionOptions {
@@ -41,6 +43,10 @@ export class CursorSession {
   private activeUuid: string | undefined;
   private closed = false;
   private readonly accepted = new Set<string>();
+  // The live task set, keyed so a repeat report replaces rather than appends. The SDK's task
+  // message carries no id of its own, so the key is its text — which is what distinguishes one
+  // task from another in the only information the message provides.
+  private readonly tasks = new Map<string, { taskId: string; description?: string; startedAt: number }>();
   private readonly listeners = new Set<(event: CursorSessionEvent) => void>();
   private settling: Promise<void> | undefined;
 
@@ -91,13 +97,19 @@ export class CursorSession {
     return true;
   }
 
-  // A steer is reported as delivered ONLY when the SDK says `complete_delivered`.
-  // `revert_to_followup` means the text will arrive as a new turn instead, which is a different
-  // outcome and would be a lie to report as a steer.
-  async steer(text: string): Promise<"complete_delivered" | "revert_to_followup"> {
+  // Normalised to the three things the CALLER has to do, because that is what the outcome is
+  // for: "delivered" (the turn has it, or the server queued it — either way ownership has
+  // transferred and nothing more is sent) or "resend" (the SDK did not take it).
+  async steer(text: string): Promise<"delivered" | "resend"> {
     const run = this.run;
     if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
-    return await run.steer(text);
+    const outcome = await run.steer(text);
+    if (outcome === "complete_delivered") return "delivered";
+    if (outcome === "revert_to_followup") return "resend";
+    // The object form. Checking it as a string would take the wrong branch silently.
+    if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") return "delivered";
+    throw new AppError("OPERATION_UNCERTAIN",
+      `cursor returned an unrecognised steer outcome: ${JSON.stringify(outcome)}`);
   }
 
   async interrupt(): Promise<void> {
@@ -112,8 +124,23 @@ export class CursorSession {
       sessionId: this.options.sessionId,
       activity: this.run ? "working" : "idle",
       inFlightTurns: this.activeUuid ? [this.activeUuid] : [],
-      backgroundTasks: [],
+      // Reported as "subagent" because that is what a Cursor task is — a `Task` child with its
+      // own session. QiYan's two kinds exist because the Web UI reports them separately.
+      backgroundTasks: [...this.tasks.values()].map((task) => ({ kind: "subagent" as const, ...task })),
     };
+  }
+
+  // The manual half of compaction, which is the CLI's `/summarize`. The automatic half arrives
+  // through the same `summary` message and needs no caller.
+  async compact(): Promise<void> {
+    const agent = this.agent;
+    if (!agent) throw new AppError("UNKNOWN_SESSION", `cursor session is not open: ${this.options.sessionId}`);
+    if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
+    const run = await agent.summarize();
+    // Drained so the summary message is seen and projected before this returns: the caller is
+    // waiting for evidence that compaction actually happened, not for the request to be sent.
+    for await (const event of run.stream()) this.project(event);
+    await run.wait();
   }
 
   async close(): Promise<void> {
@@ -150,6 +177,13 @@ export class CursorSession {
     } finally {
       this.run = undefined;
       this.activeUuid = undefined;
+      // A `Task` child is spawned inside its parent's run, so it cannot outlive it. Clearing
+      // here is what keeps a dropped "completed" message from leaving a task live forever —
+      // which would make the session permanently unswappable.
+      if (this.tasks.size > 0) {
+        this.tasks.clear();
+        this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [] });
+      }
       this.emit({
         type: "turn/completed", sessionId: this.options.sessionId, at: this.now, uuid, status,
         ...(result === undefined ? {} : { result }),
@@ -158,6 +192,22 @@ export class CursorSession {
   }
 
   private project(event: CursorStreamEvent): void {
+    // Compaction, automatic or asked for. Only the completion is published: a boundary that has
+    // not happened yet is not a boundary.
+    if (event.type === "summary") {
+      if (event.status === "running") return;
+      if (event.status === "error") {
+        // Documented as leaving the conversation unchanged, so it is NOT a compaction boundary.
+        this.emit({ type: "session/error", sessionId: this.options.sessionId, at: this.now, message: "cursor summarization failed" });
+        return;
+      }
+      this.emit({ type: "session/compacted", sessionId: this.options.sessionId, at: this.now, trigger: "summary" });
+      return;
+    }
+    if (event.type === "task") {
+      this.trackTask(event);
+      return;
+    }
     if (event.type === "assistant" && event.message) {
       this.emit({ type: "content/assistant", sessionId: this.options.sessionId, at: this.now, message: event.message });
       return;
@@ -165,6 +215,22 @@ export class CursorSession {
     if (event.type === "system" && event.subtype === "init") {
       this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { ...event } });
     }
+  }
+
+  // A task message carries a status and text and no id. "completed"/"done"/"error" retire it;
+  // anything else is a task that is still live. The whole set is republished on every change so
+  // a consumer never keeps its own counters.
+  private trackTask(event: CursorStreamEvent): void {
+    const text = typeof event.text === "string" ? event.text : "";
+    const key = text || "task";
+    const status = typeof event.status === "string" ? event.status : "running";
+    if (status === "completed" || status === "done" || status === "error" || status === "cancelled") {
+      if (!this.tasks.delete(key)) return;
+    } else {
+      if (this.tasks.has(key)) return;
+      this.tasks.set(key, { taskId: key, ...(text ? { description: text } : {}), startedAt: this.now });
+    }
+    this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [...this.tasks.values()] });
   }
 
   private emit(event: CursorSessionEvent): void {

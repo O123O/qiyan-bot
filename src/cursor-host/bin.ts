@@ -98,6 +98,7 @@ async function invoke(host: LocalCursorHost, method: string, params: readonly un
     case "send": return await host.send(params[0] as string, params[1] as string, params[2] as string);
     case "steer": return await host.steer(params[0] as string, params[1] as string);
     case "interrupt": return await host.interrupt(params[0] as string);
+    case "compact": return await host.compact(params[0] as string);
     case "status": return await host.status(params[0] as string);
     case "agentId": return await host.agentId(params[0] as string);
     case "quiesce": return await host.quiesce();

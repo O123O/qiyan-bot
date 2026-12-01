@@ -21,18 +21,29 @@ export interface CursorStreamEvent {
   readonly [key: string]: unknown;
 }
 
+// The SDK's own shape: two bare strings, or an object for the queued case. Modelled exactly,
+// because a `!== "complete_delivered"` check against an OBJECT silently takes the wrong branch.
+export type SteerAckOutcome =
+  | "complete_delivered"
+  | "revert_to_followup"
+  | { outcome: "queued"; run?: unknown };
+
 export interface CursorRun {
   readonly id: string;
   stream(): AsyncIterable<CursorStreamEvent>;
-  // Local runs only. "complete_delivered" means the steer reached the running turn.
+  // Local runs only. VERIFIED against the SDK's own definition of SteerAckOutcome, which states
+  // what the caller must do with each:
   //
-  // "revert_to_followup" is NOT VERIFIED here, and the two possible readings differ in a way
-  // that matters: either the SDK has already queued the text to arrive as its own turn, or it
-  // delivered nothing. QiYan assumes the first — the name says "revert TO followup", and under
-  // the second reading the cost of being wrong is the owner's instruction reaching a coding
-  // agent twice, which is worse than a steer they can simply repeat. So the outcome is reported
-  // as uncertain and nothing is re-sent automatically. See §11 of the harness design.
-  steer(text: string): Promise<"complete_delivered" | "revert_to_followup">;
+  //   "complete_delivered"    drop it, the turn has it
+  //   "revert_to_followup"    SEND IT as an ordinary follow-up — the SDK did not take it
+  //   { outcome: "queued" }   drop it, the server queued it as a follow-up itself
+  //
+  // Ownership transfers on "complete_delivered" and "queued"; it stays with the caller on
+  // "revert_to_followup". So a re-send is required there, not merely permitted — an earlier
+  // reading of this as "the SDK will deliver it" would have dropped the owner's steer entirely.
+  // "confirm_steering" is documented as never observable here, because `steer` stays pending
+  // through it and settles on whichever terminal outcome follows.
+  steer(text: string): Promise<SteerAckOutcome>;
   cancel(): Promise<void>;
   wait(): Promise<CursorRunResult>;
 }
@@ -40,6 +51,10 @@ export interface CursorRun {
 export interface CursorAgent {
   readonly id: string;
   send(input: string | { text: string }): Promise<CursorRun>;
+  // The CLI's `/summarize`: compacts the conversation now to free context. Compaction also
+  // happens AUTOMATICALLY, and both report through the same `summary` stream message — so
+  // observing it and triggering it are two separate jobs, not one.
+  summarize(): Promise<CursorRun>;
 }
 
 export interface CursorAgentFactory {

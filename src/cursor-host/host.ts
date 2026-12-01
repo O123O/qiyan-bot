@@ -61,11 +61,13 @@ export class LocalCursorHost {
     return await this.require(sessionId).send(uuid, text);
   }
 
-  async steer(sessionId: string, text: string): Promise<"complete_delivered" | "revert_to_followup"> {
+  async steer(sessionId: string, text: string): Promise<"delivered" | "resend"> {
     return await this.require(sessionId).steer(text);
   }
 
   async interrupt(sessionId: string): Promise<void> { await this.require(sessionId).interrupt(); }
+
+  async compact(sessionId: string): Promise<void> { await this.require(sessionId).compact(); }
 
   async status(sessionId: string): Promise<CursorSessionStatus> { return this.require(sessionId).status(); }
 
@@ -81,9 +83,13 @@ export class LocalCursorHost {
   async quiesce(): Promise<QuiesceReport> {
     const sessions = [...this.sessions.values()].map((session) => session.status());
     const working = sessions.find((session) => session.inFlightTurns.length > 0);
-    return working
-      ? { empty: false, sessions, reason: "turn_in_flight" }
-      : { empty: true, sessions };
+    if (working) return { empty: false, sessions, reason: "turn_in_flight" };
+    // Checked as well as turns. A task is believed to live inside its parent run, so this should
+    // never be the deciding reason — but a swap must not depend on that belief being right, and
+    // reporting it costs nothing if it is.
+    const busy = sessions.find((session) => session.backgroundTasks.length > 0);
+    if (busy) return { empty: false, sessions, reason: "background_tasks" };
+    return { empty: true, sessions };
   }
 
   async shutdown(): Promise<void> {

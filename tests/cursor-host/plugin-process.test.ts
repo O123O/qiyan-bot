@@ -15,21 +15,32 @@ const asset = resolve(dirname(fileURLToPath(import.meta.url)), "../../assets/qiy
 const FAKE_SDK = `
 let runs = 0;
 class Run {
-  constructor(text) { this.id = "run-" + (++runs); this.text = text; this.done = false; }
+  constructor(text) { this.id = "run-" + (++runs); this.text = text; this.done = false; this.events = []; }
   // A run whose text begins with "hold" stays open until it is cancelled, so a test can steer a
   // turn that is genuinely still running. Anything else settles at once.
   async *stream() {
+    for (const event of this.events) yield event;
+    if (this.events.length > 0) return;
     yield { type: "assistant", message: { content: "echo: " + this.text } };
     if (!this.text.startsWith("hold")) return;
     while (!this.done) await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  async steer(text) { return text.startsWith("late") ? "revert_to_followup" : "complete_delivered"; }
+  async steer(text) {
+    if (text.startsWith("late")) return "revert_to_followup";
+    if (text.startsWith("queue")) return { outcome: "queued" };
+    return "complete_delivered";
+  }
   async cancel() { this.done = true; }
   async wait() { return { status: "completed" }; }
 }
 class Agent {
   constructor(id) { this.id = id; }
   async send(input) { return new Run(typeof input === "string" ? input : input.text); }
+  async summarize() {
+    const run = new Run("summarize");
+    run.events = [{ type: "summary", status: "completed" }];
+    return run;
+  }
   static async create(options) { Agent.created.push(options); return new Agent("agent-created"); }
   static async resume(agentId) { Agent.resumed.push(agentId); return new Agent(agentId); }
 }
@@ -106,15 +117,18 @@ test("the built plugin resumes an existing agent instead of creating a second on
   }
 });
 
-test("the built plugin reports a steer's true outcome across the wire", async () => {
+test("the built plugin normalises every steer outcome across the wire", async () => {
   const { process: cursor } = await plugin();
   await cursor.start();
   try {
     await cursor.request("open", [{ sessionId: "s1", cwd: "/w", model: "composer-1" }]);
     await cursor.request("send", ["s1", "turn-1", "hold for steering"]);
 
-    assert.equal(await cursor.request("steer", ["s1", "also check tests"]), "complete_delivered");
-    assert.equal(await cursor.request("steer", ["s1", "late thought"]), "revert_to_followup");
+    // Normalised to what the caller must do, across the real wire: the SDK's three outcomes
+    // collapse to "delivered" (ownership transferred) or "resend" (it stayed with us).
+    assert.equal(await cursor.request("steer", ["s1", "also check tests"]), "delivered");
+    assert.equal(await cursor.request("steer", ["s1", "late thought"]), "resend");
+    assert.equal(await cursor.request("steer", ["s1", "queue this"]), "delivered");
     await cursor.request("interrupt", ["s1"]);
   } finally {
     await cursor.stop();
@@ -189,3 +203,19 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<vo
   }
   throw new Error("timed out waiting for the plugin");
 }
+
+// Compaction over the real wire, manual half. The automatic half needs no caller and arrives on
+// the same message.
+test("the built plugin compacts on request", async () => {
+  const { process: cursor, events } = await plugin();
+  await cursor.start();
+  try {
+    await cursor.request("open", [{ sessionId: "s1", cwd: "/w", model: "composer-1" }]);
+
+    await cursor.request("compact", ["s1"]);
+
+    assert.equal(events.some((event) => event.type === "session/compacted"), true);
+  } finally {
+    await cursor.stop();
+  }
+});

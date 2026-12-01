@@ -529,7 +529,26 @@ document someone will act on as though all of it does.
 
 ### Not built
 
-- **Cursor history is not readable, and nothing else about Cursor is missing.** `CursorRuntime`
+- **Three capabilities were recorded here as things Cursor does not have, and all three were
+  wrong.** Reading the installed `@cursor/sdk` type definitions settled it. Two are now built:
+  - **Subagents and tasks — BUILT.** `SDKTaskMessage` is tracked as a live set, republished on
+    every change, reported in the session status and counted by `quiesce`. A task is cleared
+    when its parent turn settles, because a `Task` child is spawned inside that run and a
+    dropped "completed" message would otherwise leave a session unswappable forever.
+  - **Compaction — BUILT, both halves.** It happens automatically AND can be asked for
+    (`agent.summarize()`, the CLI's `/summarize`), and both report through the same `summary`
+    message — so observing it and triggering it are two jobs. `thread/compact/start` waits for
+    the boundary rather than for the request to be sent, and a `status: "error"` summary is not
+    reported as a boundary, because the SDK documents it as leaving the conversation unchanged.
+  - **Goals — still refused, now for the right reason.** `local-goal-continuation` exposes
+    CONTINUING an active goal; nothing in the SDK reads or sets one, so QiYan has nothing to
+    answer `thread/goal/get` with. Worth knowing: for a local run the client owns continuation,
+    so a Cursor goal stalls unless QiYan drives it — the mirror image of Claude, where the loop
+    is the CLI's own and QiYan cannot stop it.
+  Still unwired: attachments beyond text input, `SDKUsageMessage` token accounting, and
+  `thread/tasks/stop` (tasks are reported, but the SDK offers no stop for an individual one —
+  `turn/interrupt` ends the run they live in).
+- **Cursor history is not readable.** `CursorRuntime`
   (`src/endpoints/cursor-runtime.ts`) answers the app-server surface for a `cursor` catalog
   entry, and a configured endpoint is built at startup as a builtin — the plugin is a child of
   QiYan, so there is no remote runtime to supervise. What a Cursor worker cannot do is show its
@@ -546,15 +565,14 @@ document someone will act on as though all of it does.
   until something intervenes, which is what it did before the bound. Not worth new shared retry
   machinery on a path that only opens after an ambiguous transport failure. What would change
   the answer: uncertain deliveries ceasing to be rare.
-- **What `revert_to_followup` means is unverified, and QiYan takes the cautious reading.** The
-  SDK answers a steer with `complete_delivered` or `revert_to_followup`, and the second has two
-  possible meanings that differ in the direction that matters: either the SDK has already queued
-  the text to arrive as its own turn, or it delivered nothing. QiYan assumes the first — the name
-  says "revert TO followup" — and so reports the steer as OPERATION_UNCERTAIN rather than the
-  OPERATION_CONFLICT that would make the dispatcher re-send it. If the other reading is true, the
-  owner is told their steer did not land and can repeat it; if this one is true and QiYan re-sent,
-  the owner's instruction reaches a coding agent twice and it writes the files twice. A spike
-  settles it: steer a live run, then read the agent's own message list for one copy or two.
+- **`revert_to_followup` is RESOLVED, and the cautious guess was the wrong one.** The SDK
+  defines `SteerAckOutcome` as what the caller must do: `complete_delivered` → drop it, the turn
+  has it; `revert_to_followup` → **send it as an ordinary follow-up**; `{ outcome: "queued" }` →
+  drop it, the server queued it. Ownership transfers on the first and third and STAYS WITH THE
+  CALLER on the second. So a re-send is required there, and the "cautious" reading — report it
+  uncertain and send nothing — would have dropped the owner's steer entirely. There is also a
+  third, object-shaped outcome that a `!== "complete_delivered"` string check takes the wrong
+  branch on. All three are handled, and `confirm_steering` is documented as never observable.
 - **No Cursor turn has been run against the real SDK.** Everything below the SDK boundary is
   exercised, including the SHIPPED bundle: `tests/cursor-host/plugin-process.test.ts` spawns
   `assets/qiyan-cursor-host.mjs` itself, with a stand-in SDK on disk, and drives the handshake,
