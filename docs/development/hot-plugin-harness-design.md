@@ -1,6 +1,6 @@
 # Design: Hot Plugin Harness (providers + chat apps) and the self-change loop
 
-Status: draft (revision 2, after review)
+Status: draft (revision 3, after two review rounds)
 
 Goal: one extension point that both worker providers (Codex, Claude, Cursor) and chat apps
 (Telegram, Slack, WeChat) register through, where a plugin's code can be replaced in a running QiYan
@@ -40,7 +40,9 @@ wanted". That assumption is now wrong. Everything else in that document stands, 
   `"codex"` (`production-app.ts:5242-5253`). An open registry has no such default (§9 P1).
 - **Chat apps are already half-way.** `ChatApp`, `ChatAppDeps`, `ChatAppInstance`
   (`src/chat-apps/shared/plugin.ts`), `CHAT_APPS = [telegramApp]` (`src/chat-apps/registry.ts`),
-  `ChatAdapterRegistry` (`shared/adapter-registry.ts`). Slack and WeChat are still composed by hand.
+  `ChatAdapterRegistry` (`shared/adapter-registry.ts`). Slack and WeChat are still composed by hand,
+  because of app-specific handles — Slack's context service, WeChat's credential and incident router
+  (`registry.ts:12-14`).
 - **A child-process SDK host is established practice.** `src/claude-host/*.ts` (1,577 lines) runs the
   Claude Agent SDK outside the bot process behind a stdio protocol; `src/endpoints/ssh-claude-host.ts`
   does the remote half.
@@ -82,6 +84,26 @@ Reconstructibility (native session + attempt ledger) buys transcript recovery, n
 idle requirement is not a new gate — it is the existing busy-worker guard, which this project already
 requires for restarts.
 
+**Idle is a reading, not a guarantee.** Two sources of work start a turn with no core RPC at all, so
+closing the admission gate does not make idle stable:
+
+1. **Stop-hook auto-continuation.** QiYan's goal feature "drives sessions through Claude's Stop hook,
+   i.e. auto-continuation" (`src/claude-host/session.ts:115`). A goal-driven session that reads idle can
+   begin another turn on its own the next tick.
+2. **Task notifications.** A completing background task produces a top-level end-of-turn with
+   `origin: "task-notification"` (`session.ts:435-445, 440, 450, 492`); `emitUncorrelated` exists
+   precisely because that turn belongs to no accepted send, and background work "outlives the turn that
+   started it" (`session.ts:14-18`).
+
+So a drain cannot be poll-until-idle: whatever starts between the idle read and the stop is settled as
+*interrupted* by `close()` (`host.ts:79-92`). The plugin protocol therefore requires a **`quiesce()`**
+primitive that in one step (i) refuses further `send`, (ii) stops honoring Stop-hook continuation for its
+sessions, and (iii) answers "quiesced, N sessions, all empty" — after which idle is stable and the stop
+is safe. **No such primitive exists today:** `ClaudeHost` offers only
+`open/close/send/interrupt/status/setModel/setEffort/models/stopTask/subscribe/evictIdle/shutdown`
+(`host.ts:28-48`), and `evictIdle` itself routes through `close()` (`host.ts:112-124`), which interrupts.
+Building `quiesce` is P3 work and is the thing that proves the drain contract.
+
 ## 3. Two families, one lifecycle
 
 There is no `PluginKind` tagged union; a shared lifecycle module (`start` → `attest` → `serve` →
@@ -94,8 +116,12 @@ There is no `PluginKind` tagged union; a shared lifecycle module (`start` → `a
   1. `isSafeToRetry(error: unknown)` (`shared/contracts.ts:39`) classifies a **live error object** —
      `isRateLimitError` reads `error.status === 429` and `error.response.parameters.retry_after`
      (`delivery-worker.ts:184-192`). Across stdio that object is a serialized shell. **The plugin must
-     classify and return a verdict** (`{ retry: boolean; retryAfterMs?: number }`), never ship an error
-     for core to inspect. Otherwise rate limits silently degrade into `uncertain` deliveries.
+     classify and return a verdict**, never ship an error for core to inspect. The verdict needs all
+     three outcomes the worker branches on — `{ outcome: "retry" | "deterministic_fail" | "uncertain";
+     retryAfterMs? }` — because `isDeterministicDeliveryError` reads `error.deterministic === true` and
+     drives `fail()` rather than `markUncertain()` (`delivery-worker.ts:67, 180-182`). A two-field
+     verdict would collapse deterministic failures into uncertain ones: the same bug class this bullet
+     fixes. Otherwise rate limits silently degrade into `uncertain` deliveries.
   2. `sendDocument` takes `stream: AsyncIterable<Uint8Array|string>` plus `size`
      (`contracts.ts:30-38`), re-opened per retry (`delivery-worker.ts:155-156`). The protocol needs
      explicit chunked framing with backpressure; designing it is P4 work, not an afterthought.
@@ -139,9 +165,11 @@ Rules:
    (`src/endpoints/manager.ts:170,193`) releases when a *request* unwinds, while a Claude turn is
    accepted by `send` and settles later via `onNotification`; `discardLiveWork()` says outright it
    "does NOT cancel work already running" (`admission-gate.ts:50-58`). Draining by lease would report a
-   clean drain and then kill a live turn. The provider drain condition is therefore: **every session
-   reports idle with empty `inFlightTurns` and empty background tasks**, and the lease drain on top.
-   Exceeding the bound is `drain_timeout` — a failure with a reason, not a kill reported as success.
+   clean drain and then kill a live turn. The provider drain condition is therefore **`quiesce()`
+   returning all-empty** (§2), plus the lease drain on top — not a poll of `status()`. Exceeding the
+   bound is `drain_timeout`: a **deferral to be retried**, not an error an operator must act on. On a
+   busy endpoint with several workers, all-idle-at-once may be rare, so a swap is opportunistic by
+   design and waits for a window.
 4. **Rollback is a start, not an undo.** The previous build stays on disk, re-startable by digest.
 5. **Chat drain must repair `dispatched` rows.** `DeliveryWorker.processOne` sets `dispatched` *before*
    calling the adapter (`delivery-worker.ts:57`), `listReady()` selects only `prepared`/`uncertain`
@@ -149,16 +177,58 @@ Rules:
    called once at startup (`production-app.ts:4275`). Kill a chat plugin mid-`sendMessage` and the row
    sits in `dispatched` with nothing to retry it until the next restart — which this design exists to
    avoid; `prepare()` is id-keyed and will not re-queue it. So the chat drain contract is: (a) the old
-   plugin finishes or fails every `dispatched` row it owns, and (b) a bounded per-adapter
-   `recoverAfterSwap()` converts any remaining `dispatched` row for the retiring adapter to `uncertain`,
-   so the new plugin's `reconcileUncertain` picks it up.
+   plugin finishes or fails every `dispatched` row it owns, then (b) a bounded per-adapter
+   `recoverAfterSwap(adapterId)` converts any remaining `dispatched` row for the retiring adapter to
+   `uncertain`, so the new plugin's `reconcileUncertain` picks it up. Four conditions make that safe,
+   and without them it is not:
+
+   - **(b) runs only after (a) completes.** They race otherwise: flipping a row to `uncertain` while the
+     old plugin's `sendMessage` for it is still in flight lets the worker `markDispatched` and re-send
+     while the first call is live, and the old call's `confirm` (`delivery-worker.ts:62`) then lands on
+     a row the new plugin is also sending. Two sends.
+   - **The bound aborts the swap.** If (a) exceeds its bound, (b) does **not** run: the swap fails and
+     the old plugin keeps serving. "Bounded" without saying what expiry *does* is not a rule.
+   - **`reconcileUncertain` is required for swappability.** It is implemented by WeChat alone
+     (`weixin/delivery-adapter.ts:155`); Telegram, Slack (`slack/delivery-adapter.ts:74` has only
+     `isSafeToRetry`) and web (`webui/web-adapter.ts:59`) lack it. Without it, `processOne` skips the
+     reconcile branch (`delivery-worker.ts:32`) and a `dispatched → uncertain` row becomes a **guaranteed
+     duplicate** for a mandatory delivery (re-sent with a `[recovery retry]` envelope, `:56`) or a
+     **guaranteed drop** for an optional one (`:51-54`). So a plugin without it is not swappable: the
+     swap reports `fail(no_reconcile)` and the old plugin keeps serving. Telegram and Slack must gain
+     `reconcileUncertain` before P5 can swap them — and Telegram has no server-side lookup by delivery
+     id, so it may need a different answer or stay unswappable. That is P5 scope, named here.
+   - **`recoverAfterSwap(adapterId)` needs an indexed query.** `listReady()` filters by state only
+     (`delivery-store.ts:177`) and the adapter lives in the hydrated `binding.adapterId`, so this needs a
+     new index on `(adapter_id, state)` rather than a full scan of an NFS-latency-sensitive table.
+
+   Note also that there is **one** `DeliveryWorker`, not one per adapter (`production-app.ts:4327`), and
+   its `stop()` awaits a single global `draining` (`delivery-worker.ts:119-125`). Draining "the old
+   plugin's rows" therefore quiesces the whole outbox for every chat app unless the worker gains a
+   per-adapter pause. P5 must add that pause, or this design's promise that a swap leaves other plugins
+   undisturbed is false for chat.
 6. Every transition is an operational-log event with a `safeToken` reason and the commit sha.
 7. **`lost` is a real state.** If the new plugin dies after the old retired, recovery is rule 4 (restart
    the previous digest); sessions opened against the dead plugin are reported failed with reason, never
    left unsettled.
-8. `ChatAdapterRegistry` gains an atomic `replace(id, adapter)`; its duplicate-id guard
+8. **The swap unit is an endpoint, not a provider.** The Claude "plugin" is 1 + N processes: one
+   `LocalClaudeHost` for the local endpoint, plus a separate `qiyan-claude-host` per ssh endpoint driven
+   by its own `SshClaudeHostRuntime` (`production-app.ts:3762-3768`). Swapping Claude's code is N
+   independent swaps, each with its own quiesce window, its own `staged → … → retired` state and its own
+   rollback digest. A swap that succeeds on 3 of 4 endpoints is reported as such, per endpoint.
+9. **The remote half is an installed asset, not a local file.** `assets/remote/qiyan-claude-host.mjs` is
+   bundled from `src/claude-host/bin.ts` and installed over ssh (`src/endpoints/ssh-runtime.ts:742-743`,
+   started by `start-claude-host`, `ssh-claude-host.ts:213`). So a remote plugin swap includes pushing a
+   new asset to N machines and restarting N tmux-supervised hosts — each with its own failure and
+   rollback. This also means most real Claude-plugin changes touch `src/endpoints/**`, which §7's
+   allowlist excludes: **they are deliberately not self-approvable.**
+10. `ChatAdapterRegistry` gains an atomic `replace(id, adapter)`; its duplicate-id guard
    (`adapter-registry.ts:8-13`) becomes replace-on-swap. `DeliveryWorker` already resolves per call
-   (`delivery-worker.ts:31`), so this is cheap.
+   (`delivery-worker.ts:31`), so this is cheap. `replace` does **not** re-route a send already in
+   flight: the worker captured the old adapter at `:31` and its `confirm` at `:62` belongs to that
+   adapter's receipt.
+11. **Codex needs none of this.** Its app-server is already a separate, surviving process; replacing the
+   client is the existing endpoint reconnect path, not an idle-only swap — which makes it the cheapest
+   first swap to demonstrate.
 
 ## 6. Where the line sits
 
@@ -244,7 +314,13 @@ lifecycle. Registering it through the registry is enough.
   `get_slack_mentions` MCP tools (`production-app.ts:4992-4995`, `:5133-5135`, wired at `:2888`, `:3419`).
   So "RPC or stays core-side" is a false dichotomy: it is both, and P5 must split it or expose both paths.
 - **Memory.** Each plugin is a Node process (~50-80 MB); three providers plus three chat apps is real.
-- **Artifact location.** Plugin builds and digests belong in `dataDir`, not NFS `/home`, given the known
-  lock-latency stalls.
+- **Artifact location.** Local plugin builds and digests belong in `dataDir`, not NFS `/home`, given the
+  known lock-latency stalls. Remote plugin artifacts are a separate problem: they ship as installed ssh
+  assets (§5 rule 9), so a swap must version them per machine and roll back per machine.
+- **`abandonUncertain` leaves the row `uncertain`** while releasing its attachment
+  (`delivery-store.ts:152-157`), so the row stays in `listReady()` with a possibly-collected attachment
+  that `sendAttachment` would re-open (`delivery-worker.ts:156`). Pre-existing, but rule 5 makes it
+  reachable far more often. (`confirm` is idempotent at `:117`, and the double-release guard at
+  `:187-193` is sound.)
 - **Open:** whether the idle-only swap rule is tolerable for chat plugins, which are never meaningfully
   "idle" — §5 rule 5 is the proposed answer, and it needs a test that kills a plugin mid-send.
