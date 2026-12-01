@@ -24,9 +24,14 @@ export interface CursorStreamEvent {
 export interface CursorRun {
   readonly id: string;
   stream(): AsyncIterable<CursorStreamEvent>;
-  // Local runs only. "complete_delivered" means the steer reached the running turn;
-  // "revert_to_followup" means it did not and the text will be delivered as a new turn instead,
-  // which is a different thing from a delivered steer and must not be reported as one.
+  // Local runs only. "complete_delivered" means the steer reached the running turn.
+  //
+  // "revert_to_followup" is NOT VERIFIED here, and the two possible readings differ in a way
+  // that matters: either the SDK has already queued the text to arrive as its own turn, or it
+  // delivered nothing. QiYan assumes the first — the name says "revert TO followup", and under
+  // the second reading the cost of being wrong is the owner's instruction reaching a coding
+  // agent twice, which is worse than a steer they can simply repeat. So the outcome is reported
+  // as uncertain and nothing is re-sent automatically. See §11 of the harness design.
   steer(text: string): Promise<"complete_delivered" | "revert_to_followup">;
   cancel(): Promise<void>;
   wait(): Promise<CursorRunResult>;

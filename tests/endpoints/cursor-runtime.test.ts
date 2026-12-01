@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AppError } from "../../src/core/errors.ts";
+import { turnNoLongerSteerable } from "../../src/app-server/pool.ts";
 import { CursorRuntime, type CursorPluginClient } from "../../src/endpoints/cursor-runtime.ts";
 import type { CursorSessionEvent } from "../../src/cursor-host/session.ts";
 
@@ -43,6 +44,7 @@ class FakePlugin implements CursorPluginClient {
   finish(sessionId: string, uuid: string, status: "completed" | "failed" | "interrupted" = "completed"): void {
     this.emit({ type: "turn/completed", sessionId, at: 0, uuid, status });
   }
+  emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
 }
 
 async function runtime(): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
@@ -141,10 +143,39 @@ test("a steer the run refused is reported as not steerable, not as delivered", a
   await assert.rejects(() => endpoint.request("turn/steer", {
     threadId: started.thread.id, input: [{ text: "late thought" }],
   }), (error: AppError) => {
-    assert.equal(error.code, "OPERATION_CONFLICT");
-    assert.match(error.message, /send it as a new turn instead/u);
+    // OPERATION_UNCERTAIN, deliberately not the OPERATION_CONFLICT that would make the caller
+    // re-send. What the SDK does with the text is unverified, and if it has already queued it
+    // the re-send delivers the owner's instruction to a coding agent twice.
+    assert.equal(error.code, "OPERATION_UNCERTAIN");
+    assert.equal(turnNoLongerSteerable(error), false, "nothing re-sends this automatically");
+    assert.match(error.message, /not re-sent/u);
     return true;
   });
+});
+
+// A frame we failed to understand must not be turned into a terminal the owner acts on.
+test("an unrecognised turn status is dropped, never collapsed into interrupted", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
+
+  plugin.finish(session, "t1", "something-new" as never);
+
+  assert.equal(notes.some((note) => note.method === "turn/completed"), false);
+  plugin.finish(session, "t1", "completed");
+  assert.equal(notes.find((note) => note.method === "turn/completed")?.params.turn.status, "completed");
+});
+
+test("a frame that is not a session event is ignored", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  await endpoint.request("thread/start", { cwd: "/w" });
+  const before = notes.length;
+
+  plugin.emitRaw({ type: "not-a-thing", sessionId: sessionIdOf(plugin) });
+  plugin.emitRaw({ type: "turn/completed" });
+
+  assert.equal(notes.length, before);
 });
 
 test("steering a turn that has already finished is refused by name", async () => {

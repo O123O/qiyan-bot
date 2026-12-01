@@ -186,10 +186,46 @@ const cursorHostAsset = resolve(dirname(fileURLToPath(import.meta.url)), "../ass
 function cursorSdkPath(env: NodeJS.ProcessEnv): string {
   const explicit = env.CURSOR_SDK_PATH;
   if (explicit) return explicit;
-  // The conventional global install location, so an operator who ran `npm i -g @cursor/sdk` needs
-  // no further configuration. A wrong guess fails closed inside the plugin with an actionable
-  // message rather than silently degrading.
+  // The bare specifier, which resolves ONLY when QiYan runs from source with the SDK installed
+  // in this tree — it cannot reach a global install from the bundle, for the reason above. It is
+  // tried anyway because running from source is how this is developed; from the bundle it fails
+  // closed inside the plugin with a message naming CURSOR_SDK_PATH.
   return "@cursor/sdk";
+}
+
+// What the Cursor plugin inherits. An allowlist rather than a few hard-coded keys, because the
+// absences that hurt are the ones that turn a configured machine into a confusing failure:
+// without the proxy and CA variables, a corporate network produces hangs and
+// UNABLE_TO_VERIFY_LEAF_SIGNATURE from a process the operator never configured, while every
+// other tool on the machine works — and reads as "Cursor is down".
+const CURSOR_PLUGIN_ENV_PASSTHROUGH = [
+  // The minted API key lives under HOME; PATH is what any spawned node process needs.
+  "HOME", "PATH",
+  // Set by `qiyan-bot cursor-login` callers who keep the key in the environment instead.
+  "CURSOR_API_KEY",
+  // Outbound HTTPS to Cursor, on networks that require a proxy to reach it at all.
+  "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
+  // TLS-inspecting proxies, where the system trust store is not enough.
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
+  // Node falls back to /tmp when unset, which on a host with a deliberate scratch TMPDIR writes
+  // somewhere the rest of the system does not expect, or somewhere full.
+  "TMPDIR",
+  // If the credential is stored under XDG rather than directly beneath HOME, HOME alone does not
+  // find it and the failure reads as "not logged in" when the login exists.
+  "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+] as const;
+
+function cursorPluginEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const passed: Record<string, string> = {};
+  for (const name of CURSOR_PLUGIN_ENV_PASSTHROUGH) {
+    const value = env[name];
+    if (value !== undefined) passed[name] = value;
+  }
+  // Always present, even when the parent has none: a node process with no HOME behaves in ways
+  // that are hard to attribute to a missing variable.
+  passed.HOME ??= "";
+  passed.PATH ??= "";
+  return passed;
 }
 const fullAccessWarning = "QiYan assistant is running non-interactively with full filesystem access and approvals disabled.";
 const assistantMappingId = "assistant";
@@ -3782,14 +3818,8 @@ export async function buildProductionApp(
             id: "cursor",
             command: process.execPath,
             args: [cursorHostAsset, "--sdk", cursorSdkPath(process.env), "--self", cursorHostAsset],
-            // The plugin inherits only what it needs to find the SDK and the user's own Cursor
-            // credentials. HOME is not a convenience: the minted API key lives under it, and the
-            // whole point of this provider is that it uses the user's existing login.
-            env: {
-              HOME: process.env.HOME ?? "",
-              PATH: process.env.PATH ?? "",
-              ...(process.env.CURSOR_API_KEY ? { CURSOR_API_KEY: process.env.CURSOR_API_KEY } : {}),
-            },
+            // The plugin inherits an explicit allowlist, not this process's whole environment.
+            env: cursorPluginEnv(process.env),
             // The plugin's event frames ARE CursorSessionEvents — `cursor-host/bin.ts` writes
             // them straight through — but they arrive as plain frames, so they are narrowed
             // here rather than asserted. A frame that is not one is dropped, not projected.

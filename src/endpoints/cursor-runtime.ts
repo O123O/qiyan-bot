@@ -220,10 +220,15 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     return { turn: { id: turnId, status: "inProgress" } };
   }
 
-  // `revert_to_followup` is reported as OPERATION_CONFLICT on purpose: that is the code the pool
-  // reads as "that turn is no longer steerable", which makes the caller send the text as its own
-  // turn — which is exactly what the SDK means by it. Reporting it as a delivered steer would
-  // drop the user's message into a turn that never received it.
+  // A steer is reported as delivered ONLY on `complete_delivered`.
+  //
+  // Anything else is reported as OPERATION_UNCERTAIN, deliberately NOT the OPERATION_CONFLICT
+  // that `turnNoLongerSteerable` reads as "re-send this as its own turn". What
+  // `revert_to_followup` means on the SDK's side is unverified (see cursor-host/sdk.ts): if it
+  // has already queued the text, an automatic re-send delivers the owner's instruction to a
+  // coding agent TWICE. A steer the owner is told did not land is one they can repeat; files
+  // written twice are not. The conservative reading is the one that ships until a real run
+  // settles it.
   private async turnSteer(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
@@ -238,8 +243,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     }
     const outcome = await this.pluginRequest<string>("steer", [state.sessionId, text]);
     if (outcome !== "complete_delivered") {
-      throw new AppError("OPERATION_CONFLICT",
-        `turn ${running} did not take the steer (${outcome}); send it as a new turn instead`);
+      throw new AppError("OPERATION_UNCERTAIN",
+        `turn ${running} did not take the steer (${outcome}); it may arrive as a follow-up turn, so it was not re-sent`);
     }
     return { turnId: running };
   }
@@ -280,7 +285,14 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
 
   // Plugin events become app-server notifications. This is the only place the two vocabularies
   // meet, so a Cursor-shaped event never reaches anything above.
+  private static readonly EVENT_TYPES = new Set([
+    "session/init", "session/error", "session/closed", "turn/accepted", "turn/completed", "content/assistant",
+  ]);
+
   private project(event: CursorSessionEvent): void {
+    // Narrowed here rather than at the wiring: this file owns the event type, so a second caller
+    // does not have to re-derive the check.
+    if (typeof event?.sessionId !== "string" || !CursorRuntime.EVENT_TYPES.has(event.type)) return;
     const threadId = this.threadOf(event.sessionId);
     if (!threadId) return;
     if (event.type === "content/assistant") {
@@ -298,6 +310,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       return;
     }
     if (event.type === "turn/completed" && event.uuid) {
+      // An unrecognised status is DROPPED, not collapsed into "interrupted". Collapsing would
+      // report a turn that succeeded as one the owner's work was cut short in — the one terminal
+      // they act on — from a frame we simply failed to understand.
+      if (event.status !== "completed" && event.status !== "failed" && event.status !== "interrupted") return;
       this.settleTurn(threadId, event.uuid, event.status === "completed" ? "completed" : "interrupted");
       return;
     }

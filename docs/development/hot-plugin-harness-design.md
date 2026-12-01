@@ -540,6 +540,15 @@ document someone will act on as though all of it does.
   UNSUPPORTED_CAPABILITY naming the reason. Reading it means adding history methods to the
   plugin protocol, backed by the SDK's `Agent.messages.list()` — whose response shape has not
   been observed here, so it is not built on a guess at it.
+- **What `revert_to_followup` means is unverified, and QiYan takes the cautious reading.** The
+  SDK answers a steer with `complete_delivered` or `revert_to_followup`, and the second has two
+  possible meanings that differ in the direction that matters: either the SDK has already queued
+  the text to arrive as its own turn, or it delivered nothing. QiYan assumes the first — the name
+  says "revert TO followup" — and so reports the steer as OPERATION_UNCERTAIN rather than the
+  OPERATION_CONFLICT that would make the dispatcher re-send it. If the other reading is true, the
+  owner is told their steer did not land and can repeat it; if this one is true and QiYan re-sent,
+  the owner's instruction reaches a coding agent twice and it writes the files twice. A spike
+  settles it: steer a live run, then read the agent's own message list for one copy or two.
 - **No Cursor turn has been run against the real SDK.** Everything below the SDK boundary is
   exercised, including the SHIPPED bundle: `tests/cursor-host/plugin-process.test.ts` spawns
   `assets/qiyan-cursor-host.mjs` itself, with a stand-in SDK on disk, and drives the handshake,
