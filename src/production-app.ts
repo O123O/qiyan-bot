@@ -3728,6 +3728,9 @@ export async function buildProductionApp(
           ...claudeRuntimeOptions(localClaudeDef.id),
         });
         // The local worker's `monitor` check runs on this host.
+        // Built once at startup from its definition and never rebuilt (a local endpoint change
+        // requires a restart), so this is its activation.
+        if (localClaudeDef) providerRegistry.pin(localClaudeDef.id, localClaudeDef.provider);
         if (localClaudeDef) monitorCheckRunners.set(localClaudeDef.id, (command) => runMonitorCheck(command));
         if (localClaudeDef) {
           // A local session runs inside the Agent SDK, which never surfaces its pid, so the
@@ -3757,6 +3760,10 @@ export async function buildProductionApp(
           ...(claudeEndpoint ? { builtinEndpoints: [claudeEndpoint] } : {}),
           catalog: endpointCatalog,
           createRemote: async (definition) => {
+            // Activation is the one moment an endpoint's provider is authoritative: the manager
+            // has just re-read the catalog for it. Pinning here is what keeps a later edit or
+            // removal of the entry from changing what this live endpoint is.
+            providerRegistry.pin(definition.id, definition.provider);
             // Local endpoints are built at startup as builtins; only ssh endpoints reach here. A
             // transport:local entry added to endpoints.json after startup is not in the frozen
             // builtins map — reject it loudly rather than mis-run it as remote ssh (it has no host).
@@ -4645,6 +4652,12 @@ export async function buildProductionApp(
         if (args.mode === "start") {
           context.checkpoint({ pendingSettings, ...(settingsObservationSequence === undefined ? {} : { settingsObservationSequence }) });
         }
+        // Asked before any attachment hold is retained. This throws for an endpoint that cannot
+        // be resolved, and a throw between the retain and the `try` below would leak the holds:
+        // the catch that releases them only covers `sessions.send` itself, and
+        // `isProvenSendNoEffect` does not count ENDPOINT_UNAVAILABLE — nor should it, since the
+        // same code can also come from a lease lost mid-turn, which proves nothing.
+        const needsBaselineTurn = providerRegistry.require(worker.endpoint).capabilities.recoveryNeedsBaselineTurn;
         const resolvedAttachments: Array<{ contextId: string; attachmentId: FileHandleId }> = (args.attachment_ids as string[])
           .map((id) => attemptScope.resolveAttachment(context.attemptId, id));
         const holds = resolvedAttachments.map((attachment, index) => ({
@@ -4657,8 +4670,7 @@ export async function buildProductionApp(
           result = await sessions.send(args.nickname, args.content, {
             mode: args.mode,
             clientUserMessageId: `${context.effectiveSourceContextId}:${context.callId}`,
-            captureBaselineTurn: args.mode === "start"
-              && providerRegistry.require(worker.endpoint).capabilities.recoveryNeedsBaselineTurn,
+            captureBaselineTurn: args.mode === "start" && needsBaselineTurn,
             prepareInput: async ({ session, projectRoot, lease }) => {
               if (!lease) throw new AppError("ENDPOINT_UNAVAILABLE", "worker endpoint lease is unavailable");
               const files = await Promise.all(resolvedAttachments.map((attachment) => workerFiles.toWorkerInput({

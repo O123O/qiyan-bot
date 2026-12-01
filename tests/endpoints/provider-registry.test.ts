@@ -60,8 +60,10 @@ test("an endpoint that cannot be resolved is unavailable, not a default", () => 
   });
 });
 
-// A catalog naming a provider this build does not carry is the same situation: nothing to act
-// with. It must not fall through to another provider's capabilities.
+// Forward-looking, not a live guard: catalog.ts's discriminated union rejects any other provider
+// at parse time today, so this is unreachable in production until config parsing opens up. It is
+// pinned because the registry is what a later phase adds providers through, and falling through
+// to another provider's capabilities is the failure that would not announce itself.
 test("a provider this build does not carry does not resolve", () => {
   const registry = new ProviderRegistry(resolver);
   assert.equal(registry.describe("third-party"), undefined);
@@ -73,4 +75,41 @@ test("a registry can carry a provider beyond the built-ins", () => {
   const extra = { id: "cursor", capabilities: { ...CLAUDE_PROVIDER.capabilities } };
   const registry = new ProviderRegistry(() => "cursor", [...BUILT_IN_PROVIDERS, extra]);
   assert.equal(registry.require("anything").id, "cursor");
+});
+
+// The configuration document an endpoint is read from is mutable: EndpointManager reloads the
+// catalog on every remote activation, and an already-activated endpoint keeps serving after its
+// entry is removed. Resolving from the document alone therefore let an unrelated edit change what
+// a running endpoint IS — ENDPOINT_UNAVAILABLE on every send to an endpoint that was answering.
+test("a live endpoint keeps the provider it was activated with when its entry is removed", () => {
+  const configured = new Map([["box-a", "claude"]]);
+  const registry = new ProviderRegistry((endpointId) => configured.get(endpointId));
+  registry.pin("box-a", "claude");
+
+  configured.delete("box-a");
+
+  assert.equal(registry.require("box-a").id, "claude");
+  assert.equal(registry.require("box-a").capabilities.resumeNeedsCwd, true);
+  assert.equal(registry.providerId("box-a"), "claude");
+});
+
+// And an edit to a live endpoint's entry does not take effect until it is activated again, which
+// is the only moment its provider can actually change.
+test("an edited entry does not change a live endpoint's provider until it is activated again", () => {
+  const configured = new Map([["box-a", "claude"]]);
+  const registry = new ProviderRegistry((endpointId) => configured.get(endpointId));
+  registry.pin("box-a", "claude");
+
+  configured.set("box-a", "codex");
+  assert.equal(registry.require("box-a").id, "claude");
+
+  registry.pin("box-a", "codex");
+  assert.equal(registry.require("box-a").id, "codex");
+});
+
+// An endpoint that has never been activated has nothing pinned, so the document answers.
+test("an endpoint that was never activated resolves from the configuration", () => {
+  const registry = new ProviderRegistry(resolver);
+  assert.equal(registry.require("claude-local").id, "claude");
+  assert.equal(registry.describe("deleted"), undefined);
 });

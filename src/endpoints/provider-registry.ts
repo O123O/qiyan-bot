@@ -12,14 +12,15 @@ export interface ProviderCapabilities {
   // The backend persists model/effort itself, so a turn CONSUMES the pending setting. When
   // false the setting must stay sticky in SessionControlStore and re-apply every turn.
   readonly settingsPersistNatively: boolean;
-  // A brand-new thread writes no rollout until its first turn, so it must be named to
-  // materialize it. Providers whose resume recreates the thread do not need this, and refuse
-  // `thread/name/set`.
+  // A brand-new thread is not durable until something names it, so it must be named before
+  // anyone can observe the mapping. Independent of where history lives: a provider whose resume
+  // recreates an unmaterialized thread never needs this, and refuses `thread/name/set`.
   readonly requiresThreadMaterialization: boolean;
   // `thread/resume` needs the project cwd passed with it.
   readonly resumeNeedsCwd: boolean;
   // A start must capture the latest turn id before dispatch, so recovery can bound the suffix
-  // it searches.
+  // it searches. Independent of `turnIdIsClientMessageId`, which picks a turn WITHIN whatever
+  // set it is handed: both are true for Claude today, and neither implies the other.
   readonly recoveryNeedsBaselineTurn: boolean;
   // A turn's id IS the clientUserMessageId we handed the runtime, so a send can be correlated
   // exactly even when the recovered user item carries no clientId.
@@ -70,6 +71,7 @@ export const BUILT_IN_PROVIDERS: readonly ProviderDescriptor[] = [CODEX_PROVIDER
 // and a provider registered here that the catalog cannot name is simply never resolved.
 export class ProviderRegistry {
   private readonly providers: Map<string, ProviderDescriptor>;
+  private readonly activated = new Map<string, string>();
 
   constructor(
     // endpoint id -> provider id, or undefined when the endpoint is not configured.
@@ -91,9 +93,23 @@ export class ProviderRegistry {
   // The provider of an endpoint that is being REPORTED on, or skipped. Undefined means the
   // endpoint is not configured, or names a provider this build does not carry.
   describe(endpointId: string): ProviderDescriptor | undefined {
-    const providerId = this.resolveProviderId(endpointId);
+    const providerId = this.activated.get(endpointId) ?? this.resolveProviderId(endpointId);
     if (providerId === undefined) return undefined;
     return this.providers.get(providerId);
+  }
+
+  // What an endpoint was ACTIVATED as. An endpoint id's provider is fixed at definition time,
+  // but the configuration document it is read from is not: it is re-read on activation, and an
+  // already-activated endpoint keeps serving after its entry is edited or removed. Resolving
+  // from the live document alone therefore let an unrelated config edit change what a running
+  // endpoint IS — silently picking the wrong protocol for it, or declaring it unavailable while
+  // it answered requests perfectly well. A pin is what makes "fixed at definition time" true.
+  //
+  // It wins over the document on purpose, and is never cleared: the only way to change a live
+  // endpoint's provider is to activate it again, and every such path pins again here. A local
+  // endpoint cannot change provider without a restart at all.
+  pin(endpointId: string, providerId: string): void {
+    this.activated.set(endpointId, providerId);
   }
 
   // For display. Never a default: an endpoint that cannot be resolved reports as unknown.

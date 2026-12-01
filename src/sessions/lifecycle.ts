@@ -9,7 +9,7 @@ import type { ThreadGate } from "./thread-gate.ts";
 import { WorkspaceRouter } from "../endpoints/workspace-router.ts";
 import type { EndpointManager } from "../endpoints/manager.ts";
 import type { EndpointWorkLease } from "../endpoints/types.ts";
-import type { ProviderCapabilities } from "../endpoints/provider-registry.ts";
+import { CODEX_PROVIDER, type ProviderCapabilities } from "../endpoints/provider-registry.ts";
 import { isExactThreadNoRollout, isExactThreadNotLoaded } from "../app-server/thread-errors.ts";
 import type { NativeRefreshToken, NativeSessionIdentity } from "./native-session-state.ts";
 import { NativeSessionState } from "./native-session-state.ts";
@@ -72,10 +72,10 @@ export class SessionLifecycle {
       lease?: EndpointWorkLease,
     ) => Promise<void>,
     // Asked as capability questions, not as a provider name: a new provider is added by
-    // answering these. The default is the Codex answer, which is what this parameter's absence
-    // used to mean.
+    // answering these. The default is the Codex table itself, not a hand-written copy of it —
+    // a copy would let the two drift with every test still passing.
     private readonly capabilities: (endpointId: string) => LifecycleProviderCapabilities =
-      () => ({ requiresThreadMaterialization: true, resumeNeedsCwd: false }),
+      () => CODEX_PROVIDER.capabilities,
   ) {}
 
   async create(
