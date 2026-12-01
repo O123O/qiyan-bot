@@ -22,6 +22,7 @@ import { LocalWorkspaceHost, type WorkspaceHost } from "../../src/endpoints/ssh-
 import { ProjectWorkspacePolicy } from "../../src/sessions/project-workspace.ts";
 import { createManagedSessionRecoveryOwner, managedRetryKey } from "../../src/production-app.ts";
 import { EndpointAuthenticationRequiredError } from "../../src/app-server/managed-endpoint.ts";
+import { CLAUDE_PROVIDER, CODEX_PROVIDER } from "../../src/endpoints/provider-registry.ts";
 
 class LifecycleEndpoint implements AppServerEndpoint {
   constructor(readonly id = "local") {}
@@ -179,7 +180,11 @@ async function fixture(options: {
       ...options.endpoints,
     } as never,
     options.beforeManagedReady,
-    options.provider,
+    options.provider === undefined
+      ? undefined
+      // Pinned against the real capability table, so a test naming a provider still asks the
+      // questions the production registry answers.
+      : (endpointId: string) => (options.provider!(endpointId) === "claude" ? CLAUDE_PROVIDER : CODEX_PROVIDER).capabilities,
   );
   const setNative = (
     session: RegistrySession,

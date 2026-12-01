@@ -119,6 +119,7 @@ import { WeixinDeliveryAdapter } from "./chat-apps/weixin/delivery-adapter.ts";
 import { authorizationIncident, WeixinChatAdapter } from "./chat-apps/weixin/chat-adapter.ts";
 import { WeixinIncidentRouter } from "./chat-apps/weixin/incident-router.ts";
 import { EndpointCatalog } from "./endpoints/catalog.ts";
+import { ProviderRegistry } from "./endpoints/provider-registry.ts";
 import { EndpointBindingStore } from "./endpoints/binding-store.ts";
 import { EndpointManager, type EndpointLifecycleObservation, type EndpointLifecycleOutcome, type EndpointRecoveryPause } from "./endpoints/manager.ts";
 import { SshGenerationPlanner, buildSshStreamArgs, type SshConnectionPlan } from "./endpoints/ssh-config.ts";
@@ -911,7 +912,7 @@ export function selectRecoveredSendTurn<T extends {
 }>(
   turns: readonly T[],
   clientId: string,
-  options: { provider: string },
+  options: { turnIdIsClientMessageId: boolean },
 ): T | undefined {
   const correlated = turns.find((candidate) => candidate.items.some(
     (item) => item.type === "userMessage" && item.clientId === clientId,
@@ -920,7 +921,7 @@ export function selectRecoveredSendTurn<T extends {
   // A Claude turn's id IS the clientUserMessageId QiYan handed the SDK, which the SDK
   // writes as the transcript user row's uuid — so the send is correlated exactly, not
   // inferred from "the baseline was durable and exactly one turn was appended".
-  return options.provider === "claude" ? turns.find((candidate) => candidate.id === clientId) : undefined;
+  return options.turnIdIsClientMessageId ? turns.find((candidate) => candidate.id === clientId) : undefined;
 }
 
 export function recoverableOperationEndpointReferences(
@@ -2857,6 +2858,18 @@ export async function buildProductionApp(
   let workerMemoryWatch: WorkerMemoryWatch | undefined;
   let claudeArchives: ClaudeArchiveStore | undefined;
   let endpointCatalog!: EndpointCatalog;
+  // The provider (runtime kind) of an endpoint, asked as capability questions rather than as
+  // `=== "claude"`. Fixed at definition time: the built-in `local`/`assistant-local` endpoints are
+  // Codex; every other endpoint (local Claude and all remotes) is a catalog entry whose
+  // `provider` field is authoritative. Before the catalog is open nothing resolves — an endpoint
+  // that cannot be named is unavailable, not a guessed default, so a vanished or not-yet-loaded
+  // endpoint can never be acted on with another provider's protocol.
+  const providerRegistry = new ProviderRegistry((endpointId) => {
+    const assistantEndpointId = (assistantEndpoint as ManagedAppServerEndpoint | undefined)?.id;
+    if (endpointId === "local" || (assistantEndpointId !== undefined && endpointId === assistantEndpointId)) return "codex";
+    const catalog = endpointCatalog as EndpointCatalog | undefined;
+    return catalog?.snapshot().endpoints[endpointId]?.provider;
+  });
   let endpointBindings!: EndpointBindingStore;
   let endpointManager!: EndpointManager;
   let pool!: AppServerPool;
@@ -3113,7 +3126,7 @@ export async function buildProductionApp(
     cursor: string | undefined,
     signal: AbortSignal,
   ) => {
-    if (sessionProvider(endpointId) === "claude") {
+    if (!providerRegistry.require(endpointId).capabilities.historyFromRollout) {
       return readReadyWorkerTurns({
         withReadyWorkLease: (id, run) => endpointManager.withReadyWorkLease(id, run),
         request: (id, method, params, requestSignal, lease) => pool.request(id, method, params, requestSignal, lease),
@@ -3961,7 +3974,7 @@ export async function buildProductionApp(
             observeGoal(registered.nickname, currentGoal);
             if ((control.controlled || hasGoal) && !active) setGoalControlled(registered.nickname, false);
           },
-          sessionProvider,
+          (id: string) => providerRegistry.require(id).capabilities,
         );
         sessions = new SessionService(
           pool,
@@ -3973,7 +3986,7 @@ export async function buildProductionApp(
           workspaceRouter,
           threadGate,
           endpointManager,
-          (id: string) => sessionProvider(id) !== "claude",
+          (id: string) => providerRegistry.require(id).capabilities.settingsPersistNatively,
           (session, turnId) => {
             managedEpochs.recordFirstTurn(session.endpoint, session.thread_id, session.mapping_id, turnId);
           },
@@ -4381,13 +4394,18 @@ export async function buildProductionApp(
         },
         readWorkerTurns,
         listOwnerConversation: (before, limit) => conversations.listOwnerConversation(before, limit),
-        provider: (id) => sessionProvider(id),
+        provider: (id) => providerRegistry.providerId(id),
         // Codex history is read from a rollout whose location the provider has to tell us. A
         // thread that resumes without one is only nominally available: its history cannot be
         // read, and in practice it is not working either. Claude reads its own transcript, so
         // it has no such dependency.
-        historyReadable: (endpointId, threadId) => sessionProvider(endpointId) !== "codex"
-          || codexRolloutLocations.get(endpointId, threadId) !== undefined,
+        // An endpoint that no longer resolves has no history to read either: there is nothing
+        // left to ask, and a cached rollout location is not evidence that there is.
+        historyReadable: (endpointId, threadId) => {
+          const capabilities = providerRegistry.describe(endpointId)?.capabilities;
+          if (!capabilities) return false;
+          return !capabilities.historyFromRollout || codexRolloutLocations.get(endpointId, threadId) !== undefined;
+        },
         host: (id) => {
           if (isLocalEndpointId(id, localClaudeEndpointId)) return localHostName;
           return endpointCatalog.definitions().find((definition) => definition.id === id)?.host ?? id;
@@ -4480,7 +4498,7 @@ export async function buildProductionApp(
         return {
           ...snapshot,
           sessions: Object.fromEntries(Object.entries(snapshot.sessions).map(([nickname, session]) =>
-            [nickname, { ...session, provider: sessionProvider(session.endpoint) }])),
+            [nickname, { ...session, provider: providerRegistry.providerId(session.endpoint) }])),
         };
       },
       discover_sessions: async (args) => discovery.list({ endpointId: projectEndpoint(args.endpoint), ...(args.search ? { search: args.search } : {}), ...(args.cwd ? { cwd: args.cwd } : {}), ...(args.limit ? { limit: args.limit } : {}), ...(args.cursor ? { cursor: args.cursor } : {}) }),
@@ -4639,7 +4657,8 @@ export async function buildProductionApp(
           result = await sessions.send(args.nickname, args.content, {
             mode: args.mode,
             clientUserMessageId: `${context.effectiveSourceContextId}:${context.callId}`,
-            captureBaselineTurn: args.mode === "start" && sessionProvider(worker.endpoint) === "claude",
+            captureBaselineTurn: args.mode === "start"
+              && providerRegistry.require(worker.endpoint).capabilities.recoveryNeedsBaselineTurn,
             prepareInput: async ({ session, projectRoot, lease }) => {
               if (!lease) throw new AppError("ENDPOINT_UNAVAILABLE", "worker endpoint lease is unavailable");
               const files = await Promise.all(resolvedAttachments.map((attachment) => workerFiles.toWorkerInput({
@@ -5234,21 +5253,6 @@ export async function buildProductionApp(
     const endpointId = requested ?? endpoint.id;
     if (endpointId === assistantEndpoint.id) throw new AppError("UNSUPPORTED_CAPABILITY", "the assistant-only endpoint cannot host project sessions");
     return endpointId;
-  }
-
-  // The provider (runtime kind) of an endpoint. Fixed at definition time: the built-in
-  // `local`/`assistant-local` endpoints are Codex; every other endpoint (local Claude and all
-  // remotes) is a catalog entry whose `provider` field is authoritative.
-  function sessionProvider(endpointId: string): "codex" | "claude" {
-    // The built-in `local`/`assistant-local` endpoints are Codex; every other endpoint (local
-    // Claude and all remotes) is a catalog entry whose `provider` is authoritative.
-    if (endpointId !== "local" && endpointId !== assistantEndpoint.id) {
-      try {
-        const entry = endpointCatalog.snapshot().endpoints[endpointId] as { provider?: string } | undefined;
-        if (entry?.provider === "claude") return "claude";
-      } catch { /* catalog unavailable — treat as codex */ }
-    }
-    return "codex";
   }
 
   function operationTargetResolver(): OperationRecoveryTargetResolver {
@@ -5954,7 +5958,7 @@ export async function buildProductionApp(
           ) };
           const clientId = `${operation.contextId}:${operation.callId}`;
           const turn = selectRecoveredSendTurn(history.thread.turns, clientId, {
-            provider: sessionProvider(session.endpoint),
+            turnIdIsClientMessageId: providerRegistry.describe(session.endpoint)?.capabilities.turnIdIsClientMessageId === true,
           });
           if (turn) {
             managedEpochs.recordFirstTurn(session.endpoint, session.thread_id, session.mapping_id, turn.id);
@@ -6421,7 +6425,7 @@ export async function buildProductionApp(
   // The goal itself is the durable evidence — it is read from the session's own transcript — so
   // one message restarts the loop, and the Stop hook carries it from there.
   async function resumeGoalDrivenClaudeWorker(nickname: string, session: RegistrySession): Promise<void> {
-    if (sessionProvider(session.endpoint) !== "claude") return;
+    if (providerRegistry.describe(session.endpoint)?.capabilities.goalNeedsRestartResume !== true) return;
     const live = nativeSessions.view({
       endpointId: session.endpoint, threadId: session.thread_id, mappingId: session.mapping_id,
     });

@@ -15,7 +15,8 @@ export interface WebReadsDeps {
   // The owner↔QiYan conversation (your chat + everything the owner was sent — replies, [worker]
   // relays, notices), oldest → newest.
   listOwnerConversation(before: number | undefined, limit: number): OwnerConversationMessage[];
-  provider(endpointId: string): "codex" | "claude";
+  // The provider id, or "unknown" for an endpoint that is no longer configured.
+  provider(endpointId: string): string;
   // Whether this worker's durable history can actually be read. A session can resume — and so
   // report a perfectly healthy status — while the provider never says where its rollout is, and
   // it is then only nominally available: its history cannot be read and it does not work.
@@ -58,7 +59,7 @@ export interface WebSessionSummary {
   nickname: string;
   mappingId: string;
   endpoint: string;
-  provider: "codex" | "claude";
+  provider: string;
   projectDir: string;
   lifecycleState: string;
   nativeStatus: string | null;

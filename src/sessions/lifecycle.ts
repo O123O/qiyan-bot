@@ -9,6 +9,7 @@ import type { ThreadGate } from "./thread-gate.ts";
 import { WorkspaceRouter } from "../endpoints/workspace-router.ts";
 import type { EndpointManager } from "../endpoints/manager.ts";
 import type { EndpointWorkLease } from "../endpoints/types.ts";
+import type { ProviderCapabilities } from "../endpoints/provider-registry.ts";
 import { isExactThreadNoRollout, isExactThreadNotLoaded } from "../app-server/thread-errors.ts";
 import type { NativeRefreshToken, NativeSessionIdentity } from "./native-session-state.ts";
 import { NativeSessionState } from "./native-session-state.ts";
@@ -52,6 +53,9 @@ export function workerThreadStartParams(cwd: string, threadSource: string): { cw
   return { cwd, ephemeral: false, threadSource };
 }
 
+// Only the questions this file asks; a caller may pass the whole capability record.
+export type LifecycleProviderCapabilities = Pick<ProviderCapabilities, "requiresThreadMaterialization" | "resumeNeedsCwd">;
+
 export class SessionLifecycle {
   constructor(
     private readonly pool: AppServerPool,
@@ -67,7 +71,11 @@ export class SessionLifecycle {
       identity: MappingIdentity,
       lease?: EndpointWorkLease,
     ) => Promise<void>,
-    private readonly provider: (endpointId: string) => "codex" | "claude" = () => "codex",
+    // Asked as capability questions, not as a provider name: a new provider is added by
+    // answering these. The default is the Codex answer, which is what this parameter's absence
+    // used to mean.
+    private readonly capabilities: (endpointId: string) => LifecycleProviderCapabilities =
+      () => ({ requiresThreadMaterialization: true, resumeNeedsCwd: false }),
   ) {}
 
   async create(
@@ -101,7 +109,7 @@ export class SessionLifecycle {
     // Calling it there would be a guaranteed-to-throw round trip whose refusal we then swallow,
     // which is exactly the "cannot tell unsupported from no-op" ambiguity that refusal exists to
     // avoid.
-    const materialized = this.provider(endpointId) !== "codex"
+    const materialized = !this.capabilities(endpointId).requiresThreadMaterialization
       || await this.materializeThread(endpointId, response.thread.id, nickname, lease);
     if (!materialized) onNotMaterialized?.();
     const settings = currentSessionSettings(response);
@@ -650,7 +658,7 @@ export class SessionLifecycle {
   } {
     return {
       ...this.resumeParams(session.thread_id),
-      ...(this.provider(session.endpoint) === "claude" ? { cwd: session.project_dir } : {}),
+      ...(this.capabilities(session.endpoint).resumeNeedsCwd ? { cwd: session.project_dir } : {}),
     };
   }
 
