@@ -72,15 +72,31 @@ test("the newest migration reaches a database that stopped at the entry before i
   assert.equal(columns().has("recovery_started_at"), true);
 
   // Rewind to the state of a deployed ledger that ran every entry but the last: drop what that
-  // entry adds, and forget it ran.
-  built.exec("ALTER TABLE operations DROP COLUMN recovery_started_at");
+  // entry adds, and forget it ran. The artifact is whatever the NEWEST entry creates — today the
+  // per-adapter delivery index a chat plugin swap needs; this assertion moves with the list.
+  const indexes = (): Set<string> => {
+    const db = new DatabaseSync(path);
+    try {
+      return new Set((db.prepare("PRAGMA index_list(deliveries)").all() as Array<{ name: string }>).map((row) => row.name));
+    } finally { db.close(); }
+  };
+  assert.equal(indexes().has("deliveries_adapter_state_idx"), true, "a fresh database has it");
+  built.exec("DROP INDEX deliveries_adapter_state_idx");
   built.prepare("DELETE FROM schema_migrations WHERE version = ?").run(version);
   built.close();
 
   const upgraded = openDatabase(path);
   t.after(() => { upgraded.close(); });
-  assert.equal(columns().has("recovery_started_at"), true,
+  assert.equal(indexes().has("deliveries_adapter_state_idx"), true,
     "the newest migration must be reachable, or an existing database never receives it");
+  assert.equal(
+    Number((upgraded.prepare("SELECT MAX(version) AS v FROM schema_migrations").get() as { v: number }).v),
+    migrations.length,
+    "and the ledger is back at the newest version",
+  );
+  // The column from the entry before it is untouched, which is what makes the rewind above a
+  // test of reachability rather than of repair.
+  assert.equal(columns().has("recovery_started_at"), true);
   const operations = new OperationStore(upgraded);
   operations.createSourceContext({ id: "ctx", kind: "telegram", sourceId: "s", rawText: "/restart", attachmentIds: [] });
   const record = operations.prepare({
