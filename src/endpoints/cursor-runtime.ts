@@ -30,6 +30,9 @@ export interface CursorPluginClient {
 
 interface ThreadState {
   cwd: string;
+  // The last turn to settle, so a compaction that happens BETWEEN turns still has an item to
+  // hang off. Without it an automatic compaction on an idle thread is unreportable.
+  lastTurnId?: string;
   // The plugin's handle for this thread's loaded session. A per-process detail: the durable
   // identity is the thread id itself.
   sessionId: string;
@@ -130,6 +133,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       case "turn/steer": return await this.turnSteer(args) as T;
       case "turn/interrupt": return await this.turnInterrupt(args) as T;
       case "thread/unsubscribe": return this.threadUnsubscribe(args) as T;
+      case "thread/compact/start": return await this.compactStart(args) as T;
       // Cursor exposes no model catalogue to QiYan, and the endpoint's model is fixed at
       // configuration time, so the one it was configured with is the honest whole answer.
       case "model/list": return { data: [{ id: this.options.model }], nextCursor: null } as T;
@@ -137,10 +141,17 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // error: discovery asks every endpoint, and a throw would degrade the endpoint for a
       // question it merely cannot answer.
       case "thread/list": return { data: [], nextCursor: null } as T;
+      // NOT IMPLEMENTED, which is different from unsupported by Cursor — and several of these
+      // ARE supported by the SDK, so the refusal is QiYan's gap, not Cursor's limit:
+      //   thread/goal/*      — goals exist; the SDK exposes CONTINUING one but no way to read
+      //                        or set one, so QiYan has nothing to answer a get with
+      //   thread/tasks/stop  — tasks are reported, but the SDK offers no stop for an individual
+      //                        one; `turn/interrupt` ends the run they live in
+      // Each refuses by name rather than answering emptily, so nothing reads a gap as a fact
+      // about the session.
       case "thread/turns/list":
       case "thread/archive":
       case "thread/name/set":
-      case "thread/compact/start":
       case "thread/goal/get":
       case "thread/goal/set":
       case "thread/goal/clear":
@@ -198,6 +209,11 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
     const turnId = requireString(params.clientUserMessageId, "clientUserMessageId");
+    // Belt and braces behind the refusal in the tool layer. A setting that reaches here cannot be
+    // applied — the agent was created with its model — and accepting it would run the turn on a
+    // model the caller was told it had changed away from.
+    assertUnchangedSetting(params.model, this.options.model, "model");
+    assertUnchangedSetting(params.effort, undefined, "reasoning effort");
     const text = inputToText(params.input);
     if (state.running.length > 0) {
       // Refused rather than queued. The SDK runs one turn per agent, so a queue here would be
@@ -220,15 +236,11 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     return { turn: { id: turnId, status: "inProgress" } };
   }
 
-  // A steer is reported as delivered ONLY on `complete_delivered`.
-  //
-  // Anything else is reported as OPERATION_UNCERTAIN, deliberately NOT the OPERATION_CONFLICT
-  // that `turnNoLongerSteerable` reads as "re-send this as its own turn". What
-  // `revert_to_followup` means on the SDK's side is unverified (see cursor-host/sdk.ts): if it
-  // has already queued the text, an automatic re-send delivers the owner's instruction to a
-  // coding agent TWICE. A steer the owner is told did not land is one they can repeat; files
-  // written twice are not. The conservative reading is the one that ships until a real run
-  // settles it.
+  // The SDK says what the caller must do and QiYan does exactly that (see cursor-host/sdk.ts).
+  // "resend" becomes OPERATION_CONFLICT, which `turnNoLongerSteerable` reads as "no longer
+  // steerable" and answers by sending the text as its own turn — which is what the SDK is
+  // asking for, since ownership stayed with the caller. "delivered" covers both the turn
+  // taking it and the server queueing it: ownership transferred, so nothing more is sent.
   private async turnSteer(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
@@ -241,10 +253,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("OPERATION_CONFLICT",
         `turn ${expected} is no longer running (${running} is); send it as a new turn instead`);
     }
-    const outcome = await this.pluginRequest<string>("steer", [state.sessionId, text]);
-    if (outcome !== "complete_delivered") {
-      throw new AppError("OPERATION_UNCERTAIN",
-        `turn ${running} did not take the steer (${outcome}); it may arrive as a follow-up turn, so it was not re-sent`);
+    const outcome = await this.pluginRequest<"delivered" | "resend">("steer", [state.sessionId, text]);
+    if (outcome === "resend") {
+      throw new AppError("OPERATION_CONFLICT",
+        `turn ${running} did not take the steer; send it as a new turn instead`);
     }
     return { turnId: running };
   }
@@ -257,6 +269,14 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("SESSION_IDLE", `turn ${turnId} is not the running turn on ${threadId}`);
     }
     await this.pluginRequest("interrupt", [state.sessionId]);
+    return {};
+  }
+
+  // Compaction, asked for. The automatic kind needs no caller and arrives as the same event.
+  private async compactStart(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    await this.pluginRequest("compact", [state.sessionId]);
     return {};
   }
 
@@ -286,7 +306,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // Plugin events become app-server notifications. This is the only place the two vocabularies
   // meet, so a Cursor-shaped event never reaches anything above.
   private static readonly EVENT_TYPES = new Set([
-    "session/init", "session/error", "session/closed", "turn/accepted", "turn/completed", "content/assistant",
+    "session/init", "session/error", "session/closed", "turn/accepted", "turn/completed",
+    "content/assistant", "session/compacted", "task/set",
   ]);
 
   private project(event: CursorSessionEvent): void {
@@ -317,6 +338,24 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       this.settleTurn(threadId, event.uuid, event.status === "completed" ? "completed" : "interrupted");
       return;
     }
+    if (event.type === "session/compacted") {
+      // Published against the running turn, or the last one to settle: the tool that asked for
+      // compaction is waiting for an item it can point at as evidence the command took effect.
+      const state = this.threads.get(threadId);
+      const turnId = state?.running[0] ?? state?.lastTurnId;
+      if (!turnId) return;
+      this.emitter.emit("notification", "item/completed", {
+        threadId, turnId, item: { type: "contextCompaction", id: `${turnId}:compaction:${event.at}` },
+      });
+      return;
+    }
+    if (event.type === "task/set") {
+      this.emitter.emit("notification", "thread/tasks/updated", {
+        threadId, background: 0, subagents: event.tasks.length,
+        descriptions: event.tasks.flatMap((task) => (task.description ? [task.description] : [])),
+      });
+      return;
+    }
     if (event.type === "session/error") {
       this.emitter.emit("notification", "thread/status/changed", { threadId, status: { type: "idle" } });
     }
@@ -326,6 +365,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const state = this.threads.get(threadId);
     if (!state || !state.running.includes(turnId)) return;
     state.running = state.running.filter((id) => id !== turnId);
+    state.lastTurnId = turnId;
     const items = state.items.get(turnId) ?? [];
     state.items.delete(turnId);
     // The terminal carries the turn's text when this endpoint streamed it, so the relay reads
@@ -408,6 +448,13 @@ function inputToText(input: unknown): string {
       ? (item as { text: string }).text
       : ""))
     .join("");
+}
+
+function assertUnchangedSetting(requested: unknown, configured: string | undefined, what: string): void {
+  if (requested === undefined || requested === null) return;
+  if (typeof requested === "string" && requested === configured) return;
+  throw new AppError("UNSUPPORTED_CAPABILITY",
+    `a cursor endpoint's ${what} is fixed when the session is created; it cannot be changed to ${String(requested)}`);
 }
 
 function requireString(value: unknown, field: string): string {

@@ -10,7 +10,7 @@ const DIGEST = `sha256:${"d".repeat(64)}`;
 class FakePlugin implements CursorPluginClient {
   readonly calls: Array<{ method: string; params: readonly unknown[] }> = [];
   running = false;
-  steerOutcome = "complete_delivered";
+  steerOutcome: "delivered" | "resend" = "delivered";
   acceptSend = true;
   sendError: Error | undefined;
   private agents = 0;
@@ -139,16 +139,14 @@ test("a steer the run refused is reported as not steerable, not as delivered", a
     { turnId: "t1" },
   );
 
-  plugin.steerOutcome = "revert_to_followup";
+  // The SDK states that ownership stays with the caller here, so the text MUST be re-sent — an
+  // earlier reading of this as "the SDK will deliver it" would have dropped the steer entirely.
+  plugin.steerOutcome = "resend";
   await assert.rejects(() => endpoint.request("turn/steer", {
     threadId: started.thread.id, input: [{ text: "late thought" }],
   }), (error: AppError) => {
-    // OPERATION_UNCERTAIN, deliberately not the OPERATION_CONFLICT that would make the caller
-    // re-send. What the SDK does with the text is unverified, and if it has already queued it
-    // the re-send delivers the owner's instruction to a coding agent twice.
-    assert.equal(error.code, "OPERATION_UNCERTAIN");
-    assert.equal(turnNoLongerSteerable(error), false, "nothing re-sends this automatically");
-    assert.match(error.message, /not re-sent/u);
+    assert.equal(error.code, "OPERATION_CONFLICT");
+    assert.equal(turnNoLongerSteerable(error), true, "so the dispatcher sends it as its own turn");
     return true;
   });
 });
@@ -268,7 +266,7 @@ test("a thread this process never opened must be resumed, not silently created",
 test("history and the capabilities this provider lacks are refused by name", async () => {
   const { endpoint } = await runtime();
 
-  for (const method of ["thread/turns/list", "thread/goal/get", "thread/compact/start", "thread/archive"]) {
+  for (const method of ["thread/turns/list", "thread/goal/get", "thread/archive", "thread/tasks/stop"]) {
     await assert.rejects(() => endpoint.request(method, { threadId: "agent-1" }), (error: AppError) => {
       assert.equal(error.code, "UNSUPPORTED_CAPABILITY");
       assert.match(error.message, new RegExp(method.replace("/", "\\/"), "u"));
@@ -301,5 +299,29 @@ test("requests before the endpoint is ready are refused", async () => {
   await assert.rejects(() => endpoint.request("thread/start", { cwd: "/w" }), (error: AppError) => {
     assert.equal(error.code, "ENDPOINT_UNAVAILABLE");
     return true;
+  });
+});
+
+// Accepting a setting that can never be applied is the "looks like it worked" failure this
+// project refuses: the owner is told the next turn will use a model it will not use.
+test("a model or effort change is refused, not accepted and dropped", async () => {
+  const { endpoint } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+
+  await assert.rejects(() => endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }], model: "composer-2",
+  }), (error: AppError) => {
+    assert.equal(error.code, "UNSUPPORTED_CAPABILITY");
+    assert.match(error.message, /fixed when the session is created/u);
+    return true;
+  });
+
+  await assert.rejects(() => endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t2", input: [{ text: "a" }], effort: "high",
+  }), /reasoning effort is fixed/u);
+
+  // The model it was configured with is not a change, so it passes through.
+  await endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t3", input: [{ text: "a" }], model: "composer-1",
   });
 });

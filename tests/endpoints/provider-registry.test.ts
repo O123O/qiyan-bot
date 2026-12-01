@@ -22,6 +22,7 @@ test("the built-in providers answer every capability question", () => {
   assert.deepEqual(CODEX_PROVIDER.capabilities, {
     historySource: "rollout",
     settingsPersistNatively: true,
+    settingsSettablePerSession: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
     recoveryNeedsBaselineTurn: false,
@@ -31,6 +32,7 @@ test("the built-in providers answer every capability question", () => {
   assert.deepEqual(CLAUDE_PROVIDER.capabilities, {
     historySource: "ready-work",
     settingsPersistNatively: false,
+    settingsSettablePerSession: true,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,
@@ -40,6 +42,7 @@ test("the built-in providers answer every capability question", () => {
   assert.deepEqual(CURSOR_PROVIDER.capabilities, {
     historySource: "plugin",
     settingsPersistNatively: false,
+    settingsSettablePerSession: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,

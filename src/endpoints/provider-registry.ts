@@ -32,6 +32,10 @@ export interface ProviderCapabilities {
   // A turn's id IS the clientUserMessageId we handed the runtime, so a send can be correlated
   // exactly even when the recovered user item carries no clientId.
   readonly turnIdIsClientMessageId: boolean;
+  // Model and reasoning effort can be changed for a session that already exists. False when the
+  // runtime fixes them when the session is created, as the Cursor SDK does: the alternative to
+  // refusing is accepting a change that silently never happens.
+  readonly settingsSettablePerSession: boolean;
   // A goal is advanced by the runtime's own end-of-turn hook inside a live session, so a
   // restart leaves the worker idle with an active goal and nothing to advance it. A goal that
   // lives in a backend which drives its own continuations does not need this.
@@ -55,6 +59,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
     resumeNeedsCwd: false,
     recoveryNeedsBaselineTurn: false,
     turnIdIsClientMessageId: false,
+    settingsSettablePerSession: true,
     goalNeedsRestartResume: false,
   },
 };
@@ -68,6 +73,7 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
     resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,
+    settingsSettablePerSession: true,
     goalNeedsRestartResume: true,
   },
 };
@@ -85,6 +91,8 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // An agent is durable from the moment it is created; there is no unmaterialized window to
     // close by naming it.
     requiresThreadMaterialization: false,
+    // Tasks and compaction ARE wired now; goals are not, because the SDK exposes continuing a
+    // goal but no way to read or set one.
     // The SDK's own resume does not need it — the agent carries its cwd — but QiYan's does: the
     // runtime holds no durable thread state across a restart, so a resumed thread has no cwd to
     // report until the caller supplies the authoritative one.
@@ -95,7 +103,15 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // recovery that cannot see past turns has nothing else to bound its search with.
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,
-    // No goal mechanism at all, so nothing restarts itself after a gap.
+    // `Agent.create` takes the model and the agent keeps it. There is no way to change it for a
+    // session that exists, so a change is refused rather than accepted and dropped.
+    settingsSettablePerSession: false,
+    // False, but NOT because Cursor has no goals — it has them. For a LOCAL run the SDK leaves
+    // goal continuation to the client: "the backend continues a goal only when the client sends
+    // a GoalContinuationAction. Without one the run finishes with the goal still ACTIVE and
+    // nothing pursuing it" (@cursor/sdk, local-goal-continuation). So nothing restarts itself
+    // after a gap, which is what this flag asks — and a Cursor goal would simply stall until
+    // QiYan implements the continuation.
     goalNeedsRestartResume: false,
   },
 };

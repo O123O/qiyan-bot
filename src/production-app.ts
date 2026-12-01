@@ -4027,7 +4027,11 @@ export async function buildProductionApp(
         }).restoreBeforeIngress();
         // Bind the shared locality predicate to this deployment's local Claude endpoint id,
         // then inject it into the workspace router and worker file bridge.
-        const isLocalEndpoint = (id: string): boolean => isLocalEndpointId(id, localClaudeDef?.id);
+        // The Cursor endpoint is local too: its plugin is a child of this process, so its files
+        // are THIS machine's. Without it the file bridge treated a Cursor worker as remote and
+        // tried to ship attachments over ssh to a host that does not exist.
+        const isLocalEndpoint = (id: string): boolean =>
+          isLocalEndpointId(id, localClaudeDef?.id) || (localCursorDef !== undefined && id === localCursorDef.id);
         // Reuse the ProjectWorkspacePolicy (and its SshHost + resolved-constant cache) while the
         // endpoint's remote context is unchanged. A new generation installs a fresh RemoteContext
         // (bindProjectEndpoint), so the `=== context` check rebuilds — never handing back a policy
@@ -5039,6 +5043,7 @@ export async function buildProductionApp(
         };
       },
       set_session_model: async (args, context) => {
+        assertSettingsSettable(args.nickname, "model");
         if (args.nickname === "assistant") {
           const identity = registry.snapshot().assistant;
           await sessions.setModelForIdentity(identity.endpoint, identity.thread_id, assistantMappingId, args.model);
@@ -5052,6 +5057,7 @@ export async function buildProductionApp(
         return { pending: true };
       },
       set_reasoning_effort: async (args, context) => {
+        assertSettingsSettable(args.nickname, "reasoning effort");
         if (args.nickname === "assistant") {
           const identity = registry.snapshot().assistant;
           await sessions.setEffortForIdentity(identity.endpoint, identity.thread_id, assistantMappingId, args.effort);
@@ -5393,6 +5399,19 @@ export async function buildProductionApp(
     const endpointId = requested ?? endpoint.id;
     if (endpointId === assistantEndpoint.id) throw new AppError("UNSUPPORTED_CAPABILITY", "the assistant-only endpoint cannot host project sessions");
     return endpointId;
+  }
+
+  // Refused HERE, where the owner asked, rather than at the next turn. A provider that fixes
+  // model and effort when the session is created cannot apply a later change, and accepting one
+  // would report "will use model X on its next turn" for a turn that will use something else.
+  function assertSettingsSettable(nickname: string, what: string): void {
+    const session = registry.get(nickname);
+    if (!session) return; // an unknown nickname is the caller's own error, reported downstream
+    const capabilities = providerRegistry.describe(session.endpoint)?.capabilities;
+    if (capabilities && !capabilities.settingsSettablePerSession) {
+      throw new AppError("UNSUPPORTED_CAPABILITY",
+        `${nickname} runs on a ${providerRegistry.providerId(session.endpoint)} endpoint, whose ${what} is fixed when the session is created`);
+    }
   }
 
   function operationTargetResolver(): OperationRecoveryTargetResolver {
