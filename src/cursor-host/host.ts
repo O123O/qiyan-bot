@@ -1,0 +1,98 @@
+import { AppError } from "../core/errors.ts";
+import type { QuiesceReport } from "../claude-host/protocol.ts";
+import type { CursorSdk } from "./sdk.ts";
+import { CursorSession, type CursorSessionEvent, type CursorSessionStatus } from "./session.ts";
+
+export interface OpenCursorSessionRequest {
+  sessionId: string;
+  cwd: string;
+  model: string;
+  // Present for a resume: Cursor's own agent id, which QiYan stores so a restart reopens the
+  // conversation rather than starting a second one beside it.
+  agentId?: string;
+}
+
+export interface CursorHostOptions {
+  readonly apiKey: string;
+  readonly mcpServers?: Record<string, unknown>;
+  readonly now?: () => number;
+}
+
+// The host for Cursor sessions, mirroring LocalClaudeHost. It is the thing a plugin process
+// serves, so core reaches it through the plugin protocol and never imports it.
+export class LocalCursorHost {
+  private readonly sessions = new Map<string, CursorSession>();
+  private readonly unsubscribes = new Map<string, () => void>();
+  private readonly listeners = new Set<(event: CursorSessionEvent) => void>();
+
+  constructor(private readonly sdk: CursorSdk, private readonly options: CursorHostOptions) {}
+
+  async open(request: OpenCursorSessionRequest): Promise<CursorSessionStatus> {
+    const existing = this.sessions.get(request.sessionId);
+    if (existing) return existing.status();
+    const session = new CursorSession(this.sdk, {
+      sessionId: request.sessionId,
+      cwd: request.cwd,
+      model: request.model,
+      apiKey: this.options.apiKey,
+      ...(this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {}),
+      ...(request.agentId === undefined ? {} : { agentId: request.agentId }),
+      ...(this.options.now ? { now: this.options.now } : {}),
+    });
+    this.sessions.set(request.sessionId, session);
+    this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
+      for (const listener of this.listeners) listener(event);
+    }));
+    return await session.open();
+  }
+
+  async close(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    this.sessions.delete(sessionId);
+    // Closed and drained BEFORE the subscription is dropped: closing settles the in-flight turn
+    // as interrupted, and that terminal event is the only one a waiting caller will ever get.
+    await session.close();
+    this.unsubscribes.get(sessionId)?.();
+    this.unsubscribes.delete(sessionId);
+  }
+
+  async send(sessionId: string, uuid: string, text: string): Promise<boolean> {
+    return await this.require(sessionId).send(uuid, text);
+  }
+
+  async steer(sessionId: string, text: string): Promise<"complete_delivered" | "revert_to_followup"> {
+    return await this.require(sessionId).steer(text);
+  }
+
+  async interrupt(sessionId: string): Promise<void> { await this.require(sessionId).interrupt(); }
+
+  async status(sessionId: string): Promise<CursorSessionStatus> { return this.require(sessionId).status(); }
+
+  async agentId(sessionId: string): Promise<string | undefined> { return this.require(sessionId).agentId; }
+
+  subscribe(listener: (event: CursorSessionEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  // The same reading the Claude host gives, in the same shape, so one drain contract serves both
+  // providers and neither one's quirks leak into it.
+  async quiesce(): Promise<QuiesceReport> {
+    const sessions = [...this.sessions.values()].map((session) => session.status());
+    const working = sessions.find((session) => session.inFlightTurns.length > 0);
+    return working
+      ? { empty: false, sessions, reason: "turn_in_flight" }
+      : { empty: true, sessions };
+  }
+
+  async shutdown(): Promise<void> {
+    for (const sessionId of [...this.sessions.keys()]) await this.close(sessionId);
+  }
+
+  private require(sessionId: string): CursorSession {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new AppError("UNKNOWN_SESSION", `cursor session is not loaded: ${sessionId}`);
+    return session;
+  }
+}

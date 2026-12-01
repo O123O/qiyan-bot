@@ -5,6 +5,7 @@ import {
   BUILT_IN_PROVIDERS,
   CLAUDE_PROVIDER,
   CODEX_PROVIDER,
+  CURSOR_PROVIDER,
   ProviderRegistry,
   UNKNOWN_PROVIDER_ID,
 } from "../../src/endpoints/provider-registry.ts";
@@ -19,7 +20,7 @@ const resolver = (endpointId: string): string | undefined => ({
 // capability silently flipped for a provider fails here rather than in production.
 test("the built-in providers answer every capability question", () => {
   assert.deepEqual(CODEX_PROVIDER.capabilities, {
-    historyFromRollout: true,
+    historySource: "rollout",
     settingsPersistNatively: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
@@ -28,7 +29,7 @@ test("the built-in providers answer every capability question", () => {
     goalNeedsRestartResume: false,
   });
   assert.deepEqual(CLAUDE_PROVIDER.capabilities, {
-    historyFromRollout: false,
+    historySource: "ready-work",
     settingsPersistNatively: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
@@ -36,7 +37,16 @@ test("the built-in providers answer every capability question", () => {
     turnIdIsClientMessageId: true,
     goalNeedsRestartResume: true,
   });
-  assert.deepEqual(BUILT_IN_PROVIDERS.map((provider) => provider.id), ["codex", "claude"]);
+  assert.deepEqual(CURSOR_PROVIDER.capabilities, {
+    historySource: "plugin",
+    settingsPersistNatively: false,
+    requiresThreadMaterialization: false,
+    resumeNeedsCwd: false,
+    recoveryNeedsBaselineTurn: true,
+    turnIdIsClientMessageId: false,
+    goalNeedsRestartResume: false,
+  });
+  assert.deepEqual(BUILT_IN_PROVIDERS.map((provider) => provider.id), ["codex", "claude", "cursor"]);
 });
 
 test("a configured endpoint resolves to its provider's capabilities", () => {

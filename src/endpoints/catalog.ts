@@ -8,7 +8,7 @@ const MAX_CATALOG_BYTES = 1024 * 1024;
 const endpointId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u).refine((value) => value !== "assistant-local", "reserved endpoint id");
 const projectRoot = z.string().refine((value) => value.startsWith("~/") || isAbsolute(value), "must be absolute or begin with ~/");
 const sshAlias = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u, "invalid ssh host alias");
-// An endpoint has an orthogonal PROVIDER (codex | claude) and TRANSPORT (local | ssh). Codex/local
+// An endpoint has an orthogonal PROVIDER (codex | claude | cursor) and TRANSPORT (local | ssh). Codex/local
 // configures the built-in `local` endpoint and is therefore valid only under that exact id.
 // A claude worker runs on a ClaudeHost either in QiYan's own process or inside qiyan-claude-host
 // on the worker's machine. `host` is the ssh alias (required for ssh, forbidden for local).
@@ -22,6 +22,14 @@ const entry = z.discriminatedUnion("provider", [
     provider: z.literal("claude"), transport: z.enum(["local", "ssh"]),
     host: sshAlias.optional(), projects_root: projectRoot.optional(),
     command: z.string().min(1).optional(), model: z.string().min(1).optional(), effort: z.string().min(1).optional(),
+  }).strict(),
+  // Cursor runs in a plugin process driven by @cursor/sdk. `model` is per-endpoint and
+  // REQUIRED, unlike the others: the SDK refuses to pick a model for a local agent, so an
+  // endpoint without one could be configured and would then fail at its first turn.
+  z.object({
+    provider: z.literal("cursor"), transport: z.enum(["local", "ssh"]),
+    host: sshAlias.optional(), projects_root: projectRoot.optional(),
+    model: z.string().min(1),
   }).strict(),
 ]).superRefine((value, ctx) => {
   if ((value.transport === "ssh") !== (value.host !== undefined)) {
@@ -37,7 +45,7 @@ const documentSchema = z.object({ version: z.literal(1), endpoints: z.record(end
   }
 });
 
-export type EndpointProvider = "codex" | "claude";
+export type EndpointProvider = "codex" | "claude" | "cursor";
 export type EndpointTransport = "local" | "ssh";
 type RawEntry = z.infer<typeof entry>;
 
@@ -64,6 +72,12 @@ function resolve(id: string, value: RawEntry): EndpointDefinition {
   if (value.provider === "codex") {
     return {
       id, provider: "codex", transport: value.transport, projectsRoot,
+      ...(value.host === undefined ? {} : { host: value.host }),
+    };
+  }
+  if (value.provider === "cursor") {
+    return {
+      id, provider: "cursor", transport: value.transport, projectsRoot, model: value.model,
       ...(value.host === undefined ? {} : { host: value.host }),
     };
   }

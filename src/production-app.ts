@@ -3126,7 +3126,16 @@ export async function buildProductionApp(
     cursor: string | undefined,
     signal: AbortSignal,
   ) => {
-    if (!providerRegistry.require(endpointId).capabilities.historyFromRollout) {
+    const historySource = providerRegistry.require(endpointId).capabilities.historySource;
+    if (historySource === "plugin") {
+      // Named rather than quietly routed into another provider's reader. A plugin owns its own
+      // history and is asked for it over the protocol; until that path exists, saying so is the
+      // only honest answer — a Cursor thread read through Claude's reader would return another
+      // runtime's idea of this thread, or nothing, with no way to tell which.
+      throw new AppError("UNSUPPORTED_CAPABILITY",
+        `history for ${endpointId} is owned by its plugin, which QiYan cannot yet read`);
+    }
+    if (historySource === "ready-work") {
       return readReadyWorkerTurns({
         withReadyWorkLease: (id, run) => endpointManager.withReadyWorkLease(id, run),
         request: (id, method, params, requestSignal, lease) => pool.request(id, method, params, requestSignal, lease),
@@ -4414,7 +4423,11 @@ export async function buildProductionApp(
         historyReadable: (endpointId, threadId) => {
           const capabilities = providerRegistry.describe(endpointId)?.capabilities;
           if (!capabilities) return false;
-          return !capabilities.historyFromRollout || codexRolloutLocations.get(endpointId, threadId) !== undefined;
+          // A plugin-owned history is not readable from here yet, and reporting it as readable
+          // would make the Web UI offer a view that cannot be filled.
+          if (capabilities.historySource === "plugin") return false;
+          return capabilities.historySource !== "rollout"
+            || codexRolloutLocations.get(endpointId, threadId) !== undefined;
         },
         host: (id) => {
           if (isLocalEndpointId(id, localClaudeEndpointId)) return localHostName;

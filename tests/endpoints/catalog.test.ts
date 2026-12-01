@@ -108,3 +108,26 @@ test("rejects oversized, hard-linked, executable, and FIFO catalogs", async (t) 
   await promisify(execFile)("mkfifo", [path]);
   await assert.rejects(EndpointCatalog.open(path), /regular owner file/u);
 });
+
+// Cursor's model is required where the others' is optional: the SDK refuses to pick one for a
+// local agent, so an endpoint configured without a model would fail at its first turn instead of
+// at the moment it was written down.
+test("a cursor endpoint must name its model", async (t) => {
+  const root = await privateTemp(t);
+  const path = join(root, "endpoints.json");
+  await writeFile(path, JSON.stringify({ version: 1, endpoints: {
+    "cursor-box": { provider: "cursor", transport: "ssh", host: "box-a", model: "composer-1" },
+  } }), { mode: 0o600 });
+  const catalog = await EndpointCatalog.open(path);
+
+  assert.deepEqual(catalog.require("cursor-box"), {
+    id: "cursor-box", provider: "cursor", transport: "ssh", host: "box-a",
+    projectsRoot: "~/qiyan-projects", model: "composer-1",
+  });
+
+  const second = join(root, "missing-model.json");
+  await writeFile(second, JSON.stringify({ version: 1, endpoints: {
+    "cursor-box": { provider: "cursor", transport: "ssh", host: "box-a" },
+  } }), { mode: 0o600 });
+  await assert.rejects(() => EndpointCatalog.open(second), /invalid endpoint catalog/u);
+});

@@ -5,10 +5,15 @@ import { AppError } from "../core/errors.ts";
 // a new provider is added by answering these, and a question no provider can answer is a missing
 // capability rather than a silent `=== "claude"` that a third provider would fall out of.
 export interface ProviderCapabilities {
-  // History lives in a rollout file whose location the provider must tell us (Codex), rather
-  // than in a transcript the runtime reads for itself (Claude). Decides which reader runs, and
-  // whether a thread's history is readable at all.
-  readonly historyFromRollout: boolean;
+  // Where a thread's history is read from. Not a boolean: it was one while there were two
+  // providers, and a third would then have had to pick whichever lie suited it — a Cursor
+  // endpoint answering "not a rollout" would have been routed into Claude's reader. Decides
+  // which reader runs, and whether a thread's history is readable at all.
+  //
+  //   "rollout"     a file whose location the provider has to tell us (Codex)
+  //   "ready-work"  the runtime's own transcript, read under a ready-work lease (Claude)
+  //   "plugin"      the plugin process owns it and is asked over the protocol (Cursor)
+  readonly historySource: "rollout" | "ready-work" | "plugin";
   // The backend persists model/effort itself, so a turn CONSUMES the pending setting. When
   // false the setting must stay sticky in SessionControlStore and re-apply every turn.
   readonly settingsPersistNatively: boolean;
@@ -44,7 +49,7 @@ export const UNKNOWN_PROVIDER_ID = "unknown";
 export const CODEX_PROVIDER: ProviderDescriptor = {
   id: "codex",
   capabilities: {
-    historyFromRollout: true,
+    historySource: "rollout",
     settingsPersistNatively: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
@@ -57,7 +62,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
 export const CLAUDE_PROVIDER: ProviderDescriptor = {
   id: "claude",
   capabilities: {
-    historyFromRollout: false,
+    historySource: "ready-work",
     settingsPersistNatively: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
@@ -67,7 +72,32 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
   },
 };
 
-export const BUILT_IN_PROVIDERS: readonly ProviderDescriptor[] = [CODEX_PROVIDER, CLAUDE_PROVIDER];
+// Cursor runs in a plugin process (design §8). Its SDK steers a live run, cancels it and
+// resumes an agent by id, so it answers yes to the three capabilities the dispatcher asks about
+// — and its history belongs to the plugin, which is the reason `historySource` is not a boolean.
+export const CURSOR_PROVIDER: ProviderDescriptor = {
+  id: "cursor",
+  capabilities: {
+    historySource: "plugin",
+    // The SDK holds the model on the agent, and QiYan passes it at create time; there is no
+    // server that remembers a pending setting between turns.
+    settingsPersistNatively: false,
+    // An agent is durable from the moment it is created; there is no unmaterialized window to
+    // close by naming it.
+    requiresThreadMaterialization: false,
+    // The cwd is given to `Agent.create` and carried by the agent itself, so a resume does not
+    // restate it.
+    resumeNeedsCwd: false,
+    // Cursor's run ids are its own; QiYan cannot name a turn, so recovery needs the baseline to
+    // bound the suffix it searches.
+    recoveryNeedsBaselineTurn: true,
+    turnIdIsClientMessageId: false,
+    // No goal mechanism at all, so nothing restarts itself after a gap.
+    goalNeedsRestartResume: false,
+  },
+};
+
+export const BUILT_IN_PROVIDERS: readonly ProviderDescriptor[] = [CODEX_PROVIDER, CLAUDE_PROVIDER, CURSOR_PROVIDER];
 
 // Runtime-only. Config parsing stays closed: the catalog remains a central discriminated union,
 // and a provider registered here that the catalog cannot name is simply never resolved.
