@@ -1,6 +1,6 @@
 # Design: Hot Plugin Harness (providers + chat apps) and the self-change loop
 
-Status: draft (revision 5, review complete)
+Status: draft (revision 6: paused-goal window added)
 
 Goal: one extension point that both worker providers (Codex, Claude, Cursor) and chat apps
 (Telegram, Slack, WeChat) register through, where a plugin's code can be replaced in a running QiYan
@@ -129,6 +129,41 @@ that will never arrive. Even this does not exist today: `ClaudeHost` offers only
 the machinery is mostly there — `isEvictable()` is already `activity() === "idle"` (`session.ts:289`) and
 `evictIdle` already closes idle sessions in production without losing work. Building `quiesce` is P3 work
 and is the thing that proves the drain contract.
+
+### 2.1 The paused-goal window (a swap opportunity QiYan can observe, not create)
+
+Claude does have a paused goal state — `pauseActiveGoal(reason)` sets `activeGoal.paused = { reason }`
+(observed in the `claude` 2.1.333 binary). QiYan cannot invoke it: the surface is gated to "interactive
+local sessions … and only while model-proposed goals are on" and refuses in agent contexts, which is what
+every managed session is. So §2's rule stands — QiYan cannot pause a goal, and must not try (see §10 for
+the rejected attempt).
+
+But **goals pause themselves**, and the notices all say the same thing:
+
+```
+Goal paused · the API rejected the last request · send a message to continue
+Goal paused · the request was rate limited · send a message to retry
+Goal paused · usage limit reached · continues automatically when it resets
+Goal paused · a hook ended the turn · send a message to continue
+Goal paused after N automatic retries
+Goal paused · goal checks kept finding it unmet this turn
+```
+
+"Send a message to continue" means the Stop hook stops driving the session until something sends. **A
+paused goal is therefore quiescent**, and it is a swap window that arises on its own — nothing is
+cleared, nothing is reinstalled, no custody row, no truncation risk. The swap observes the state instead
+of mutating the session, which is what makes this admissible where goal custody was not.
+
+Spike before P3 relies on it, because two things are unverified:
+
+1. **Is the pause observable?** `claudeNativeGoal` matches only `Goal set:` and `Goal cleared`
+   (`src/sessions/claude-thread.ts:329-343`). Whether a `Goal paused` notice reaches the transcript as a
+   `<local-command-stdout>` marker at all — and whether the reason survives — is unknown.
+2. **Is resuming just the next send?** If so, the swap is invisible to the worker: QiYan's next dispatch
+   resumes the goal as it would have anyway. If instead a resume needs something QiYan does not do, a
+   swap during a pause would strand the goal — the failure this whole section exists to avoid.
+
+Until both answer yes, a paused goal is treated exactly like an active one: `drain_deferred(goal_driven)`.
 
 **Order matters: gate first, host second.** Core has a window where a turn is starting and the host does
 not yet hold it — `abandonStartingTurn` exists for exactly that state (`claude-runtime.ts:1025-1030`),
@@ -387,6 +422,8 @@ lifecycle. Registering it through the registry is enough.
   objective from `set_goal` (`production-app.ts:6199`) and **refusing** whenever it has no verbatim record.
   Also unresolved: `confirmGoal` gives up after `GOAL_CONFIRM_MS` (15s, `claude-runtime.ts:98`) and returns
   false rather than throwing, so the "wait for the clear" path needs its own outer bound and an expiry rule.
+- **Open:** the §2.1 spike — is a `Goal paused` notice observable in the transcript, and does the next
+  ordinary send resume the goal?
 - **Open:** how often endpoints are goal-free in practice. If goal-driven sessions are the norm, the
   provider hot path is narrow enough that Codex-style reconnect and scheduled restarts carry most of the
   value — worth measuring before P3 rather than after.
