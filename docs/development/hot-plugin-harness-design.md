@@ -1,11 +1,12 @@
 # Design: Hot Plugin Harness (providers + chat apps) and the self-change loop
 
-Status: draft (revision 3, after two review rounds)
+Status: draft (revision 4, after three review rounds)
 
 Goal: one extension point that both worker providers (Codex, Claude, Cursor) and chat apps
 (Telegram, Slack, WeChat) register through, where a plugin's code can be replaced in a running QiYan
 **without restarting the service**, and a loop in which QiYan can change its own plugin code, review
-it, prove it live, and only then merge to main.
+it, prove it live, and only then merge to main. A swap leaves other plugins serving; for chat, it delays
+other adapters' deliveries by at most one drain cycle (§5 rule 5).
 
 Non-goals: swapping core (dispatcher, storage, schema, the harness itself); a package registry or
 third-party plugin distribution; generalizing config parsing (still out of scope, as in
@@ -96,13 +97,39 @@ closing the admission gate does not make idle stable:
    started it" (`session.ts:14-18`).
 
 So a drain cannot be poll-until-idle: whatever starts between the idle read and the stop is settled as
-*interrupted* by `close()` (`host.ts:79-92`). The plugin protocol therefore requires a **`quiesce()`**
-primitive that in one step (i) refuses further `send`, (ii) stops honoring Stop-hook continuation for its
-sessions, and (iii) answers "quiesced, N sessions, all empty" — after which idle is stable and the stop
-is safe. **No such primitive exists today:** `ClaudeHost` offers only
+*interrupted* by `close()` (`host.ts:79-92`).
+
+**A goal-driven session has no quiescent state, and QiYan cannot give it one.** A Claude goal is
+Claude's own `/goal`, driven by the CLI's own Stop hook; QiYan keeps no goal row and reads the objective
+back out of the transcript (`src/endpoints/claude-runtime.ts:558-562`, `:1032-1034`). There is no native
+pause — `goalSet` refuses a status-only change outright: "claude goals are native /goal: set an
+objective, or clear it — pause/resume has no native equivalent" (`:1036-1041`). Clearing is not an escape
+either: `/goal clear` is delivered as an ordinary queued message that only takes effect when the session
+next runs a turn, confirmed by polling the transcript, and may come back `clearing` rather than cleared
+(`:1056-1074`). The only other lever, `thread/tasks/stop` (`:1047`), *kills* background work rather than
+draining it.
+
+So the swap rule narrows to what is provable:
+
+> A provider plugin is swappable only for sessions with **no in-flight turn, no background tasks, and no
+> installed goal**. An endpoint holding a goal-driven session is restart-only until the owner clears the
+> goal.
+
+`quiesce()` is therefore a two-clause primitive the host *can* implement: (i) refuse further `send`, and
+(ii) answer "quiesced, N sessions, all empty, none goal-driven", with a per-session `goalDriven` flag so
+the swap reports `drain_deferred(goal_driven, <nickname>)` immediately instead of waiting for a window
+that will never arrive. Even this does not exist today: `ClaudeHost` offers only
 `open/close/send/interrupt/status/setModel/setEffort/models/stopTask/subscribe/evictIdle/shutdown`
-(`host.ts:28-48`), and `evictIdle` itself routes through `close()` (`host.ts:112-124`), which interrupts.
-Building `quiesce` is P3 work and is the thing that proves the drain contract.
+(`host.ts:28-48`), and `evictIdle` routes through `close()` (`host.ts:112-124`), which interrupts. But
+the machinery is mostly there — `isEvictable()` is already `activity() === "idle"` (`session.ts:289`) and
+`evictIdle` already closes idle sessions in production without losing work. Building `quiesce` is P3 work
+and is the thing that proves the drain contract.
+
+**Order matters: gate first, host second.** Core has a window where a turn is starting and the host does
+not yet hold it — `abandonStartingTurn` exists for exactly that state (`claude-runtime.ts:1025-1030`),
+and `STALE_TURN_SWEEP_MS` (`:87`) sweeps threads "believed to be running" against the host. So a
+host-side "all empty" can be true while core is mid-`send`. Always: close the admission gate, let
+in-flight RPCs unwind, *then* quiesce the host.
 
 ## 3. Two families, one lifecycle
 
@@ -124,7 +151,7 @@ There is no `PluginKind` tagged union; a shared lifecycle module (`start` → `a
      fixes. Otherwise rate limits silently degrade into `uncertain` deliveries.
   2. `sendDocument` takes `stream: AsyncIterable<Uint8Array|string>` plus `size`
      (`contracts.ts:30-38`), re-opened per retry (`delivery-worker.ts:155-156`). The protocol needs
-     explicit chunked framing with backpressure; designing it is P4 work, not an afterthought.
+     explicit chunked framing with backpressure; designing it is P5 work, not an afterthought.
   3. `reconcileUncertain` is adapter-side and is the only thing that makes a swap-mid-send recoverable.
   4. `ChatHistoryProvider.getHistory`, `primaryBinding` and `onAllReady` (`plugin.ts:31-34`) all cross.
 
@@ -153,7 +180,7 @@ per-*thread* rollout location that no provider-level boolean can express.
 staged → started → attested → serving
                  ↘ failed(reason)        (old keeps serving; never a gap)
 serving(old) → draining → retired
-             ↘ drain_timeout(reason)     (explicit failure, not a silent kill)
+             ↘ drain_timeout(reason)     (a deferral to retry — e.g. goal_driven, no_reconcile)
 serving(new) → lost(reason)              (crashed after the old retired — see rule 7)
 ```
 
@@ -166,7 +193,9 @@ Rules:
    accepted by `send` and settles later via `onNotification`; `discardLiveWork()` says outright it
    "does NOT cancel work already running" (`admission-gate.ts:50-58`). Draining by lease would report a
    clean drain and then kill a live turn. The provider drain condition is therefore **`quiesce()`
-   returning all-empty** (§2), plus the lease drain on top — not a poll of `status()`. Exceeding the
+   returning all-empty and goal-free** (§2), plus the lease drain on top — not a poll of `status()`, and
+   gate-before-host. A goal-driven session does not wait: it reports `drain_deferred(goal_driven)` at
+   once. Exceeding the
    bound is `drain_timeout`: a **deferral to be retried**, not an error an operator must act on. On a
    busy endpoint with several workers, all-idle-at-once may be rare, so a swap is opportunistic by
    design and waits for a window.
@@ -202,10 +231,15 @@ Rules:
      new index on `(adapter_id, state)` rather than a full scan of an NFS-latency-sensitive table.
 
    Note also that there is **one** `DeliveryWorker`, not one per adapter (`production-app.ts:4327`), and
-   its `stop()` awaits a single global `draining` (`delivery-worker.ts:119-125`). Draining "the old
-   plugin's rows" therefore quiesces the whole outbox for every chat app unless the worker gains a
-   per-adapter pause. P5 must add that pause, or this design's promise that a swap leaves other plugins
-   undisturbed is false for chat.
+   its `stop()` awaits a single global `draining` (`delivery-worker.ts:119-125`). P5 adds a per-adapter
+   pause — cheap, because `drain()` already iterates `listReady()` per row (`:80-87`) and `processOne`
+   resolves the adapter per row (`:31`), so `pauseAdapter(id)` is a filter plus an await on the current
+   cycle. Two details that bite: `armRetry` keeps a 1s timer alive while `listReady()` is non-empty
+   (`:112-117`), so it must filter paused rows too or it spins forever against rows it will never
+   process; and `this.draining` is one global sequential promise, so pausing one adapter still waits
+   behind whatever another is mid-send on. **The honest promise is therefore: a chat swap pauses only
+   the retiring adapter's rows, and other adapters' deliveries are delayed by at most one drain cycle.**
+   Not "undisturbed".
 6. Every transition is an operational-log event with a `safeToken` reason and the commit sha.
 7. **`lost` is a real state.** If the new plugin dies after the old retired, recovery is rule 4 (restart
    the previous digest); sessions opened against the dead plugin are reported failed with reason, never
@@ -232,11 +266,11 @@ Rules:
 
 ## 6. Where the line sits
 
-| Hot-swappable (idle-only) | Restart-required core |
-| --- | --- |
-| provider plugins (Cursor, Claude, Codex adapter) | dispatcher, conversation/delivery stores, schema |
-| chat plugins (Telegram, Slack, WeChat) | the plugin harness and swap path itself |
-| | config schema, assistant runtime |
+| Hot-swappable | Condition | Restart-required core |
+| --- | --- | --- |
+| Codex adapter | none — the app-server survives; this is the existing reconnect path | dispatcher, conversation/delivery stores, schema |
+| Claude, Cursor | a quiesce window: no in-flight turn, no background tasks, **no installed goal** | the plugin harness and swap path itself |
+| chat plugins | drain + `recoverAfterSwap` + `reconcileUncertain` (§5 rule 5), not idleness | config schema, assistant runtime |
 
 **The harness never swaps itself.** A core change is staged and waits for a guarded restart in a window
 with no busy workers, and QiYan says so explicitly rather than implying the change is live.
@@ -268,7 +302,7 @@ to main.
 There is no separate soak gate: it had no pass predicate, which is exactly the "maybe" the project bans.
 CI plus the canary artifacts are the gate.
 
-## 8. First tenant: Cursor
+## 8. The new provider: Cursor
 
 `src/cursor-host/` wraps `@cursor/sdk` in a child process (mirroring `src/claude-host/`), registered as a
 provider with `capabilities = { steer: true, cancel: true, resume: true }`. Scheduling tools reach it
@@ -322,5 +356,8 @@ lifecycle. Registering it through the registry is enough.
   that `sendAttachment` would re-open (`delivery-worker.ts:156`). Pre-existing, but rule 5 makes it
   reachable far more often. (`confirm` is idempotent at `:117`, and the double-release guard at
   `:187-193` is sound.)
-- **Open:** whether the idle-only swap rule is tolerable for chat plugins, which are never meaningfully
-  "idle" — §5 rule 5 is the proposed answer, and it needs a test that kills a plugin mid-send.
+- **Open:** the per-adapter `DeliveryWorker` pause (§5 rule 5) needs a test that kills a plugin
+  mid-send and proves neither a drop nor a duplicate results.
+- **Open:** how often endpoints are goal-free in practice. If goal-driven sessions are the norm, the
+  provider hot path is narrow enough that Codex-style reconnect and scheduled restarts carry most of the
+  value — worth measuring before P3 rather than after.
