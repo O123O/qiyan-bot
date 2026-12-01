@@ -1,6 +1,6 @@
 # Design: Hot Plugin Harness (providers + chat apps) and the self-change loop
 
-Status: draft (revision 4, after three review rounds)
+Status: draft (revision 5, review complete)
 
 Goal: one extension point that both worker providers (Codex, Claude, Cursor) and chat apps
 (Telegram, Slack, WeChat) register through, where a plugin's code can be replaced in a running QiYan
@@ -15,7 +15,8 @@ third-party plugin distribution; generalizing config parsing (still out of scope
 **What "hot" does and does not mean (corrected in revision 2).** A swap replaces a plugin process
 without stopping the service or disturbing *other* plugins. It does **not** migrate live work: a
 provider's in-flight turns live inside the plugin (§2), so a provider plugin swaps only when its own
-sessions are idle. Revision 1 claimed in-flight work survives; that was false, and §2 says why.
+sessions are **idle and goal-free**, and a chat swap delays other adapters by at most one drain cycle
+(§5 rule 5). Revision 1 claimed in-flight work survives; that was false, and §2 says why.
 
 ## 0. What this supersedes
 
@@ -76,10 +77,11 @@ user-visible outcome." **That is false for the Claude provider**, and the host s
 - "Events are live fan-out only. Nothing is buffered for replay" (`session.ts:23-26`, `protocol.ts:42-44`).
 - `LocalClaudeHost.close()` settles in-flight turns as *interrupted* on the way out (`host.ts:79-92`).
 
-So the corrected invariant:
+So the corrected invariant (narrowed once more below, after the goal evidence):
 
 > **Core owns all state needed to reconstruct a session. A plugin owns the live turn. Therefore a
-> provider plugin is swappable only while its sessions are idle.**
+> provider plugin is swappable only while its sessions are idle** — and, as the next subsection shows,
+> only while they are goal-free.
 
 Reconstructibility (native session + attempt ledger) buys transcript recovery, not turn continuity. The
 idle requirement is not a new gate — it is the existing busy-worker guard, which this project already
@@ -107,7 +109,10 @@ objective, or clear it — pause/resume has no native equivalent" (`:1036-1041`)
 either: `/goal clear` is delivered as an ordinary queued message that only takes effect when the session
 next runs a turn, confirmed by polling the transcript, and may come back `clearing` rather than cleared
 (`:1056-1074`). The only other lever, `thread/tasks/stop` (`:1047`), *kills* background work rather than
-draining it.
+draining it. Nor does a goal time out: `readNativeGoal` hard-codes `status: "active"` because "Claude
+drives its own goal to completion … there is no paused or blocked state to distinguish"
+(`claude-runtime.ts:1393-1394`). The "50 turns then `budgetLimited`" behaviour in `assistant/tools.ts:100`
+is the **Codex** path; a Claude goal has no self-terminating budget.
 
 So the swap rule narrows to what is provable:
 
@@ -180,7 +185,8 @@ per-*thread* rollout location that no provider-level boolean can express.
 staged → started → attested → serving
                  ↘ failed(reason)        (old keeps serving; never a gap)
 serving(old) → draining → retired
-             ↘ drain_timeout(reason)     (a deferral to retry — e.g. goal_driven, no_reconcile)
+             ↘ drain_deferred(reason)    (retryable — e.g. goal_driven, window not yet open)
+             ↘ fail(no_reconcile)        (permanent until the adapter implements it)
 serving(new) → lost(reason)              (crashed after the old retired — see rule 7)
 ```
 
@@ -291,7 +297,8 @@ to main.
 5. **Self-review** — one reviewer subagent on the aggregate diff, findings fixed, re-reviewed until
    clean. Same reviewer throughout; no gate beyond this loop.
 6. **Canary swap on a dedicated endpoint with no user work on it.** Precondition: the target endpoint has
-   no busy worker (a swap interrupts nothing only if nothing is running — §2). The exercise must produce
+   **no busy worker and no installed goal** (§2) — a goal-driven endpoint defers the swap immediately, so
+   selecting one would silently disable this gate rather than run it. The exercise must produce
    three named artifacts, so "validated" has something to check: a turn id, a steer ack, and a cancel
    terminal event. Any failure rolls back to the previous digest.
 7. **Merge** — the loop opens a PR and **never merges it itself**; merge requires CI `npm run check`
@@ -327,6 +334,9 @@ the existing auth-warning path.
 - **P3 — Claude adopts the harness, before the swap state machine is declared final.** Claude is the only
   existing provider whose process semantics can *prove* the drain contract — and it is the provider that
   falsified revision 1's invariant. Proving the drain against new Cursor code only would prove nothing.
+  P3's value is **proving the contract Cursor inherits**, not making Claude swaps routine: if the
+  measurement in §10 shows goals are common, Claude swaps are rare-but-possible and this phase should be
+  judged on the contract, not on swap frequency.
 - **P4 — Cursor as a plugin**, once the drain contract is proven.
 - **P5 — chat plugins.** Telegram first (already a `ChatApp`), then Slack and WeChat. Named now rather
   than discovered: an out-of-process chat plugin cannot keep today's inbound exactly-once, because
