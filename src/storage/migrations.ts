@@ -905,4 +905,9 @@ export const migrations: readonly Migration[] = [
       db.exec("ALTER TABLE operations ADD COLUMN recovery_started_at INTEGER");
     }
   },
+  // A swap of one chat plugin has to find the rows IT owns and no others. `listReady` filters on
+  // state alone, and the adapter lives in the row's hydrated binding, so without this the
+  // per-adapter recovery is a full scan of a table on NFS-latency-sensitive storage -- on a path
+  // that runs while the adapter is closed to new work.
+  `CREATE INDEX IF NOT EXISTS deliveries_adapter_state_idx ON deliveries(adapter_id, state);`,
 ];

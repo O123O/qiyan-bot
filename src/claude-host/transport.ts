@@ -20,6 +20,7 @@ import {
   type HostFrame,
   type HostRequest,
   type HostStatus,
+  type QuiesceReport,
   type SessionStatus,
 } from "./protocol.ts";
 
@@ -110,6 +111,7 @@ export class ClaudeHostServer {
       case "setEffort": return await this.host.setEffort(request.params[0], request.params[1]);
       case "models": return await this.host.models(request.params[0]);
       case "stopTask": return await this.host.stopTask(request.params[0], request.params[1]);
+      case "quiesce": return await this.host.quiesce();
       case "evictIdle": return await this.host.evictIdle(request.params[0]);
       case "shutdown": return await this.host.shutdown();
       default: {
@@ -212,6 +214,14 @@ export class RemoteClaudeHost implements ClaudeHost {
 
   async stopTask(sessionId: string, taskId: string): Promise<void> {
     await this.call<void>({ method: "stopTask", params: [sessionId, taskId] });
+  }
+
+  // Additive on purpose: an installed host from an older build answers UNSUPPORTED_CAPABILITY
+  // rather than failing, and the caller turns that into a named deferral. Bumping the protocol
+  // version instead would refuse every already-installed remote host outright — breaking live
+  // endpoints to gain a swap they were not going to be asked for yet.
+  async quiesce(): Promise<QuiesceReport> {
+    return await this.call<QuiesceReport>({ method: "quiesce" });
   }
 
   async evictIdle(keep: number): Promise<string[]> {

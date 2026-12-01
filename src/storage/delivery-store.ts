@@ -168,6 +168,37 @@ export class DeliveryStore {
     });
   }
 
+  // The chat half of a swap (design §5 rule 5). `processOne` marks a row `dispatched` BEFORE
+  // calling the adapter, and `listReady` selects only `prepared`/`uncertain`, so a plugin that
+  // goes away mid-send leaves its row invisible to the worker until the next `recoverAfterCrash`
+  // -- which runs once, at startup, the very thing a hot swap exists to avoid.
+  //
+  // Scoped to one adapter because a swap retires one adapter: touching another's `dispatched`
+  // rows would convert sends that are still perfectly in flight.
+  //
+  // Ordering is not optional. This must run only AFTER the retiring plugin has finished or
+  // failed every row it owns: flipping a row to `uncertain` while its `sendMessage` is still in
+  // flight lets the worker dispatch it again while the first call is live, and the old call's
+  // `confirm` then lands on a row the new plugin is also sending. Two sends to the owner.
+  recoverAfterSwap(adapterId: string): DeliveryRecord[] {
+    return inTransaction(this.db, () => {
+      const recovered = this.db.prepare(
+        "SELECT id FROM deliveries WHERE adapter_id = ? AND state = 'dispatched' ORDER BY created_at, rowid",
+      ).all(adapterId) as Array<{ id: string }>;
+      this.db.prepare("UPDATE deliveries SET state = 'uncertain', updated_at = ? WHERE adapter_id = ? AND state = 'dispatched'")
+        .run(Date.now(), adapterId);
+      return recovered.map(({ id }) => this.get(id)!).filter(Boolean);
+    });
+  }
+
+  // Whether a retiring adapter still owns a row the worker has handed to it. The (a)-before-(b)
+  // ordering above is only checkable because this is.
+  dispatchedCount(adapterId: string): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE adapter_id = ? AND state = 'dispatched'")
+      .get(adapterId) as { n: number };
+    return Number(row.n);
+  }
+
   listReady(): DeliveryRecord[] {
     // rowid, not id, breaks the tie: two deliveries prepared in the same millisecond must send
     // in the order they were committed, and `id` is a uuid, so ordering by it is arbitrary.

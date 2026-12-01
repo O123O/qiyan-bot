@@ -117,6 +117,12 @@ class FakeClaude implements ClaudeHost, ClaudeCommandRunner {
 
   // Mirrors LocalClaudeHost: unload idle sessions down to the budget, sparing anything that
   // can still produce output, and announce each unload so the endpoint drops its load state.
+  async quiesce() {
+    const sessions = await Promise.all([...this.sessions.keys()].map((sessionId) => this.status(sessionId)));
+    const working = sessions.find((session) => session.inFlightTurns.length > 0);
+    return working ? { empty: false, sessions, reason: "turn_in_flight" as const } : { empty: true, sessions };
+  }
+
   async evictIdle(keep: number): Promise<string[]> {
     const excess = this.sessions.size - keep;
     if (excess <= 0) return [];

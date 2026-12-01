@@ -551,6 +551,14 @@ var LocalClaudeHost = class {
     }
     return evicted;
   }
+  async quiesce() {
+    const sessions = [...this.sessions.values()].map((session) => session.status());
+    const working = sessions.find((session) => session.inFlightTurns.length > 0);
+    if (working) return { empty: false, sessions, reason: "turn_in_flight" };
+    const busy = sessions.find((session) => session.backgroundTasks.length > 0);
+    if (busy) return { empty: false, sessions, reason: "background_tasks" };
+    return { empty: true, sessions };
+  }
   async shutdown() {
     for (const sessionId of [...this.sessions.keys()]) await this.close(sessionId);
   }
@@ -838,6 +846,8 @@ var ClaudeHostServer = class {
         return await this.host.models(request.params[0]);
       case "stopTask":
         return await this.host.stopTask(request.params[0], request.params[1]);
+      case "quiesce":
+        return await this.host.quiesce();
       case "evictIdle":
         return await this.host.evictIdle(request.params[0]);
       case "shutdown":
