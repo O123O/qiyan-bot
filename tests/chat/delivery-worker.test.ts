@@ -375,3 +375,28 @@ test("a terminal delivery is forgotten by the adapter that was tracking it", asy
   assert.deepEqual(attempts.reconcile("telegram", "d1"), { outcome: "resume_safe" },
     "the ledger no longer holds it, which is what an empty ledger reads as");
 });
+
+// An adapter gaining a reconcile must not quietly change what "optional" means. The give-up is
+// justified by "a visible duplicate beats a silent drop", and that trade is only worth making
+// for a message the owner is owed.
+test("an optional delivery is still abandoned with a warning, never re-sent", async () => {
+  const store = new DeliveryStore(createTestDatabase());
+  const sent: string[] = [];
+  const adapter: ChatDeliveryAdapter = {
+    id: "telegram",
+    async reconcileUncertain() { return { outcome: "resend_unproven" }; },
+    async sendMessage(_destination, body) { sent.push(body); return { messageId: 1 }; },
+  };
+  const worker = new DeliveryWorker(store, new ChatAdapterRegistry([{ delivery: adapter }]));
+  store.prepare({
+    id: "opt", kind: "chat", mandatory: false, body: "just so you know",
+    binding: { adapterId: "telegram", conversationKey: "owner", destination: { chatId: "owner" } },
+  });
+  store.markDispatched("opt");
+  store.markUncertain("opt");
+
+  await assert.rejects(() => worker.processOne("opt"), /optional delivery opt may already have been sent/u);
+
+  assert.deepEqual(sent, [], "not re-sent");
+  assert.equal(store.get("delivery-warning:opt")?.state, "prepared", "and the owner is told");
+});

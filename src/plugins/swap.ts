@@ -26,7 +26,11 @@ export interface SwapTransition {
 export type SwapResult =
   // The new build serves the unit. `retiredDigest` is what to roll back to if it is later lost.
   | { readonly outcome: "serving"; readonly unit: string; readonly digest: string; readonly retiredDigest?: string; readonly manifest: PluginManifest; readonly transitions: readonly SwapTransition[] }
-  // Nothing changed. The old build is still serving and still accepting work.
+  // The swap did not go through. Almost always this means nothing changed and the old build is
+  // still serving and still accepting work — but `admission_stuck` is reported here too, and in
+  // that one case the unit may be serving the NEW build while accepting nothing. `detail` says
+  // which. It is reported as a failure because a unit that takes no work is the fact an operator
+  // has to act on, whatever is running inside it.
   | { readonly outcome: "failed"; readonly unit: string; readonly reason: string; readonly detail: string; readonly transitions: readonly SwapTransition[] }
   // Nothing changed, and trying again later is the expected response.
   | { readonly outcome: "drain_deferred"; readonly unit: string; readonly reason: string; readonly transitions: readonly SwapTransition[] };

@@ -61,6 +61,10 @@ export class DeliveryWorker {
       });
       if (resolution.outcome === "confirmed") {
         this.store.confirm(id, resolution.receipt);
+        // Terminal, and the path a ledger-backed adapter exists to produce: a row it recorded,
+        // read back after an ambiguous failure, resolved. Forgetting it here is what keeps the
+        // ledger to live work.
+        adapter.forgetDelivery?.(id);
         await this.notify(this.store.get(id)!);
         return;
       }
@@ -76,8 +80,17 @@ export class DeliveryWorker {
       if (resolution.outcome !== "resend_unproven") {
         throw new AppError("DELIVERY_UNCERTAIN", `delivery ${id} may already have been sent`);
       }
-      // `resend_unproven` falls through to the send path with the row STILL `uncertain`, which
-      // is what puts the recovery envelope on it.
+      // The give-up is justified by "a visible duplicate beats a silent drop", and that trade is
+      // only worth making for a message the owner is owed. An OPTIONAL delivery keeps the policy
+      // it always had — abandoned with a warning, never automatically retried — because an
+      // adapter gaining a reconcile must not quietly change what optional means.
+      if (!delivery.mandatory) {
+        this.store.abandonUncertain(id);
+        this.prepareUncertainWarning(delivery);
+        throw new AppError("DELIVERY_UNCERTAIN", `optional delivery ${id} may already have been sent`);
+      }
+      // A mandatory `resend_unproven` falls through to the send path with the row STILL
+      // `uncertain`, which is what puts the recovery envelope on it.
     }
     if (delivery.state === "uncertain" && !delivery.mandatory) {
       this.store.abandonUncertain(id);
