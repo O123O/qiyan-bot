@@ -130,40 +130,68 @@ the machinery is mostly there — `isEvictable()` is already `activity() === "id
 `evictIdle` already closes idle sessions in production without losing work. Building `quiesce` is P3 work
 and is the thing that proves the drain contract.
 
-### 2.1 The paused-goal window (a swap opportunity QiYan can observe, not create)
+### 2.1 The paused-goal window (a hypothesis, pending a spike)
 
-Claude does have a paused goal state — `pauseActiveGoal(reason)` sets `activeGoal.paused = { reason }`
-(observed in the `claude` 2.1.333 binary). QiYan cannot invoke it: the surface is gated to "interactive
-local sessions … and only while model-proposed goals are on" and refuses in agent contexts, which is what
-every managed session is. So §2's rule stands — QiYan cannot pause a goal, and must not try (see §10 for
-the rejected attempt).
+Claude does have a paused goal state — `pauseActiveGoal(reason)` is observed in the `claude` 2.1.333
+binary to set a `paused` field carrying a reason (observed, not quoted: the surrounding code is minified
+past reliable extraction). QiYan cannot invoke it: the surface is gated to "interactive local sessions …
+and only while model-proposed goals are on" and refuses in agent contexts, which is what every managed
+session is. So §2's rule stands — QiYan cannot pause a goal, and must not try (§10 records the rejected
+attempt).
 
-But **goals pause themselves**, and the notices all say the same thing:
+But **goals pause themselves**. Eleven distinct notices exist in 2.1.333; they do *not* all say the same
+thing, and the differences are the whole design question:
 
 ```
-Goal paused · the API rejected the last request · send a message to continue
-Goal paused · the request was rate limited · send a message to retry
-Goal paused · usage limit reached · continues automatically when it resets
 Goal paused · a hook ended the turn · send a message to continue
-Goal paused after N automatic retries
-Goal paused · goal checks kept finding it unmet this turn
+Goal paused · the last turn could not finish · send a message to continue
+Goal paused · the goal check timed out · send a message to continue
+Goal paused · goal checks kept finding it unmet this turn · send a message to continue
+Goal paused · the request was rate limited · send a message to retry
+Goal paused · the API rejected the last request · send a message to continue, or run /goal clear
+Goal paused after ${N} automatic retries · ${reason} · send a message to continue
+Goal paused · send a message to continue, or run /goal clear
+Goal paused: ${condition} (${r}) … Send a message to continue, or run /goal clear
+Goal paused · usage is paused for your organization                          <- no resume instruction
+Goal paused · usage limit reached · send a message after it resets to continue
+Goal paused · usage limit reached · continues automatically when it resets   <- RESUMES ITSELF
 ```
 
-"Send a message to continue" means the Stop hook stops driving the session until something sends. **A
-paused goal is therefore quiescent**, and it is a swap window that arises on its own — nothing is
-cleared, nothing is reinstalled, no custody row, no truncation risk. The swap observes the state instead
-of mutating the session, which is what makes this admissible where goal custody was not.
+**The hypothesis:** if a pause is observable and resuming is just the next send, then a paused goal is a
+swap window QiYan can *observe* rather than create — nothing cleared, nothing reinstalled, no custody of
+anyone's objective, which is why this is admissible where §10's custody was not.
 
-Spike before P3 relies on it, because two things are unverified:
+**The last line is the one that can hurt.** `usage limit reached · continues automatically when it
+resets` resumes on a timer QiYan cannot see; a swap taking that window ends with the goal waking against
+a half-retired plugin, and `close()` settles that turn as interrupted (`host.ts:79-92`). Its prefix is
+identical to the safe variant through `usage limit reached ·`, so it is identifiable only from the
+**complete** notice text. Any implementation keying on a prefix or a reason code takes the unsafe window
+roughly half the time. That reason is excluded by name.
 
-1. **Is the pause observable?** `claudeNativeGoal` matches only `Goal set:` and `Goal cleared`
-   (`src/sessions/claude-thread.ts:329-343`). Whether a `Goal paused` notice reaches the transcript as a
-   `<local-command-stdout>` marker at all — and whether the reason survives — is unknown.
-2. **Is resuming just the next send?** If so, the swap is invisible to the worker: QiYan's next dispatch
-   resumes the goal as it would have anyway. If instead a resume needs something QiYan does not do, a
-   swap during a pause would strand the goal — the failure this whole section exists to avoid.
+**Verified, no code change needed: a pause currently fails closed.** `claudeNativeGoal` requires a
+`<local-command-stdout>` wrapper before matching anything (`src/sessions/claude-thread.ts:333-335`), and
+none of the eleven notices contains `Goal set:` or `Goal cleared`. So a pause cannot be mis-read as an
+objective and cannot be mis-read as a clear; a paused goal simply reads as still installed, which
+`readNativeGoal` reports as `active`. Today's behaviour is therefore already the safe default, and the
+rule until the spike answers is: **a paused goal is treated exactly like an active one —
+`drain_deferred(goal_driven)`.**
 
-Until both answer yes, a paused goal is treated exactly like an active one: `drain_deferred(goal_driven)`.
+Three spike preconditions, in order of how likely they are to kill this:
+
+1. **Is the pause observable at all?** Expect no. In the binary the `<local-command-stdout>` wrapper is
+   built in the *slash-command dispatch* path; `Goal set:` and `Goal cleared` reach the transcript
+   because someone ran `/goal`. A self-pause is nobody running a command, so the notice is probably a UI
+   render with no transcript marker.
+2. **Does the marker carry the full notice text?** If it carries only "Goal paused", the mechanism is
+   unusable whatever items 1 and 3 say, because the auto-resume reason cannot be excluded.
+3. **Is resuming just the next ordinary send?** If so the swap is invisible to the worker: QiYan's next
+   dispatch resumes the goal as it would have anyway. If a resume needs something QiYan does not do, a
+   swap during a pause strands the goal.
+
+Related, and worth stating where §2 says an endpoint is restart-only "until the owner clears the goal":
+`Goal cleared after an unrecoverable error (${…})` is also a real notice, and it *does* match
+`/Goal cleared/u`. So a goal can end itself; "no installed goal" is not proof the owner ended it. That
+fails safe — a cleared goal is genuinely quiescent — but the sentence should not imply otherwise.
 
 **Order matters: gate first, host second.** Core has a window where a turn is starting and the host does
 not yet hold it — `abandonStartingTurn` exists for exactly that state (`claude-runtime.ts:1025-1030`),
@@ -422,8 +450,11 @@ lifecycle. Registering it through the registry is enough.
   objective from `set_goal` (`production-app.ts:6199`) and **refusing** whenever it has no verbatim record.
   Also unresolved: `confirmGoal` gives up after `GOAL_CONFIRM_MS` (15s, `claude-runtime.ts:98`) and returns
   false rather than throwing, so the "wait for the clear" path needs its own outer bound and an expiry rule.
-- **Open:** the §2.1 spike — is a `Goal paused` notice observable in the transcript, and does the next
-  ordinary send resume the goal?
+- **Open:** the §2.1 spike, in three parts — (1) is a `Goal paused` notice observable in the transcript
+  at all (expect no: the `<local-command-stdout>` wrapper is the slash-command output path), (2) does the
+  marker carry the *full* notice text, without which `usage limit reached · continues automatically when
+  it resets` cannot be excluded and the window cannot be taken safely, and (3) does an ordinary send
+  resume the goal?
 - **Open:** how often endpoints are goal-free in practice. If goal-driven sessions are the norm, the
   provider hot path is narrow enough that Codex-style reconnect and scheduled restarts carry most of the
   value — worth measuring before P3 rather than after.
