@@ -540,25 +540,62 @@ document someone will act on as though all of it does.
     message — so observing it and triggering it are two jobs. `thread/compact/start` waits for
     the boundary rather than for the request to be sent, and a `status: "error"` summary is not
     reported as a boundary, because the SDK documents it as leaving the conversation unchanged.
-  - **Goals — still refused, now for the right reason.** `local-goal-continuation` exposes
-    CONTINUING an active goal; nothing in the SDK reads or sets one, so QiYan has nothing to
-    answer `thread/goal/get` with. Worth knowing: for a local run the client owns continuation,
-    so a Cursor goal stalls unless QiYan drives it — the mirror image of Claude, where the loop
-    is the CLI's own and QiYan cannot stop it.
+  - **Goals — still refused, and the reason is now read off the shipped bundle rather than
+    inferred from the type definitions.** `@cursor/sdk@1.5.3` carries the whole goal machinery,
+    and every part of it except continuation belongs to the MODEL, not to the client:
+    - **Set** is `CreateGoalToolCall{ args: { objective } }` — a tool the agent calls mid-turn.
+      No client API invokes it; `goal` appears nowhere in the public `ToolName` union, in
+      `AgentOptions`, or in `LocalSendOptions`. The only way to set one is to ask the agent to,
+      in a prompt, which is a request and not a guarantee.
+    - **Cancel** is `UpdateGoalToolCall{ args: { status } }`, where `GoalStatus` is one of
+      `UNSPECIFIED | ACTIVE | PAUSED | COMPLETE | CLEARED`. Same story: a model tool with no
+      client entry point. There is no way to clear a goal QiYan did not want.
+    - **Read** is possible, but behind a private decode. `ConversationStateStructure` field 32
+      is `goal_state` (`conversation_id`, `goal_id`, `objective`, `status`, `continuation_count`,
+      `idle_continuations_without_tool_calls`, `active_duration_ms`, …). The SDK deserializes it
+      and hands it to the continuation callback, but no public method returns it, and
+      `Agent.messages.list()` returns turns rather than the state struct.
+    - **Continue** is the one public piece: `createLocalGoalContinuation({ conversationId,
+      isEnabled })`. Two traps documented in the SDK itself. `isEnabled` gates on the
+      SERVER-side `agent_goal_continuation` flag, so the code shipping proves nothing about
+      whether this account has it. And the backend signals a DECLINED continuation by leaving
+      `continuation_count` unchanged — a client that resends on an unchanged count repeats the
+      same empty request forever.
+    So `thread/goal/set` and `thread/goal/clear` have no API to call at all, and
+    `thread/goal/get` could only answer by decoding a checkpoint blob itself. All three stay
+    refused. Worth knowing for whenever this is picked up: for a local run the client owns
+    continuation, so a Cursor goal stalls unless QiYan drives it — the mirror image of Claude,
+    where the loop is the CLI's own and QiYan cannot stop it.
   Still unwired: attachments beyond text input, `SDKUsageMessage` token accounting, and
   `thread/tasks/stop` (tasks are reported, but the SDK offers no stop for an individual one —
   `turn/interrupt` ends the run they live in).
-- **Cursor history is not readable.** `CursorRuntime`
-  (`src/endpoints/cursor-runtime.ts`) answers the app-server surface for a `cursor` catalog
-  entry, and a configured endpoint is built at startup as a builtin — the plugin is a child of
-  QiYan, so there is no remote runtime to supervise. What a Cursor worker cannot do is show its
-  past: `historySource: "plugin"`, and the plugin serves no history yet, so `thread/turns/list`
-  refuses by name and `historyReadable` answers false rather than offering a view that cannot be
-  filled.
-- **Plugin-owned history is not readable.** `historySource: "plugin"` throws
-  UNSUPPORTED_CAPABILITY naming the reason. Reading it means adding history methods to the
-  plugin protocol, backed by the SDK's `Agent.messages.list()` — whose response shape has not
-  been observed here, so it is not built on a guess at it.
+- **Cursor history is not readable yet — but the blocker is a credential, not a missing API.**
+  An earlier version of this section said the SDK offered no way to read a Cursor worker's past.
+  That was wrong, and the correction matters because it moves this from research to work.
+  `Agent.messages.list(agentId, { limit, offset, runtime: "local", cwd, store })` is public and
+  exported, returns `AgentMessage { type: "user" | "assistant", uuid, agent_id, message }`, and
+  resolves against the local store with no network and no credential — it was called here and
+  returned `[]` for agents that never saved a conversation, which is the correct answer for
+  them. The shipped implementation reads `checkpointStore.getFullConversation(agentId)`, slices
+  `conv.turns` by `offset`/`limit`, and labels each entry `${agentId}:${index}`, so the turn
+  index IS the pagination cursor and maps onto `thread/turns/list` almost directly. The store is
+  ordinary SQLite at `{project}/sdk-agent-store/{sha256(workspaceRef)}/index.db` — tables
+  `agents`, `runs`, `run_events`, with conversations in a content-addressed blob DAG under
+  `checkpoints`. The CLI keeps its own copy of the same structure at
+  `~/.cursor/chats/{md5(cwd)}/{agentId}/store.db`; that one is NOT the one to read, and the two
+  are told apart by their agent ids (`agent-<uuid>` for the SDK, a bare uuid for the CLI).
+  What is still unobserved is the one thing a projection needs: `AgentMessage.message` is typed
+  `unknown` and holds the decoded proto turn — `agentConversationTurn` (a `userMessage` blob
+  plus `steps` blobs) or `shellConversationTurn` — whose field names cannot be read off the
+  bundle. Observing them needs one real saved conversation, which needs `qiyan-bot cursor-login`,
+  an interactive login on the owner's account. Until then `historySource: "plugin"` refuses by
+  name and `historyReadable` answers false, because the alternative is a projection built on a
+  guess at a shape. One more state a reader must handle rather than flatten:
+  `LocalAgentStore.persistRunEvents` may be `false`, in which case a run replays no events at
+  all, and that is a fact to report, not an empty history.
+  Separately, `CursorRuntime` (`src/endpoints/cursor-runtime.ts`) answers the app-server surface
+  for a `cursor` catalog entry, and a configured endpoint is built at startup as a builtin — the
+  plugin is a child of QiYan, so there is no remote runtime to supervise.
 - **An unresolvable delivery costs about four reads at 1 Hz, measured and accepted.** A row the
   ledger cannot resolve stays in the ready queue and is re-read on the worker's retry interval
   until the bound gives up on it — so it self-terminates in a few seconds rather than spinning
