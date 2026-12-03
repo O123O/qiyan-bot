@@ -10,7 +10,7 @@ const DIGEST = `sha256:${"d".repeat(64)}`;
 class FakePlugin implements CursorPluginClient {
   readonly calls: Array<{ method: string; params: readonly unknown[] }> = [];
   running = false;
-  steerOutcome: "delivered" | "resend" = "delivered";
+  steerOutcome: { outcome: "delivered" | "queued" | "resend"; followUpTurnId?: string } = { outcome: "delivered" };
   acceptSend = true;
   sendError: Error | undefined;
   // What the SDK's local store holds. `undefined` stands for a host built without one, which
@@ -152,7 +152,7 @@ test("a steer the run refused is reported as not steerable, not as delivered", a
 
   // The SDK states that ownership stays with the caller here, so the text MUST be re-sent — an
   // earlier reading of this as "the SDK will deliver it" would have dropped the steer entirely.
-  plugin.steerOutcome = "resend";
+  plugin.steerOutcome = { outcome: "resend" };
   await assert.rejects(() => endpoint.request("turn/steer", {
     threadId: started.thread.id, input: [{ text: "late thought" }],
   }), (error: AppError) => {
@@ -449,4 +449,41 @@ test("a page walk reads the store once, and a new turn invalidates it", async ()
   });
   await endpoint.request("thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
   assert.equal(reads(), 2, "a turn starting must invalidate the cached transcript");
+});
+
+// A queued steer transfers ownership to a SEPARATE follow-up run. The id QiYan returns is
+// written into `assistantDelegatedTurns` and `managedEpochs`, so reporting the running turn --
+// or a null -- means a durable row keyed on something that is not the turn the owner's text
+// runs as.
+test("a queued steer reports the follow-up it will run as", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ type: "text", text: "go" }],
+  });
+
+  plugin.steerOutcome = { outcome: "queued", followUpTurnId: "run-followup" };
+  const steered = await endpoint.request<{ turnId: string }>("turn/steer", {
+    threadId: started.thread.id, input: [{ type: "text", text: "and also" }],
+  });
+  assert.equal(steered.turnId, "run-followup", "the follow-up's own id, not the running turn's");
+});
+
+// When Cursor does not name the follow-up, QiYan cannot say which turn the text becomes. That
+// is an uncertain send, not a success carrying a field that is not true. OPERATION_UNCERTAIN is
+// deliberately not proven-no-effect, so attachment holds stay retained: the text IS going to run.
+test("a queued steer Cursor did not name is uncertain, not a success with no turn", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ type: "text", text: "go" }],
+  });
+
+  plugin.steerOutcome = { outcome: "queued" };
+  await assert.rejects(
+    () => endpoint.request("turn/steer", {
+      threadId: started.thread.id, input: [{ type: "text", text: "and also" }],
+    }),
+    (error: AppError) => error.code === "OPERATION_UNCERTAIN" && /cannot correlate/u.test(error.message),
+  );
 });

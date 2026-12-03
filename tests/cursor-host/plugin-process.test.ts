@@ -27,7 +27,9 @@ class Run {
   }
   async steer(text) {
     if (text.startsWith("late")) return "revert_to_followup";
-    if (text.startsWith("queue")) return { outcome: "queued" };
+    // The SDK names the run the follow-up starts when it can; a stand-in that never did would
+    // hide the attribution this host now depends on.
+    if (text.startsWith("queue")) return { outcome: "queued", run: { id: "run-followup" } };
     return "complete_delivered";
   }
   async cancel() { this.done = true; }
@@ -127,9 +129,12 @@ test("the built plugin normalises every steer outcome across the wire", async ()
     // What the caller must do, across the real wire. The SDK's three outcomes stay three:
     // "delivered" (the running turn has it), "queued" (a separate follow-up will), and "resend"
     // (ownership stayed with us).
-    assert.equal(await cursor.request("steer", ["s1", "also check tests"]), "delivered");
-    assert.equal(await cursor.request("steer", ["s1", "late thought"]), "resend");
-    assert.equal(await cursor.request("steer", ["s1", "queue this"]), "queued");
+    assert.deepEqual(await cursor.request("steer", ["s1", "also check tests"]), { outcome: "delivered" });
+    assert.deepEqual(await cursor.request("steer", ["s1", "late thought"]), { outcome: "resend" });
+    // The queued form carries the follow-up run the server named, so the owner's text can be
+    // attributed to the turn that will actually contain it.
+    assert.deepEqual(await cursor.request("steer", ["s1", "queue this"]),
+      { outcome: "queued", followUpTurnId: "run-followup" });
     await cursor.request("interrupt", ["s1"]);
   } finally {
     await cursor.stop();

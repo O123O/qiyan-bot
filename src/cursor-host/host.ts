@@ -2,7 +2,10 @@ import { AppError } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorSdk } from "./sdk.ts";
 import { readAgentHistory, type CursorHistoryTurn, type LocalAgentStoreLike } from "./history.ts";
-import { CursorSession, type CursorSessionEvent, type CursorSessionStatus , type CursorSendOptions } from "./session.ts";
+import {
+  CursorSession, type CursorSessionEvent, type CursorSessionStatus, type CursorSendOptions,
+  type CursorSteerResult,
+} from "./session.ts";
 
 export interface OpenCursorSessionRequest {
   sessionId: string;
@@ -81,7 +84,7 @@ export class LocalCursorHost {
     return await this.require(sessionId).send(uuid, text, options ?? {});
   }
 
-  async steer(sessionId: string, text: string): Promise<"delivered" | "queued" | "resend"> {
+  async steer(sessionId: string, text: string): Promise<CursorSteerResult> {
     return await this.require(sessionId).steer(text);
   }
 

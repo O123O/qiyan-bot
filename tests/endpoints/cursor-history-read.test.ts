@@ -131,3 +131,48 @@ test("a cursor handed back from somewhere else is refused, not read as the begin
     (error: AppError) => error.code === "CONFIGURATION_ERROR",
   );
 });
+
+// The paging contract above is only half the seam. The other half is CONTENT, and it is the
+// half that has bitten: a turn's status reaching the reader wrong is invisible — the transcript
+// renders, it just says the wrong thing happened. Every run read as "completed" once, because
+// the status strings were compared in the wrong case.
+test("a cancelled turn reaches the reader as interrupted, not as a finished one", async () => {
+  const { endpoint, plugin, threadId } = await started(0);
+  plugin.history = [
+    { ...storedTurn(0), status: "interrupted" },
+    { ...storedTurn(1), status: "inProgress" },
+    storedTurn(2),
+  ];
+
+  const page = await endpoint.request<{ data: Array<{ id: string; status: string }> }>(
+    "thread/turns/list", { threadId, limit: 12 },
+  );
+  assert.deepEqual(page.data.map((turn) => `${turn.id}:${turn.status}`), [
+    "run-0:interrupted", "run-1:inProgress", "run-2:completed",
+  ]);
+});
+
+// A failed turn carries its reason as the worker's own words, because the turn contract has no
+// "failed" terminal. The owner must read why, not a question followed by silence.
+test("a failed turn reaches the reader with a reason, not with nothing", async () => {
+  const { endpoint, plugin, threadId } = await started(0);
+  const question = "deploy it";
+  plugin.history = [{
+    id: "run-0", status: "completed",
+    items: [
+      {
+        type: "userMessage", id: "run-0:request", text: question, phase: "request",
+        content: [{ type: "text", text: question }],
+      },
+      { type: "agentMessage", id: "run-0:0", text: "This turn failed: model overloaded.", phase: "final_answer" },
+    ],
+  }];
+
+  const page = await readReadyWorkerTurns(
+    reader(endpoint), "cursor-local", threadId, 20, undefined, new AbortController().signal,
+  );
+  assert.deepEqual(page.messages.map((message) => `${message.role ?? "worker"}:${message.body}`), [
+    "you:deploy it",
+    "worker:This turn failed: model overloaded.",
+  ]);
+});

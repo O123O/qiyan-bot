@@ -220,6 +220,11 @@ var CursorSession = class {
   // Three outcomes, kept distinct all the way out. "delivered" means the RUNNING turn has the
   // text; "queued" means the server took ownership but will run it as a SEPARATE follow-up, so
   // nothing may attribute it to the turn in flight; "resend" leaves ownership with the caller.
+  //
+  // A queued outcome carries the follow-up's own run when the server names it -- the SDK says
+  // "`run` is the run that follow-up starts, absent when the server does not name it"
+  // (`@cursor/sdk/dist/esm/run.d.ts:9-28`). Carrying it up is what lets a caller attribute the
+  // owner's text to the turn that will actually contain it instead of to the one in flight.
   async steer(text) {
     const run = this.run;
     if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
@@ -230,9 +235,15 @@ var CursorSession = class {
       );
     }
     const outcome = await run.steer(text);
-    if (outcome === "complete_delivered") return "delivered";
-    if (outcome === "revert_to_followup") return "resend";
-    if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") return "queued";
+    if (outcome === "complete_delivered") return { outcome: "delivered" };
+    if (outcome === "revert_to_followup") return { outcome: "resend" };
+    if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") {
+      const followUp = outcome.run?.id;
+      return {
+        outcome: "queued",
+        ...typeof followUp === "string" && followUp.length > 0 ? { followUpTurnId: followUp } : {}
+      };
+    }
     throw new AppError(
       "OPERATION_UNCERTAIN",
       `cursor returned an unrecognised steer outcome: ${JSON.stringify(outcome)}`

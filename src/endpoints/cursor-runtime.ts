@@ -305,15 +305,30 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("OPERATION_CONFLICT",
         `turn ${expected} is no longer running (${running} is); send it as a new turn instead`);
     }
-    const outcome = await this.pluginRequest<"delivered" | "queued" | "resend">(
+    const result = await this.pluginRequest<{ outcome: "delivered" | "queued" | "resend"; followUpTurnId?: string }>(
       "steer", [state.sessionId, text]);
-    if (outcome === "resend") {
+    if (result.outcome === "resend") {
       throw new AppError("OPERATION_CONFLICT",
         `turn ${running} did not take the steer; send it as a new turn instead`);
     }
-    // No turn id for a queued steer: it belongs to a follow-up that has not started, and a
-    // checkpoint naming `running` would survive a restart as a claim about the wrong turn.
-    if (outcome === "queued") return { turnId: null, queued: true };
+    // A queued steer is not a steer: ownership transferred, but to a SEPARATE follow-up run,
+    // not to the turn in flight. So `running` is the wrong id to report, and so is a null one --
+    // the caller writes the returned id into `assistantDelegatedTurns` and `managedEpochs`, and
+    // a null there is a durable row keyed on something that is not a turn.
+    //
+    // The SDK names the follow-up when it can ("`run` is the run that follow-up starts, absent
+    // when the server does not name it"). When it does, that id is the truthful answer. When it
+    // does not, QiYan cannot correlate the turn the owner's text will run as -- which is an
+    // uncertain send, not a success. OPERATION_UNCERTAIN is deliberately NOT in
+    // `isProvenSendNoEffect`, so attachment holds stay retained: the text IS going to run.
+    if (result.outcome === "queued") {
+      if (result.followUpTurnId === undefined) {
+        throw new AppError("OPERATION_UNCERTAIN",
+          `cursor queued the steer as a follow-up it did not name; it will run on ${threadId}, `
+          + "and QiYan cannot correlate which turn it becomes");
+      }
+      return { turnId: result.followUpTurnId, queued: true };
+    }
     return { turnId: running };
   }
 

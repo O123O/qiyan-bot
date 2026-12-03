@@ -52,7 +52,9 @@ class FakeRun implements CursorRun {
   async steer(text: string): Promise<SteerAckOutcome> {
     this.steers.push(text);
     if (text.startsWith("late")) return "revert_to_followup";
-    if (text.startsWith("queue")) return { outcome: "queued" };
+    // The SDK names the run the follow-up starts when it can; a stand-in that never did would
+    // hide the attribution this host now depends on.
+    if (text.startsWith("queue")) return { outcome: "queued", run: { id: "run-followup" } };
     return "complete_delivered";
   }
 
@@ -175,10 +177,11 @@ test("a steer keeps the SDK's three outcomes distinct, including the queued obje
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
   await cursor.send("s1", "turn-1", "hello");
 
-  assert.equal(await cursor.steer("s1", "also check the tests"), "delivered");
-  assert.equal(await cursor.steer("s1", "late thought"), "resend");
+  assert.deepEqual(await cursor.steer("s1", "also check the tests"), { outcome: "delivered" });
+  assert.deepEqual(await cursor.steer("s1", "late thought"), { outcome: "resend" });
   // The object form would take the wrong branch under a string comparison.
-  assert.equal(await cursor.steer("s1", "queue this one"), "queued");
+  assert.deepEqual(await cursor.steer("s1", "queue this one"),
+    { outcome: "queued", followUpTurnId: "run-followup" });
   assert.deepEqual(fake.agents[0]?.runs[0]?.steers, ["also check the tests", "late thought", "queue this one"]);
 });
 

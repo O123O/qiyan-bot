@@ -27,6 +27,13 @@ export interface CursorSessionStatus {
   backgroundTasks: Array<{ taskId: string; kind: "subagent" | "background"; description?: string; startedAt: number }>;
 }
 
+// What a steer did, and where the owner's text will actually run.
+export interface CursorSteerResult {
+  readonly outcome: "delivered" | "queued" | "resend";
+  // Present only for a queued steer whose follow-up run the server named.
+  readonly followUpTurnId?: string;
+}
+
 export interface CursorSendOptions {
   readonly images?: ReadonlyArray<Record<string, unknown>>;
   readonly model?: string;
@@ -116,7 +123,12 @@ export class CursorSession {
   // Three outcomes, kept distinct all the way out. "delivered" means the RUNNING turn has the
   // text; "queued" means the server took ownership but will run it as a SEPARATE follow-up, so
   // nothing may attribute it to the turn in flight; "resend" leaves ownership with the caller.
-  async steer(text: string): Promise<"delivered" | "queued" | "resend"> {
+  //
+  // A queued outcome carries the follow-up's own run when the server names it -- the SDK says
+  // "`run` is the run that follow-up starts, absent when the server does not name it"
+  // (`@cursor/sdk/dist/esm/run.d.ts:9-28`). Carrying it up is what lets a caller attribute the
+  // owner's text to the turn that will actually contain it instead of to the one in flight.
+  async steer(text: string): Promise<CursorSteerResult> {
     const run = this.run;
     if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
     // `Run.steer` is OPTIONAL on the SDK's own interface (`run.d.ts:71`), with `supports()` to
@@ -126,10 +138,16 @@ export class CursorSession {
         `this cursor run cannot be steered: ${this.options.sessionId}`);
     }
     const outcome = await run.steer(text);
-    if (outcome === "complete_delivered") return "delivered";
-    if (outcome === "revert_to_followup") return "resend";
+    if (outcome === "complete_delivered") return { outcome: "delivered" };
+    if (outcome === "revert_to_followup") return { outcome: "resend" };
     // The object form. Checking it as a string would take the wrong branch silently.
-    if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") return "queued";
+    if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") {
+      const followUp = (outcome.run as { id?: unknown } | undefined)?.id;
+      return {
+        outcome: "queued",
+        ...(typeof followUp === "string" && followUp.length > 0 ? { followUpTurnId: followUp } : {}),
+      };
+    }
     throw new AppError("OPERATION_UNCERTAIN",
       `cursor returned an unrecognised steer outcome: ${JSON.stringify(outcome)}`);
   }
