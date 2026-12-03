@@ -226,9 +226,21 @@ export class AppServerPool {
     try {
       try {
         response = await this.request<T>(endpointId, "turn/start", startParams, undefined, lease);
-      } catch {
+      } catch (error) {
         if (!callerClaim) this.releaseTurnCapacityClaim(claim);
-        throw new AppError("OPERATION_UNCERTAIN", "turn/start outcome is uncertain; history reconciliation was not started");
+        // The cause is CARRIED, not swallowed. The outcome is genuinely uncertain either way,
+        // but "uncertain" without a reason is the one thing an operator cannot act on -- and
+        // the reason here is often a plain refusal from the endpoint that says exactly what
+        // was wrong with the request.
+        //
+        // Object.assign, not AppError's third argument: that argument is `details`, a bag of
+        // small scalar discriminants read as `error.details?.x`, and passing { cause } there
+        // leaves the NATIVE `error.cause` undefined while hiding the error where nobody looks.
+        // Same idiom as manager.ts, which keeps the two channels deliberately separate.
+        throw Object.assign(
+          new AppError("OPERATION_UNCERTAIN", "turn/start outcome is uncertain; history reconciliation was not started"),
+          { cause: error },
+        );
       }
       try {
         this.bindTurnCapacityClaim(claim, response.turn.id);

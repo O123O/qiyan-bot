@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { cursorSqliteSpecifier } from "../../src/cursor-host/requirements.ts";
+import { readAgentHistory } from "../../src/cursor-host/history.ts";
+import { CursorSession, CURSOR_SETTING_SOURCES } from "../../src/cursor-host/session.ts";
+import { LocalCursorHost } from "../../src/cursor-host/host.ts";
+
+// The spellings this host reads off @cursor/sdk, checked against the SDK'S OWN DECLARATIONS
+// rather than against a stand-in written from the same assumption.
+//
+// Why this file exists: three defects in this provider had one cause. `id` instead of `agentId`,
+// "completed" instead of "finished", and uppercase run statuses were each confirmed by a fake
+// that agreed with the mistake, so 2000+ unit tests passed while every real agent id was
+// undefined and every successful turn was reported as a failure. Making the fakes spell things
+// correctly only moves that agreement one level up: it still encodes a reading of the SDK.
+//
+// A type-only import of @cursor/sdk would be stronger, but it would mean depending on a package
+// this project deliberately does not depend on -- the SDK is the machine's, as the Claude Agent
+// SDK is. Reading the declarations where they are installed keeps that stance and still checks
+// against the thing that produces the values.
+//
+// BE PRECISE ABOUT WHAT THIS COVERS. Every assertion but the last reads ONLY the SDK. A host
+// that went back to reading `.id` instead of `.agentId` would pass all of them -- they state
+// what the SDK says, not that this host agrees with it, so they catch a defect only by a human
+// reading them beside the host. What they DO close automatically is the SDK changing underneath
+// us, which nothing closed before.
+//
+// The last test is the pattern the others should grow into: it runs the host's own function
+// against a value derived from the declaration, so BOTH SIDES are in one assertion and a host
+// reading the wrong field fails rather than needing to be noticed.
+//
+// It SKIPS where the SDK is absent, with its reason stated, because a skip that does not say why
+// cannot be told from a pass.
+
+async function declarations(): Promise<{ dir: string } | undefined> {
+  const entry = process.env.CURSOR_SDK_PATH;
+  if (!entry || !entry.includes("/")) return undefined;
+  const dir = dirname(entry);
+  try {
+    await readFile(join(dir, "agent.d.ts"), "utf8");
+    return { dir };
+  } catch {
+    return undefined;
+  }
+}
+
+const sdk = await declarations();
+const skip = sdk ? undefined : "set CURSOR_SDK_PATH to an installed @cursor/sdk entry to check its declarations";
+
+async function declaration(file: string): Promise<string> {
+  return await readFile(join(sdk!.dir, file), "utf8");
+}
+
+test("an agent's identity is `agentId`, not `id`", { skip }, async () => {
+  const text = await declaration("agent.d.ts");
+  assert.match(text, /interface SDKAgent\s*\{[^}]*readonly agentId:\s*string/su,
+    "SDKAgent must declare agentId; reading `id` returned undefined from every real agent");
+});
+
+test("a run settles as `finished`, not `completed`", { skip }, async () => {
+  const text = await declaration("run.d.ts");
+  assert.match(text, /type RunStatus =[^;]*"finished"/u,
+    "a success spelling the SDK never sends made correct turns settle as failed");
+  assert.match(text, /type RunStatus =[^;]*"error"[^;]*/u);
+  assert.match(text, /type RunStatus =[^;]*"cancelled"[^;]*/u);
+});
+
+test("a stored run's status is lowercase", { skip }, async () => {
+  const text = await declaration("store/local-agent-store.d.ts");
+  assert.match(text, /type LocalAgentRunStatus =[^;]*"finished"/u);
+  assert.match(text, /type LocalAgentRunStatus =[^;]*"cancelled"/u);
+  // Uppercase names belong to the Cloud Agent API, a different surface. Comparing against them
+  // made every turn in a worker's history read as "completed".
+  assert.doesNotMatch(text, /type LocalAgentRunStatus =[^;]*"CANCELLED"/u);
+});
+
+test("a stored run carries the fields the transcript is built from", { skip }, async () => {
+  const text = await declaration("store/local-agent-store.d.ts");
+  for (const field of ["runId", "turnNumber", "status", "result", "error"]) {
+    assert.match(text, new RegExp(`interface LocalAgentRunDocument\\s*\\{[^}]*readonly ${field}`, "su"),
+      `readAgentHistory reads ${field} off every run row`);
+  }
+});
+
+test("a queued steer names the run its follow-up starts", { skip }, async () => {
+  const text = await declaration("run.d.ts");
+  assert.match(text, /SteerAckOutcome = "complete_delivered" \| "revert_to_followup" \| \{\s*outcome: "queued";\s*run\?: Run;/su,
+    "the three outcomes, and the run id that makes a queued steer attributable");
+});
+
+// The store is on the `@cursor/sdk/sqlite` subpath; the main entry has no
+// `openDefaultLocalAgentStore`, and assuming it did refused every history read.
+test("the local store is where this host looks for it", { skip }, async () => {
+  const text = await readFile(join(sdk!.dir, "sqlite.d.ts"), "utf8");
+  assert.match(text, /SqliteLocalAgentStore/u);
+  assert.equal(cursorSqliteSpecifier(join(sdk!.dir, "index.js")), join(sdk!.dir, "sqlite.js"));
+});
+
+// ---- Both sides in one assertion ----
+//
+// Everything above states what the SDK says. These drive THIS HOST with values taken from the
+// declaration, so a host that reads the wrong field or compares the wrong spelling FAILS rather
+// than having to be noticed by someone reading the file.
+
+function unionMembers(text: string, name: string): string[] {
+  const declared = new RegExp(`type ${name} =([^;]*);`, "u").exec(text);
+  assert.ok(declared, `${name} should be declared`);
+  return [...declared[1]!.matchAll(/"([^"]+)"/gu)].map((match) => match[1]!);
+}
+
+test("every status the store can hold is mapped by this host, none falling through by accident", { skip }, async () => {
+  const members = unionMembers(await declaration("store/local-agent-store.d.ts"), "LocalAgentRunStatus");
+  assert.ok(members.length >= 6, `expected the full status union, got ${members.join(",")}`);
+
+  // The mapping the owner acts on, asserted per DECLARED value rather than per value I chose to
+  // write down. When the host compared uppercase names, every one of these read "completed".
+  const expected: Record<string, string> = {
+    queued: "inProgress", running: "inProgress",
+    finished: "completed", error: "completed", expired: "completed",
+    cancelled: "interrupted",
+  };
+  for (const status of members) {
+    const store = {
+      runs: { list: async () => ({ items: [{ runId: "r", turnNumber: 1, status }] }) },
+      runEvents: { list: async () => ({ items: [] }) },
+    };
+    const [turn] = await readAgentHistory(store, "agent-1");
+    assert.ok(status in expected, `the SDK declares a status this test does not know: ${status}`);
+    assert.equal(turn!.status, expected[status],
+      `a stored run with status "${status}" must read as ${expected[status]}`);
+  }
+});
+
+test("the field the SDK calls an agent's identity is the field this host reports", { skip }, async () => {
+  const text = await declaration("agent.d.ts");
+  const field = /interface SDKAgent\s*\{\s*readonly (\w+):\s*string/su.exec(text)?.[1];
+  assert.ok(field, "SDKAgent should declare its identity first");
+
+  // An agent shaped by the DECLARATION, not by what this host expects to find. Reading `.id`
+  // against the real SDK returned undefined from every agent, and no stand-in caught it because
+  // every stand-in was written from the same assumption.
+  const agent = { [field]: "agent-from-declaration", async send() { throw new Error("unused"); } };
+  const session = new CursorSession(
+    { Agent: { create: async () => agent as never, resume: async () => agent as never } } as never,
+    { sessionId: "s1", cwd: "/w", model: "composer-2.5", apiKey: "k" },
+  );
+  await session.open();
+  assert.equal(session.agentId, "agent-from-declaration");
+});
+
+// Both sides in one assertion: the value this host actually passes, checked against the union
+// the SDK declares. `settingSources` fails CLOSED -- the SDK's normalizer turns every layer off
+// when the value is absent or empty, and an unrecognized member throws -- so if "all" were
+// renamed or dropped, a worker would silently run with no skills, no project rules and no user
+// configuration. Nothing else in this repo would notice, because "loaded no settings" looks
+// exactly like "the user has no settings".
+test("the settings layers this host asks for are layers the SDK declares", { skip }, async () => {
+  const declared = unionMembers(await declaration("options.d.ts"), "SettingSource");
+  assert.ok(declared.length > 0, "SettingSource should declare members");
+  assert.ok(CURSOR_SETTING_SOURCES.length > 0, "an empty list turns every settings layer off");
+  for (const source of CURSOR_SETTING_SOURCES) {
+    assert.ok(declared.includes(source), `the SDK does not declare the settings layer ${source}`);
+  }
+});
+
+// Both sides: a row spelled the way `SDKAgentInfo` declares it, driven through the host's own
+// list. Three defects in this provider came from reading a field the SDK does not have
+// (`id` for `agentId`), each confirmed by a fake that agreed with the mistake. `lastModified`
+// and `summary` are the same shape of risk, and a list that silently produced `updatedAt: 0`
+// and an empty preview would look like a machine with old, nameless sessions rather than a bug.
+test("the agent-list fields this host reads are the fields the SDK declares", { skip }, async () => {
+  const text = await declaration("agent.d.ts");
+  const info = /export type SDKAgentInfo = \{([^}]*)\}/u.exec(text);
+  assert.ok(info, "SDKAgentInfo should be declared");
+  const fields = [...info[1]!.matchAll(/^\s*(\w+)\??:/gmu)].map((match) => match[1]!);
+  for (const field of ["agentId", "summary", "lastModified", "archived"]) {
+    assert.ok(fields.includes(field), `SDKAgentInfo should declare ${field}`);
+  }
+
+  const host = new LocalCursorHost({
+    Agent: {
+      create: async () => { throw new Error("unused"); },
+      resume: async () => { throw new Error("unused"); },
+      list: async () => ({ items: [Object.fromEntries(fields.map((field) => [field, declaredValue(field)]))] }),
+    },
+  } as never, { apiKey: "key" });
+
+  const [row] = (await host.listAgents({})).items;
+  assert.equal(row?.agentId, "agent-from-declaration");
+  assert.equal(row?.lastModified, 1234);
+  assert.equal(row?.summary, "summary-from-declaration");
+});
+
+function declaredValue(field: string): unknown {
+  if (field === "archived") return false;
+  if (field === "lastModified" || field === "createdAt") return 1234;
+  if (field === "agentId") return "agent-from-declaration";
+  return `${field}-from-declaration`;
+}

@@ -37,6 +37,12 @@ export class SessionService {
       threadId: string,
       mappingId: string,
     ) => { model?: string | null; effort?: string | null } = () => ({}),
+    // Whether the endpoint's provider has goals at all. A provider without them is never asked:
+    // its refusal would fail the status read that every dashboard poll makes. Appended rather
+    // than grouped with the other capability predicate on purpose -- this is a positional
+    // signature, and inserting a parameter in the middle rebinds every caller's later arguments
+    // silently.
+    private readonly supportsGoals: (endpointId: string) => boolean = () => true,
   ) {}
 
   async send(nickname: string, text: string, options: {
@@ -435,6 +441,11 @@ export class SessionService {
 
   getGoal(nickname: string, lease?: EndpointWorkLease): Promise<unknown> {
     const session = this.required(nickname);
+    // `known: false` rather than a null goal. For a provider with no goal surface QiYan does not
+    // know that there is no goal -- a Cursor session can carry one its own model set through a
+    // tool, which no client can read. Reporting "no goal" would be inventing an answer; this
+    // says there is none to be had, which the status path already understands.
+    if (!this.supportsGoals(session.endpoint)) return Promise.resolve({ goal: null, known: false });
     return this.pool.request(session.endpoint, "thread/goal/get", { threadId: session.thread_id }, undefined, lease);
   }
 

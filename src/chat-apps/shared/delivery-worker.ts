@@ -15,6 +15,15 @@ export class DeliveryWorker {
   private unsubscribe: (() => void) | undefined;
   private again = false;
   private retryIntervalMs = RETRY_INTERVAL_MS;
+  // Adapters whose rows the worker must not touch, because their plugin is being retired.
+  // Per-adapter rather than global: a chat swap should not stop every other transport.
+  private readonly paused = new Set<string>();
+  // Sends currently inside an adapter, counted per adapter. `this.draining` cannot answer this:
+  // it tracks only cycles started by `wake()`, and `processOne` is also called DIRECTLY — by the
+  // web surface and by drain()'s warning follow-up. A pause that awaited the cycle alone would
+  // return while one of those was still inside `sendMessage`, which is exactly the live send the
+  // swap contract must not convert a row out from under.
+  private readonly inFlight = new Map<string, { count: number; waiters: Array<() => void> }>();
 
   constructor(
     private readonly store: DeliveryStore,
@@ -28,6 +37,20 @@ export class DeliveryWorker {
   async processOne(id: string): Promise<void> {
     const delivery = this.store.get(id);
     if (!delivery || (delivery.state !== "prepared" && delivery.state !== "uncertain")) return;
+    // Checked here as well as in `ready()`, because this is called directly — by the web surface
+    // and by drain()'s warning follow-up — and a row sent to a retiring adapter is the duplicate
+    // the swap contract exists to prevent.
+    if (this.paused.has(delivery.binding.adapterId)) return;
+    const adapterId = delivery.binding.adapterId;
+    this.enter(adapterId);
+    try {
+      await this.deliver(delivery, id);
+    } finally {
+      this.leave(adapterId);
+    }
+  }
+
+  private async deliver(delivery: DeliveryRecord, id: string): Promise<void> {
     const adapter = this.adapters.delivery(delivery.binding.adapterId);
     if (delivery.state === "uncertain" && adapter.reconcileUncertain) {
       const resolution = await adapter.reconcileUncertain({
@@ -38,6 +61,10 @@ export class DeliveryWorker {
       });
       if (resolution.outcome === "confirmed") {
         this.store.confirm(id, resolution.receipt);
+        // Terminal, and the path a ledger-backed adapter exists to produce: a row it recorded,
+        // read back after an ambiguous failure, resolved. Forgetting it here is what keeps the
+        // ledger to live work.
+        adapter.forgetDelivery?.(id);
         await this.notify(this.store.get(id)!);
         return;
       }
@@ -46,7 +73,24 @@ export class DeliveryWorker {
         await this.notify(this.store.get(id)!);
         return;
       }
-      throw new AppError("DELIVERY_UNCERTAIN", `delivery ${id} may already have been sent`);
+      // Deliberately NOT resumeUncertain: leaving the row `uncertain` is what keeps the
+      // `[recovery retry]` envelope on it below. An adapter that has given up proving whether
+      // its send landed is asking for a possible duplicate to be sent, and the owner is owed
+      // the marking that says so.
+      if (resolution.outcome !== "resend_unproven") {
+        throw new AppError("DELIVERY_UNCERTAIN", `delivery ${id} may already have been sent`);
+      }
+      // The give-up is justified by "a visible duplicate beats a silent drop", and that trade is
+      // only worth making for a message the owner is owed. An OPTIONAL delivery keeps the policy
+      // it always had — abandoned with a warning, never automatically retried — because an
+      // adapter gaining a reconcile must not quietly change what optional means.
+      if (!delivery.mandatory) {
+        this.store.abandonUncertain(id);
+        this.prepareUncertainWarning(delivery);
+        throw new AppError("DELIVERY_UNCERTAIN", `optional delivery ${id} may already have been sent`);
+      }
+      // A mandatory `resend_unproven` falls through to the send path with the row STILL
+      // `uncertain`, which is what puts the recovery envelope on it.
     }
     if (delivery.state === "uncertain" && !delivery.mandatory) {
       this.store.abandonUncertain(id);
@@ -60,11 +104,14 @@ export class DeliveryWorker {
         ? await this.sendAttachment(adapter, delivery, body)
         : await adapter.sendMessage(delivery.binding.destination, body, delivery.binding.reply, { deliveryId: delivery.id });
       this.store.confirm(id, receipt);
+      // Confirmed is terminal, so whatever the adapter was keeping to answer a reconcile with
+      // has nothing left to answer.
+      adapter.forgetDelivery?.(id);
       await this.notify(this.store.get(id)!);
     } catch (error) {
       const safeToRetry = adapter.isSafeToRetry?.(error) ?? isRateLimitError(error);
       if (safeToRetry) this.store.markPrepared(id);
-      else if (isDeterministicDeliveryError(error)) this.store.fail(id);
+      else if (isDeterministicDeliveryError(error)) { this.store.fail(id); adapter.forgetDelivery?.(id); }
       else this.store.markUncertain(id);
       if (!delivery.mandatory && !safeToRetry && !adapter.reconcileUncertain) {
         this.store.abandonUncertain(id);
@@ -76,8 +123,46 @@ export class DeliveryWorker {
     }
   }
 
+  // Stops handing this adapter new rows, then waits out the cycle already running. The wait is
+  // the honest part: `this.draining` is ONE global sequential promise, so pausing one adapter
+  // still waits behind whatever another adapter is mid-send on. The promise is therefore "no new
+  // row goes to this adapter, and the one in flight has settled" — not "the rest are undisturbed".
+  async pauseAdapter(adapterId: string): Promise<void> {
+    this.paused.add(adapterId);
+    await this.draining;
+    await this.settled(adapterId);
+  }
+
+  private enter(adapterId: string): void {
+    const entry = this.inFlight.get(adapterId) ?? { count: 0, waiters: [] };
+    entry.count += 1;
+    this.inFlight.set(adapterId, entry);
+  }
+
+  private leave(adapterId: string): void {
+    const entry = this.inFlight.get(adapterId);
+    if (!entry) return;
+    entry.count -= 1;
+    if (entry.count > 0) return;
+    this.inFlight.delete(adapterId);
+    for (const waiter of entry.waiters) waiter();
+  }
+
+  private async settled(adapterId: string): Promise<void> {
+    const entry = this.inFlight.get(adapterId);
+    if (!entry || entry.count === 0) return;
+    await new Promise<void>((resolve) => { entry.waiters.push(resolve); });
+  }
+
+  resumeAdapter(adapterId: string): void {
+    if (!this.paused.delete(adapterId)) return;
+    // A row that became ready while the adapter was paused was skipped by a drain that has
+    // already finished, so nothing is left to announce it.
+    this.wake();
+  }
+
   async drain(): Promise<void> {
-    for (const delivery of this.store.listReady()) {
+    for (const delivery of this.ready()) {
       try { await this.processOne(delivery.id); }
       catch (error) {
         if (!(error instanceof AppError && error.code === "DELIVERY_UNCERTAIN")) throw error;
@@ -109,9 +194,17 @@ export class DeliveryWorker {
 
   // A delivery put back by a rate limit, or left uncertain, becomes ready again with nothing
   // to announce it. One timer while that is true, and none once the queue drains.
+  // Paused rows are filtered HERE too, not only in drain(). The timer is armed while any row is
+  // ready, so a paused adapter's backlog would otherwise keep it spinning once a second against
+  // rows it has already decided not to process, for as long as the swap takes.
+  private ready(): DeliveryRecord[] {
+    const ready = this.store.listReady();
+    return this.paused.size === 0 ? ready : ready.filter((delivery) => !this.paused.has(delivery.binding.adapterId));
+  }
+
   private armRetry(): void {
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
-    if (!this.unsubscribe || this.store.listReady().length === 0) return;
+    if (!this.unsubscribe || this.ready().length === 0) return;
     this.timer = setTimeout(() => { this.timer = undefined; this.wake(); }, this.retryIntervalMs);
     this.timer.unref?.();
   }

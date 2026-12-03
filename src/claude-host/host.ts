@@ -12,7 +12,7 @@
 // session behaviour is defined once in ClaudeHostSession rather than per transport.
 // Every method is async so the remote transport needs no shape changes.
 import { AppError } from "../core/errors.ts";
-import type { HostEvent, SessionStatus } from "./protocol.ts";
+import type { HostEvent, QuiesceReport, SessionStatus } from "./protocol.ts";
 import { ClaudeHostSession, type SessionQueryFactory } from "./session.ts";
 
 export interface OpenSessionRequest {
@@ -41,6 +41,10 @@ export interface ClaudeHost {
   models(sessionId: string): Promise<unknown[]>;
   stopTask(sessionId: string, taskId: string): Promise<void>;
   subscribe(listener: (event: HostEvent) => void): () => void;
+  // Whether this host can be replaced right now: every loaded session empty of in-flight turns
+  // and background tasks. A reading, not a guarantee — see QuiesceReport. The caller closes the
+  // admission gate FIRST and asks second, or it is reading a number that can still go up.
+  quiesce(): Promise<QuiesceReport>;
   // Unload idle sessions above the loaded-session budget. A session with a running turn
   // or a live background task is never evicted, or its output would be lost.
   evictIdle(keep: number): Promise<string[]>;
@@ -121,6 +125,18 @@ export class LocalClaudeHost implements ClaudeHost {
       evicted.push(sessionId);
     }
     return evicted;
+  }
+
+  async quiesce(): Promise<QuiesceReport> {
+    const sessions = [...this.sessions.values()].map((session) => session.status());
+    // Turns are reported before tasks on purpose: a turn in flight is the stronger reason and
+    // the one an operator can act on by waiting, while a background task may outlive any
+    // particular turn.
+    const working = sessions.find((session) => session.inFlightTurns.length > 0);
+    if (working) return { empty: false, sessions, reason: "turn_in_flight" };
+    const busy = sessions.find((session) => session.backgroundTasks.length > 0);
+    if (busy) return { empty: false, sessions, reason: "background_tasks" };
+    return { empty: true, sessions };
   }
 
   async shutdown(): Promise<void> {

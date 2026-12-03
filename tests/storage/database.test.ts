@@ -71,16 +71,41 @@ test("the newest migration reaches a database that stopped at the entry before i
   };
   assert.equal(columns().has("recovery_started_at"), true);
 
-  // Rewind to the state of a deployed ledger that ran every entry but the last: drop what that
-  // entry adds, and forget it ran.
-  built.exec("ALTER TABLE operations DROP COLUMN recovery_started_at");
-  built.prepare("DELETE FROM schema_migrations WHERE version = ?").run(version);
+  // Rewind to the state of a deployed ledger that ran every entry but the last, WITHOUT naming
+  // what that entry does. Two earlier versions of this test named its artifact — a column, then
+  // an index — and each was broken by the next migration appended after it, which is the same
+  // shape of mistake it exists to catch. So: build a ledger that ran entries 1..N-1 and nothing
+  // else, open it, and require the schema to match a fresh database exactly.
   built.close();
+  const schemaOf = (file: string): string => {
+    const db = new DatabaseSync(file);
+    try {
+      return (db.prepare(`SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`).all() as Array<Record<string, unknown>>)
+        .map((row) => JSON.stringify(row)).join("\n");
+    } finally { db.close(); }
+  };
+  const fresh = schemaOf(path);
 
-  const upgraded = openDatabase(path);
+  const stalePath = join(root, "stale.sqlite3");
+  const stale = new DatabaseSync(stalePath);
+  stale.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)");
+  for (const [index, migration] of migrations.slice(0, -1).entries()) {
+    if (typeof migration === "function") migration(stale as never); else stale.exec(migration ?? "");
+    stale.prepare("INSERT INTO schema_migrations(version) VALUES (?)").run(index + 1);
+  }
+  stale.close();
+
+  const upgraded = openDatabase(stalePath);
   t.after(() => { upgraded.close(); });
-  assert.equal(columns().has("recovery_started_at"), true,
-    "the newest migration must be reachable, or an existing database never receives it");
+  assert.equal(
+    Number((upgraded.prepare("SELECT MAX(version) AS v FROM schema_migrations").get() as { v: number }).v),
+    migrations.length,
+    "the newest migration must be reachable, or an existing database never receives it",
+  );
+  assert.equal(schemaOf(stalePath), fresh,
+    "and it must leave the same schema a fresh database has, whatever that entry creates");
+
   const operations = new OperationStore(upgraded);
   operations.createSourceContext({ id: "ctx", kind: "telegram", sourceId: "s", rawText: "/restart", attachmentIds: [] });
   const record = operations.prepare({

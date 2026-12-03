@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import type { AppError } from "../../src/core/errors.ts";
 import { AssistantDelegatedTurnStore } from "../../src/storage/assistant-delegated-turn-store.ts";
 import { createTestDatabase, openDatabase } from "../../src/storage/database.ts";
 import { migrations } from "../../src/storage/migrations.ts";
@@ -118,4 +119,51 @@ test("recording a steered turn late reopens a terminal that already settled", ()
 test("a turn QiYan never sent is not delegated and does not wake it", () => {
   const store = new AssistantDelegatedTurnStore(createTestDatabase());
   assert.equal(store.has("remote", "thread-1", "owner-sent-turn"), false);
+});
+
+// A steer that joins a turn already in flight is a SECOND operation asking about ONE answer.
+// Cursor's steer folds into the running turn and reports its id, so the row the start wrote is
+// already there; Claude's steer starts a turn of its own and never lands here. Refusing the
+// second operation made every real Cursor steer fail with "delegation identity changed" -- an
+// error about session identity, raised for something that was not an identity change at all.
+test("a steer joining a supervised turn is accepted, leaving the first supervisor in place", () => {
+  const store = new AssistantDelegatedTurnStore(createTestDatabase());
+  const turn = {
+    endpointId: "cursor-local", threadId: "thread-1", turnId: "turn-1",
+    mappingId: "mapping-1", createdAt: 1,
+  };
+
+  assert.deepEqual(store.record({ ...turn, operationId: "op-start" }),
+    { inserted: true, reactivatedTerminalEvent: false });
+  assert.deepEqual(store.record({ ...turn, operationId: "op-steer" }),
+    { inserted: false, reactivatedTerminalEvent: false });
+});
+
+// The identity check this error was written for still holds: a turn whose mapping moved
+// underneath QiYan is a session that is no longer the one it started supervising.
+test("a changed mapping on the same turn is still refused", () => {
+  const store = new AssistantDelegatedTurnStore(createTestDatabase());
+  const turn = {
+    endpointId: "cursor-local", threadId: "thread-1", turnId: "turn-1", createdAt: 1,
+  };
+  store.record({ ...turn, mappingId: "mapping-1", operationId: "op-start" });
+
+  assert.throws(
+    () => store.record({ ...turn, mappingId: "mapping-2", operationId: "op-steer" }),
+    (error: AppError) => error.code === "OPERATION_CONFLICT",
+  );
+});
+
+// And an operation that already supervises one turn may not claim a different one: that is the
+// same operation changing its mind about what it started, which is a real identity change.
+test("an operation that moves to another turn is still refused", () => {
+  const store = new AssistantDelegatedTurnStore(createTestDatabase());
+  const base = { endpointId: "cursor-local", threadId: "thread-1", mappingId: "mapping-1", createdAt: 1 };
+  store.record({ ...base, turnId: "turn-1", operationId: "op-start" });
+  store.record({ ...base, turnId: "turn-2", operationId: "op-other" });
+
+  assert.throws(
+    () => store.record({ ...base, turnId: "turn-2", operationId: "op-start" }),
+    (error: AppError) => error.code === "OPERATION_CONFLICT",
+  );
 });

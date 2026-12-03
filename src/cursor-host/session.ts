@@ -1,0 +1,313 @@
+import { AppError } from "../core/errors.ts";
+import type { CursorAgent, CursorModelSelection, CursorRun, CursorSdk, CursorStreamEvent } from "./sdk.ts";
+
+// One Cursor session: an `Agent` plus whichever run is live on it.
+//
+// Mirrors ClaudeHostSession deliberately. The two providers differ in their SDKs and not in what
+// a session IS, so the shapes core sees — accepted, completed, interrupted, with a uuid the
+// caller chose — stay the same and the dispatcher above never learns which it has.
+
+export type CursorSessionEvent =
+  | { type: "session/init"; sessionId: string; at: number; message: Record<string, unknown> }
+  // Compaction happened — automatically, or because `summarize()` asked for it. QiYan drives
+  // compaction through a tool and needs the boundary to know the command actually took effect.
+  | { type: "session/compacted"; sessionId: string; at: number; trigger: string }
+  // The live task set after any change, so a consumer never maintains its own counters.
+  | { type: "task/set"; sessionId: string; at: number; tasks: Array<{ taskId: string; description?: string; startedAt: number }> }
+  | { type: "session/error"; sessionId: string; at: number; message: string }
+  | { type: "session/closed"; sessionId: string; at: number }
+  | { type: "turn/accepted"; sessionId: string; at: number; uuid: string }
+  | { type: "turn/completed"; sessionId: string; at: number; uuid?: string; status: "completed" | "failed" | "interrupted"; result?: Record<string, unknown> }
+  | { type: "content/assistant"; sessionId: string; at: number; message: Record<string, unknown> };
+
+export interface CursorSessionStatus {
+  sessionId: string;
+  activity: "idle" | "working";
+  inFlightTurns: string[];
+  backgroundTasks: Array<{ taskId: string; kind: "subagent" | "background"; description?: string; startedAt: number }>;
+}
+
+// What a steer did, and where the owner's text will actually run.
+export interface CursorSteerResult {
+  readonly outcome: "delivered" | "queued" | "resend";
+  // Present only for a queued steer whose follow-up run the server named.
+  readonly followUpTurnId?: string;
+}
+
+export interface CursorSendOptions {
+  readonly images?: ReadonlyArray<Record<string, unknown>>;
+  // The model to use for this turn, already resolved: the id plus whatever parameters carry the
+  // reasoning effort on THAT model. Built by the host, which holds the catalogue.
+  readonly model?: CursorModelSelection;
+}
+
+export interface CursorSessionOptions {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly model: string;
+  readonly apiKey: string;
+  readonly mcpServers?: Record<string, unknown>;
+  readonly agentId?: string;
+  readonly now?: () => number;
+}
+
+// Every ambient Cursor settings layer the SDK knows: project, user, team, mdm, plugins. The SDK
+// fails closed when this is omitted, so a worker would run with none of the machine's Cursor
+// configuration — no skills, no `AGENTS.md`, no `.cursor/rules/`, no user or plugin settings —
+// while `cursor-agent` on the same machine reads all of it. QiYan owns none of that
+// configuration and deliberately provides no way to override this: the settings belong in
+// Cursor's own config, and this constant exists only to stop the SDK from ignoring them.
+export const CURSOR_SETTING_SOURCES: readonly string[] = ["all"];
+
+export class CursorSession {
+  private agent: CursorAgent | undefined;
+  private run: CursorRun | undefined;
+  private activeUuid: string | undefined;
+  private closed = false;
+  private readonly accepted = new Set<string>();
+  // The live task set, keyed so a repeat report replaces rather than appends. The SDK's task
+  // message carries no id of its own, so the key is its text — which is what distinguishes one
+  // task from another in the only information the message provides.
+  private readonly tasks = new Map<string, { taskId: string; description?: string; startedAt: number }>();
+  private readonly listeners = new Set<(event: CursorSessionEvent) => void>();
+  private settling: Promise<void> | undefined;
+
+  constructor(private readonly sdk: CursorSdk, private readonly options: CursorSessionOptions) {}
+
+  private get now(): number { return (this.options.now ?? Date.now)(); }
+
+  subscribe(listener: (event: CursorSessionEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  // `resume` reopens an existing agent rather than forking one, so a worker that QiYan restarts
+  // continues its own conversation instead of starting a second one beside it.
+  async open(): Promise<CursorSessionStatus> {
+    if (this.agent) return this.status();
+    // Passed identically to create and resume. The SDK does not persist these with the agent
+    // ("Not persisted. Pass it again on `Agent.resume`"), so a resume that omitted them would
+    // reopen the conversation with different ambient context and different tools than the turn
+    // that created it — a difference nothing downstream could observe.
+    const local = { cwd: this.options.cwd, settingSources: CURSOR_SETTING_SOURCES };
+    // Inline, per session. The alternative is writing `.cursor/mcp.json` into the user's own
+    // repository, which is not QiYan's file to create.
+    const mcp = this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {};
+    this.agent = this.options.agentId === undefined
+      ? await this.sdk.Agent.create({
+        apiKey: this.options.apiKey,
+        // Required for a local agent, not optional: the SDK refuses to pick one.
+        model: { id: this.options.model },
+        local,
+        ...mcp,
+      })
+      : await this.sdk.Agent.resume(this.options.agentId, { apiKey: this.options.apiKey, local, ...mcp });
+    this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { agentId: this.agent.agentId, cwd: this.options.cwd, model: this.options.model } });
+    return this.status();
+  }
+
+  get agentId(): string | undefined { return this.agent?.agentId; }
+
+  // The model this session was opened on. A turn that sets an effort without naming a model
+  // applies it to this one, since an effort with no model to attach to cannot be resolved.
+  get model(): string { return this.options.model; }
+
+  // False when this uuid was already accepted, so a retry after an ambiguous transport failure
+  // reports "already accepted" instead of queueing a second turn.
+  // `options` carries what the SDK's own send takes beyond the text: images, which is how an
+  // attachment reaches the agent, and a model, which `send({ model })` applies to THIS turn and
+  // the agent keeps afterwards.
+  async send(uuid: string, text: string, options: CursorSendOptions = {}): Promise<boolean> {
+    if (this.closed) throw new AppError("SESSION_DETACHED", `cursor session is closed: ${this.options.sessionId}`);
+    if (this.accepted.has(uuid)) return false;
+    const agent = this.agent;
+    if (!agent) throw new AppError("UNKNOWN_SESSION", `cursor session is not open: ${this.options.sessionId}`);
+    if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
+    this.accepted.add(uuid);
+    const images = options.images ?? [];
+    const message: string | { text: string; images?: ReadonlyArray<Record<string, unknown>> } =
+      images.length > 0 ? { text, images } : text;
+    const run = options.model === undefined
+      ? await agent.send(message)
+      : await agent.send(message, { model: options.model });
+    this.run = run;
+    this.activeUuid = uuid;
+    this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid });
+    this.settling = this.consume(run, uuid);
+    return true;
+  }
+
+  // Normalised to the three things the CALLER has to do, because that is what the outcome is
+  // for: "delivered" (the turn has it, or the server queued it — either way ownership has
+  // transferred and nothing more is sent) or "resend" (the SDK did not take it).
+  // Three outcomes, kept distinct all the way out. "delivered" means the RUNNING turn has the
+  // text; "queued" means the server took ownership but will run it as a SEPARATE follow-up, so
+  // nothing may attribute it to the turn in flight; "resend" leaves ownership with the caller.
+  //
+  // A queued outcome carries the follow-up's own run when the server names it -- the SDK says
+  // "`run` is the run that follow-up starts, absent when the server does not name it"
+  // (`@cursor/sdk/dist/esm/run.d.ts:9-28`). Carrying it up is what lets a caller attribute the
+  // owner's text to the turn that will actually contain it instead of to the one in flight.
+  async steer(text: string): Promise<CursorSteerResult> {
+    const run = this.run;
+    if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
+    // `Run.steer` is OPTIONAL on the SDK's own interface (`run.d.ts:71`), with `supports()` to
+    // ask. A run that cannot be steered is refused by name rather than by TypeError.
+    if (typeof run.steer !== "function") {
+      throw new AppError("UNSUPPORTED_CAPABILITY",
+        `this cursor run cannot be steered: ${this.options.sessionId}`);
+    }
+    const outcome = await run.steer(text);
+    if (outcome === "complete_delivered") return { outcome: "delivered" };
+    if (outcome === "revert_to_followup") return { outcome: "resend" };
+    // The object form. Checking it as a string would take the wrong branch silently.
+    if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") {
+      const followUp = (outcome.run as { id?: unknown } | undefined)?.id;
+      return {
+        outcome: "queued",
+        ...(typeof followUp === "string" && followUp.length > 0 ? { followUpTurnId: followUp } : {}),
+      };
+    }
+    throw new AppError("OPERATION_UNCERTAIN",
+      `cursor returned an unrecognised steer outcome: ${JSON.stringify(outcome)}`);
+  }
+
+  async interrupt(): Promise<void> {
+    const run = this.run;
+    if (!run) return;
+    await run.cancel();
+    await this.settling;
+  }
+
+  status(): CursorSessionStatus {
+    return {
+      sessionId: this.options.sessionId,
+      activity: this.run ? "working" : "idle",
+      inFlightTurns: this.activeUuid ? [this.activeUuid] : [],
+      // Reported as "subagent" because that is what a Cursor task is — a `Task` child with its
+      // own session. QiYan's two kinds exist because the Web UI reports them separately.
+      backgroundTasks: [...this.tasks.values()].map((task) => ({ kind: "subagent" as const, ...task })),
+    };
+  }
+
+  // The manual half of compaction, which is the CLI's `/summarize`. The automatic half arrives
+  // through the same `summary` message and needs no caller.
+  async compact(): Promise<void> {
+    const agent = this.agent;
+    if (!agent) throw new AppError("UNKNOWN_SESSION", `cursor session is not open: ${this.options.sessionId}`);
+    if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
+    const run = await agent.summarize();
+    // Drained so the summary message is seen and projected before this returns: the caller is
+    // waiting for evidence that compaction actually happened, not for the request to be sent.
+    for await (const event of run.stream()) this.project(event);
+    await run.wait();
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    // Cancel before waiting: an uncancelled run settles on its own schedule, and a close that
+    // waited for it would be unbounded. The turn settles as interrupted either way, which is
+    // what a caller waiting on it has to be told.
+    if (this.run) await this.run.cancel().catch(() => undefined);
+    await this.settling?.catch(() => undefined);
+    this.emit({ type: "session/closed", sessionId: this.options.sessionId, at: this.now });
+    this.listeners.clear();
+  }
+
+  // Drains the run's event stream and settles the turn exactly once, whatever the stream does.
+  // A turn that ends without a terminal event is reported as failed rather than left in flight:
+  // core is waiting on it, and "no answer" is not a state it can reconcile.
+  private async consume(run: CursorRun, uuid: string): Promise<void> {
+    let status: "completed" | "failed" | "interrupted" = "failed";
+    let result: Record<string, unknown> | undefined;
+    try {
+      for await (const event of run.stream()) {
+        this.project(event);
+      }
+      const outcome = await run.wait();
+      result = outcome as Record<string, unknown>;
+      status = terminalStatus(outcome.status);
+    } catch (error) {
+      status = this.closed ? "interrupted" : "failed";
+      this.emit({
+        type: "session/error", sessionId: this.options.sessionId, at: this.now,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      this.run = undefined;
+      this.activeUuid = undefined;
+      // A `Task` child is spawned inside its parent's run, so it cannot outlive it. Clearing
+      // here is what keeps a dropped "completed" message from leaving a task live forever —
+      // which would make the session permanently unswappable.
+      if (this.tasks.size > 0) {
+        this.tasks.clear();
+        this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [] });
+      }
+      this.emit({
+        type: "turn/completed", sessionId: this.options.sessionId, at: this.now, uuid, status,
+        ...(result === undefined ? {} : { result }),
+      });
+    }
+  }
+
+  private project(event: CursorStreamEvent): void {
+    // Compaction, automatic or asked for. Only the completion is published: a boundary that has
+    // not happened yet is not a boundary.
+    if (event.type === "summary") {
+      if (event.status === "running") return;
+      if (event.status === "error") {
+        // Documented as leaving the conversation unchanged, so it is NOT a compaction boundary.
+        this.emit({ type: "session/error", sessionId: this.options.sessionId, at: this.now, message: "cursor summarization failed" });
+        return;
+      }
+      this.emit({ type: "session/compacted", sessionId: this.options.sessionId, at: this.now, trigger: "summary" });
+      return;
+    }
+    if (event.type === "task") {
+      this.trackTask(event);
+      return;
+    }
+    if (event.type === "assistant" && event.message) {
+      this.emit({ type: "content/assistant", sessionId: this.options.sessionId, at: this.now, message: event.message });
+      return;
+    }
+    if (event.type === "system" && event.subtype === "init") {
+      this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { ...event } });
+    }
+  }
+
+  // A task message carries a status and text and no id. "completed"/"done"/"error" retire it;
+  // anything else is a task that is still live. The whole set is republished on every change so
+  // a consumer never keeps its own counters.
+  private trackTask(event: CursorStreamEvent): void {
+    const text = typeof event.text === "string" ? event.text : "";
+    const key = text || "task";
+    const status = typeof event.status === "string" ? event.status : "running";
+    if (status === "completed" || status === "done" || status === "error" || status === "cancelled") {
+      if (!this.tasks.delete(key)) return;
+    } else {
+      if (this.tasks.has(key)) return;
+      this.tasks.set(key, { taskId: key, ...(text ? { description: text } : {}), startedAt: this.now });
+    }
+    this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [...this.tasks.values()] });
+  }
+
+  private emit(event: CursorSessionEvent): void {
+    for (const listener of this.listeners) {
+      try { listener(event); } catch { /* a subscriber must never break the session that fed it */ }
+    }
+  }
+}
+
+// The SDK's own vocabulary: `RunResultStatus = "finished" | "error" | "cancelled"`
+// (`@cursor/sdk/dist/esm/run.d.ts:6-7`). "finished" was missing, so a turn that answered
+// correctly settled as FAILED -- observed against a real run that streamed its answer and was
+// then reported as a failure to the owner. The other spellings stay accepted because this host
+// pins no SDK version.
+function terminalStatus(value: unknown): "completed" | "failed" | "interrupted" {
+  const status = typeof value === "string" ? value.toLowerCase() : "";
+  if (status === "finished" || status === "completed" || status === "success") return "completed";
+  if (status === "cancelled" || status === "canceled" || status === "interrupted") return "interrupted";
+  return "failed";
+}

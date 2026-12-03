@@ -75,6 +75,20 @@ export type HostEvent =
   // The whole live set after any change, so a consumer never maintains its own counters.
   | (HostEventBase & { type: "task/set"; background: number; subagents: number; descriptions: string[] });
 
+// What a host reports when asked whether it can be replaced. An `empty` reading means every
+// loaded session has no accepted-but-unsettled turn and no live background task.
+//
+// It is a READING, NOT A GUARANTEE (design §2): true at the moment it was taken, and a Stop hook
+// or a task notification can start work immediately afterwards. What makes a swap safe is not
+// this value on its own but the admission gate being closed first, so nothing new can arrive
+// between the reading and the stop.
+export interface QuiesceReport {
+  empty: boolean;
+  sessions: SessionStatus[];
+  // A safeToken naming what is not empty, so a deferral says why without a formatted sentence.
+  reason?: "turn_in_flight" | "background_tasks";
+}
+
 // One request per ClaudeHost method, so the server's dispatch is mechanical and the wire
 // cannot drift from the interface. `params` is the method's argument tuple.
 export type HostRequest =
@@ -88,6 +102,7 @@ export type HostRequest =
   | { method: "setEffort"; params: [string, string | undefined] }
   | { method: "models"; params: [string] }
   | { method: "stopTask"; params: [string, string] }
+  | { method: "quiesce" }
   | { method: "evictIdle"; params: [number] }
   | { method: "shutdown"; params: [] };
 

@@ -1,9 +1,42 @@
 {
-  // The key is an alias from your OpenSSH configuration.
+  // Every endpoint has an orthogonal PROVIDER (which agent runs the turns) and TRANSPORT
+  // (where it runs). The key is the endpoint id; for ssh endpoints it is matched with `host`,
+  // an alias from your OpenSSH configuration.
   "version": 1,
   "endpoints": {
+    // Codex over ssh.
     "devbox": {
-      "type": "ssh",
+      "provider": "codex",
+      "transport": "ssh",
+      "host": "devbox",
+      "projects_root": "~/qiyan-projects"
+    },
+
+    // Claude on this machine. `command` is the Claude CLI the Agent SDK drives.
+    "claude-local": {
+      "provider": "claude",
+      "transport": "local",
+      "command": "claude",
+      "projects_root": "~/qiyan-projects"
+    },
+
+    // Cursor on this machine, driven through `cursor-agent acp`.
+    //
+    // One prerequisite, and it is the CLI's own: `cursor-agent login`. QiYan holds no Cursor
+    // credential of its own and mints no API key — if `cursor-agent` works for you here, this
+    // endpoint works.
+    //
+    // `model` is OPTIONAL: ACP reports your account's catalogue and picks a default, so an
+    // endpoint without one is configured correctly rather than broken. Name one and it is
+    // applied to every session this endpoint opens, and it can still be changed per session
+    // afterwards. `mode` is Cursor's own: agent (default), plan, or ask.
+    //
+    // Local only — a remote Cursor endpoint would need a supervised runtime on the far machine,
+    // which does not exist yet.
+    "cursor-local": {
+      "provider": "cursor",
+      "transport": "local",
+      "model": "composer-1",
       "projects_root": "~/qiyan-projects"
     }
   }

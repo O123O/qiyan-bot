@@ -96,3 +96,41 @@ test("release-ledger migration backfills historical optional uncertainty without
   assert.equal(migrated.prepare("SELECT ref_count FROM attachments WHERE id = 'attachment'").get()!.ref_count, 1);
   migrated.close();
 });
+
+// A swap retires ONE adapter, so the rescue is scoped to one adapter: another adapter's
+// `dispatched` rows are sends that are still perfectly in flight.
+test("recoverAfterSwap rescues only the retiring adapter's stranded rows", () => {
+  const store = new DeliveryStore(createTestDatabase());
+  const telegram = { adapterId: "telegram", conversationKey: "owner", destination: { chatId: "owner" } };
+  const slack = { adapterId: "slack", conversationKey: "c1", destination: { channel: "C1" } };
+  store.prepare({ id: "t1", kind: "chat", binding: telegram, body: "one", mandatory: true });
+  store.prepare({ id: "t2", kind: "chat", binding: telegram, body: "two", mandatory: true });
+  store.prepare({ id: "s1", kind: "chat", binding: slack, body: "three", mandatory: true });
+  store.markDispatched("t1");
+  store.markDispatched("s1");
+
+  assert.equal(store.dispatchedCount("telegram"), 1);
+  const recovered = store.recoverAfterSwap("telegram");
+
+  assert.deepEqual(recovered.map((row) => row.id), ["t1"]);
+  assert.equal(store.get("t1")?.state, "uncertain", "reconcilable by the new plugin");
+  assert.equal(store.get("t2")?.state, "prepared", "never dispatched, so never stranded");
+  assert.equal(store.get("s1")?.state, "dispatched", "another adapter's send is still in flight");
+  assert.equal(store.dispatchedCount("telegram"), 0);
+});
+
+// `uncertain` is the only state the worker will look at again without a restart, so the rescued
+// row has to come back through listReady.
+test("a rescued row is ready again for the plugin that replaced the old one", () => {
+  const store = new DeliveryStore(createTestDatabase());
+  store.prepare({
+    id: "t1", kind: "chat", mandatory: true, body: "one",
+    binding: { adapterId: "telegram", conversationKey: "owner", destination: { chatId: "owner" } },
+  });
+  store.markDispatched("t1");
+  assert.equal(store.listReady().some((row) => row.id === "t1"), false, "invisible while dispatched");
+
+  store.recoverAfterSwap("telegram");
+
+  assert.equal(store.listReady().some((row) => row.id === "t1"), true);
+});

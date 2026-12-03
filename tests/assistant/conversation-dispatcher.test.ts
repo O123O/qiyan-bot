@@ -541,9 +541,25 @@ test("startup recovery retries a terminal attempt until authoritative history is
 
   await recoveredDispatcher.recover();
   await waitFor(() => recovered.length === 1);
-  assert.equal(recoveryRunner.historyReads, 3);
-  assert.equal(recovered[0]?.id, "terminal");
   await recoveredDispatcher.stop();
+
+  // The invariant is that recovery read PAST both obstacles -- a thread not yet loaded, then a
+  // transient failure -- and then delivered the terminal exactly once. The exact number of reads
+  // is not that invariant and never was.
+  //
+  // With `retryMs: 0` the recovery timer fires immediately, so a further read can begin between
+  // `waitFor` resolving and `stop()` taking effect; `stop()` cancels the timer but cannot unmake
+  // a read already in flight. Asserting `=== 3` made a benign extra poll a failure, at a rate of
+  // about one run in twenty under `--test-concurrency=8` and never once in 40 isolated runs --
+  // which is why it read as noise rather than as a test that was wrong. An earlier fix moved
+  // `stop()` before the assertion; that narrowed the window without closing it, because the race
+  // is the in-flight read, not the ordering of the two statements.
+  assert.ok(recoveryRunner.historyReads >= 3,
+    `recovery must read past notLoaded and a transient failure (read ${recoveryRunner.historyReads} times)`);
+  // Exactly once is the half that must stay exact: a terminal delivered twice is a duplicate
+  // answer to the owner, which is the failure this project cares most about.
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0]?.id, "terminal");
 });
 
 test("native recovery preserves its exact failure until authoritative evidence replaces it", async () => {

@@ -1,0 +1,545 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { AppError } from "../../src/core/errors.ts";
+import { turnNoLongerSteerable } from "../../src/app-server/pool.ts";
+import { CursorRuntime, type CursorPluginClient } from "../../src/endpoints/cursor-runtime.ts";
+import type { CursorSessionEvent } from "../../src/cursor-host/session.ts";
+
+const DIGEST = `sha256:${"d".repeat(64)}`;
+
+class FakePlugin implements CursorPluginClient {
+  readonly calls: Array<{ method: string; params: readonly unknown[] }> = [];
+  running = false;
+  models: Array<{ id: string; displayName?: string }> = [{ id: "composer-2.5" }];
+  steerOutcome: { outcome: "delivered" | "queued" | "resend"; followUpTurnId?: string } = { outcome: "delivered" };
+  acceptSend = true;
+  sendError: Error | undefined;
+  // What the SDK's local store holds. `undefined` stands for a host built without one, which
+  // is the only case the runtime is allowed to answer from its in-memory record.
+  historyTurns: unknown[] | undefined;
+  historyError: Error | undefined;
+  agentPage: { items: unknown[]; nextCursor?: string } = { items: [] };
+  private agents = 0;
+
+  constructor(private readonly emit: (event: CursorSessionEvent) => void) {}
+
+  async start(): Promise<{ contentDigest: string }> { this.running = true; return { contentDigest: DIGEST }; }
+  async stop(): Promise<void> { this.running = false; }
+
+  async request<T>(method: string, params: readonly unknown[] = []): Promise<T> {
+    this.calls.push({ method, params });
+    switch (method) {
+      case "open": return undefined as T;
+      case "agentId": { this.agents += 1; return `agent-${this.agents}` as unknown as T; }
+      case "send": {
+        if (this.sendError) throw this.sendError;
+        return this.acceptSend as unknown as T;
+      }
+      case "history": {
+        if (this.historyError) throw this.historyError;
+        if (!this.historyTurns) {
+          throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
+        }
+        return this.historyTurns as T;
+      }
+      case "models": return this.models as unknown as T;
+      case "agents": return this.agentPage as unknown as T;
+      case "steer": return this.steerOutcome as unknown as T;
+      case "interrupt": return undefined as T;
+      case "close": return undefined as T;
+      case "quiesce": return { empty: true, sessions: [] } as T;
+      default: return undefined as T;
+    }
+  }
+
+  // Lets a test play the plugin's side of a turn.
+  say(sessionId: string, text: string): void {
+    this.emit({ type: "content/assistant", sessionId, at: 0, message: { content: text } });
+  }
+  finish(sessionId: string, uuid: string, status: "completed" | "failed" | "interrupted" = "completed"): void {
+    this.emit({ type: "turn/completed", sessionId, at: 0, uuid, status });
+  }
+  emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
+}
+
+async function runtime(): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
+  const notes: Array<{ method: string; params: any }> = [];
+  let plugin!: FakePlugin;
+  const endpoint = new CursorRuntime({
+    id: "cursor-local",
+    model: "composer-1",
+    createPlugin: (handlers) => { plugin = new FakePlugin(handlers.onEvent); return plugin; },
+  });
+  endpoint.onNotification((method, params) => notes.push({ method, params }));
+  await endpoint.start();
+  return { endpoint, plugin, notes };
+}
+
+function sessionIdOf(plugin: FakePlugin): string {
+  const open = plugin.calls.find((call) => call.method === "open");
+  return (open?.params[0] as { sessionId: string }).sessionId;
+}
+
+// The thread id IS the Cursor agent id, so the durable identity is Cursor's own and QiYan stores
+// no mapping that could drift from it.
+test("starting a thread creates an agent and uses its id as the thread id", async () => {
+  const { endpoint, plugin } = await runtime();
+
+  const started = await endpoint.request<{ thread: { id: string; cwd: string } }>("thread/start", { cwd: "/work/repo" });
+
+  assert.equal(started.thread.id, "agent-1");
+  assert.equal(started.thread.cwd, "/work/repo");
+  const open = plugin.calls.find((call) => call.method === "open")!;
+  assert.deepEqual(open.params[0], { sessionId: sessionIdOf(plugin), cwd: "/work/repo", model: "composer-1" });
+});
+
+test("resuming reopens the same agent rather than creating a second one", async () => {
+  const { endpoint, plugin } = await runtime();
+
+  await endpoint.request("thread/resume", { threadId: "agent-existing", cwd: "/work/repo" });
+
+  const open = plugin.calls.find((call) => call.method === "open")!;
+  assert.equal((open.params[0] as { agentId?: string }).agentId, "agent-existing");
+  assert.equal(plugin.calls.some((call) => call.method === "agentId"), false, "nothing new was created to ask the id of");
+});
+
+test("a turn is announced, streamed and settled with the caller's own id", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+
+  const turn = await endpoint.request<{ turn: { id: string } }>("turn/start", {
+    threadId, clientUserMessageId: "ctx:call", input: [{ text: "hello" }],
+  });
+  assert.equal(turn.turn.id, "ctx:call", "the caller's id, so correlation is exact rather than inferred");
+  assert.deepEqual(notes.at(-1), { method: "turn/started", params: { threadId, turn: { id: "ctx:call", status: "inProgress" } } });
+
+  plugin.say(session, "the answer is 42");
+  plugin.finish(session, "ctx:call", "completed");
+
+  const completed = notes.find((note) => note.method === "turn/completed")!;
+  assert.equal(completed.params.turn.id, "ctx:call");
+  assert.equal(completed.params.turn.status, "completed");
+  assert.deepEqual(completed.params.turn.items.map((item: any) => [item.text, item.phase]),
+    [["the answer is 42", "final_answer"]]);
+  assert.equal(notes.at(-1)?.method, "thread/status/changed");
+});
+
+// The SDK runs one turn per agent. A queue here would be QiYan's own invention, and one the
+// dispatcher could not observe.
+test("a second turn on a busy thread is refused rather than queued", async () => {
+  const { endpoint } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
+
+  await assert.rejects(() => endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t2", input: [{ text: "b" }],
+  }), (error: AppError) => {
+    assert.equal(error.code, "SESSION_BUSY");
+    return true;
+  });
+});
+
+// revert_to_followup means the text did NOT reach the running turn. OPERATION_CONFLICT is the
+// code the pool reads as "no longer steerable", which makes the caller send it as its own turn —
+// exactly what the SDK means. Reporting it as delivered would drop the user's message.
+test("a steer the run refused is reported as not steerable, not as delivered", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
+
+  assert.deepEqual(
+    await endpoint.request("turn/steer", { threadId: started.thread.id, input: [{ text: "also check tests" }] }),
+    { turnId: "t1" },
+  );
+
+  // The SDK states that ownership stays with the caller here, so the text MUST be re-sent — an
+  // earlier reading of this as "the SDK will deliver it" would have dropped the steer entirely.
+  plugin.steerOutcome = { outcome: "resend" };
+  await assert.rejects(() => endpoint.request("turn/steer", {
+    threadId: started.thread.id, input: [{ text: "late thought" }],
+  }), (error: AppError) => {
+    assert.equal(error.code, "OPERATION_CONFLICT");
+    assert.equal(turnNoLongerSteerable(error), true, "so the dispatcher sends it as its own turn");
+    return true;
+  });
+});
+
+// A frame we failed to understand must not be turned into a terminal the owner acts on.
+test("an unrecognised turn status is dropped, never collapsed into interrupted", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
+
+  plugin.finish(session, "t1", "something-new" as never);
+
+  assert.equal(notes.some((note) => note.method === "turn/completed"), false);
+  plugin.finish(session, "t1", "completed");
+  assert.equal(notes.find((note) => note.method === "turn/completed")?.params.turn.status, "completed");
+});
+
+test("a frame that is not a session event is ignored", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  await endpoint.request("thread/start", { cwd: "/w" });
+  const before = notes.length;
+
+  plugin.emitRaw({ type: "not-a-thing", sessionId: sessionIdOf(plugin) });
+  plugin.emitRaw({ type: "turn/completed" });
+
+  assert.equal(notes.length, before);
+});
+
+test("steering a turn that has already finished is refused by name", async () => {
+  const { endpoint } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+
+  await assert.rejects(() => endpoint.request("turn/steer", {
+    threadId: started.thread.id, input: [{ text: "anything" }],
+  }), (error: AppError) => {
+    assert.equal(error.code, "SESSION_IDLE");
+    return true;
+  });
+});
+
+// A caller waiting on a turn would otherwise wait out a request timeout to learn what the
+// process exit already said.
+test("a plugin that dies settles every turn it was running", async () => {
+  const notes: Array<{ method: string; params: any }> = [];
+  let plugin!: FakePlugin;
+  let exit!: (reason: string) => void;
+  const endpoint = new CursorRuntime({
+    id: "cursor-local",
+    model: "composer-1",
+    createPlugin: (handlers) => { exit = handlers.onExit; plugin = new FakePlugin(handlers.onEvent); return plugin; },
+  });
+  const losses: string[] = [];
+  endpoint.onUnavailable((kind) => losses.push(kind));
+  endpoint.onNotification((method, params) => notes.push({ method, params }));
+  await endpoint.start();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
+
+  exit("exit_1");
+
+  assert.deepEqual(losses, ["runtime-lost"]);
+  assert.equal(endpoint.lossReason, "exit_1", "the reason stays answerable");
+  const completed = notes.find((note) => note.method === "turn/completed")!;
+  assert.equal(completed.params.turn.status, "interrupted");
+  assert.equal(endpoint.state, "unavailable");
+});
+
+test("closing the endpoint settles turns as interrupted rather than leaving them unanswered", async () => {
+  const { endpoint, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
+
+  await endpoint.closeConnection();
+
+  assert.equal(notes.find((note) => note.method === "turn/completed")?.params.turn.status, "interrupted");
+});
+
+// A retry of a send the plugin is still holding must not be counted as a second turn.
+test("a send the plugin already accepted is not started twice", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.acceptSend = false;
+
+  const turn = await endpoint.request<{ turn: { id: string } }>("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }],
+  });
+
+  assert.equal(turn.turn.id, "t1");
+  assert.equal(notes.some((note) => note.method === "turn/started"), false);
+});
+
+test("a send that fails leaves the thread able to take the next one", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.sendError = new Error("transport died");
+
+  await assert.rejects(() => endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }],
+  }), /transport died/u);
+
+  plugin.sendError = undefined;
+  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t2", input: [{ text: "b" }] });
+});
+
+test("a thread this process never opened must be resumed, not silently created", async () => {
+  const { endpoint } = await runtime();
+
+  await assert.rejects(() => endpoint.request("thread/read", { threadId: "agent-unknown" }), (error: AppError) => {
+    assert.equal(error.code, "THREAD_NOT_FOUND");
+    return true;
+  });
+});
+
+// History belongs to the plugin and is not served yet. Named, so nothing reads an empty answer
+// as "this thread has no history".
+test("the capabilities this provider lacks are refused by name", async () => {
+  const { endpoint } = await runtime();
+
+  // `thread/archive` used to be here. It is implemented now, so listing it would assert the
+  // opposite of the truth; what still refuses are the capabilities Cursor genuinely lacks a
+  // client entry point for.
+  for (const method of ["thread/goal/get", "thread/goal/set", "thread/tasks/stop", "thread/name/set"]) {
+    await assert.rejects(() => endpoint.request(method, { threadId: "agent-1" }), (error: AppError) => {
+      assert.equal(error.code, "UNSUPPORTED_CAPABILITY");
+      assert.match(error.message, new RegExp(method.replace("/", "\\/"), "u"));
+      return true;
+    });
+  }
+});
+
+// The ACCOUNT's catalogue, asked of Cursor. Answering with the endpoint's own configured model
+// made every configuration self-consistent: an invented id read back as "the one model this
+// endpoint has", and was refused only later, by a real turn, at a layer that reported the
+// failure as a thread that was never created.
+test("the endpoint reports the account's model catalogue, not its own configuration", async () => {
+  const { endpoint, plugin } = await runtime();
+  plugin.models = [{ id: "composer-2.5" }, { id: "grok-4.7", displayName: "Grok" }];
+
+  assert.deepEqual(await endpoint.request("model/list", {}), {
+    data: [{ id: "composer-2.5" }, { id: "grok-4.7", displayName: "Grok" }],
+    nextCursor: null,
+  });
+  assert.deepEqual(await endpoint.request("thread/list", {}), { data: [], nextCursor: null });
+});
+
+test("quiesce answers from the plugin, and reports empty once it is gone", async () => {
+  const { endpoint } = await runtime();
+
+  assert.deepEqual(await endpoint.quiesce(), { empty: true, sessions: [] });
+  await endpoint.closeConnection();
+  assert.deepEqual(await endpoint.quiesce(), { empty: true, sessions: [] });
+});
+
+test("requests before the endpoint is ready are refused", async () => {
+  const endpoint = new CursorRuntime({
+    id: "cursor-local", model: "composer-1",
+    createPlugin: (handlers) => new FakePlugin(handlers.onEvent),
+  });
+
+  await assert.rejects(() => endpoint.request("thread/start", { cwd: "/w" }), (error: AppError) => {
+    assert.equal(error.code, "ENDPOINT_UNAVAILABLE");
+    return true;
+  });
+});
+
+// Accepting a setting that can never be applied is the "looks like it worked" failure this
+// project refuses: the owner is told the next turn will use a model it will not use.
+// `send({ model })` is a documented SDK option and the agent keeps the new selection, so a
+// per-turn model is APPLIED rather than refused. The previous version refused it, which was a
+// limitation of this file and not of Cursor.
+test("a per-turn model and a reasoning effort both reach the host", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+
+  await endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }], model: "composer-2",
+  });
+  assert.deepEqual(plugin.calls.find((call) => call.method === "send")!.params[3], { model: "composer-2" });
+
+  plugin.finish(sessionIdOf(plugin), "t1");
+
+  // Effort used to be refused here, on the strength of one spelling of it in a model id. It is
+  // settable through `ModelSelection.params`, and WHICH parameter carries it differs per model,
+  // so the runtime forwards the owner's word and the host resolves it against the catalogue.
+  await endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t2", input: [{ text: "b" }], effort: "high",
+  });
+  assert.deepEqual(plugin.calls.filter((call) => call.method === "send").at(-1)!.params[3], { effort: "high" });
+});
+
+
+// Found by the deployment test on the other transport, and this runtime had the same defect:
+// `thread/start` always carries a creation nonce and `requireFreshThread` rejects a thread that
+// does not echo it, so a runtime that ignored it could not create a session at all.
+test("a thread echoes the creation nonce it was started with", async () => {
+  const { endpoint } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string; threadSource: string | null } }>(
+    "thread/start", { cwd: "/w", ephemeral: false, threadSource: "operation-42" },
+  );
+  assert.equal(started.thread.threadSource, "operation-42");
+  const read = await endpoint.request<{ thread: { threadSource: string | null } }>(
+    "thread/read", { threadId: started.thread.id },
+  );
+  assert.equal(read.thread.threadSource, "operation-42");
+});
+
+// An attachment reaches the agent as an image, not as the empty string. The previous version
+// joined every non-text item away, so a photo vanished while the turn still looked healthy.
+test("an attachment is carried as an image, and an item with no representation is refused", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+
+  await endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t1",
+    input: [{ type: "text", text: "look" }, { type: "localImage", path: "/tmp/shot.png" }],
+  });
+  const sent = plugin.calls.find((call) => call.method === "send")!;
+  assert.equal(sent.params[2], "look");
+  assert.deepEqual(sent.params[3], { images: [{ path: "/tmp/shot.png" }] });
+
+  await assert.rejects(() => endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t2", input: [{ type: "audio", data: "x" }],
+  }), (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY");
+});
+
+// The store is authoritative: it is what survives this process. A host without one falls back
+// to the in-memory record, and that fallback is the ONLY case where memory answers.
+test("history comes from the sdk's own store when there is one", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.historyTurns = [{
+    id: "run-1", status: "completed",
+    items: [
+      { type: "userMessage", id: "run-1:request", text: "from the store", phase: "request", content: [{ type: "text", text: "from the store" }] },
+      { type: "agentMessage", id: "run-1:0", text: "stored answer", phase: "final_answer" },
+    ],
+  }];
+  const page = await endpoint.request<{ data: Array<{ id: string; items: Array<{ text: string }> }> }>(
+    "thread/turns/list", { threadId: started.thread.id },
+  );
+  assert.deepEqual(page.data.map((turn) => turn.id), ["run-1"]);
+  assert.deepEqual(page.data[0]!.items.map((item) => item.text), ["from the store", "stored answer"]);
+});
+
+// A store that EXISTS and cannot be read is reported. "This worker has said nothing" and "QiYan
+// could not find out" are different answers, and answering from memory would state the first
+// when only the second is true.
+test("an unreadable history store is reported, not replaced with the in-memory record", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.historyError = new AppError("OPERATION_FAILED", "cursor history is unreadable for agent-1");
+  await assert.rejects(
+    () => endpoint.request("thread/turns/list", { threadId: started.thread.id }),
+    (error: AppError) => error.code === "OPERATION_FAILED",
+  );
+});
+
+// The store is the ONLY source of a thread's transcript. A host without one refuses by name
+// rather than serving whatever this process happens to remember: a second, in-process source
+// existed here once, keyed turns by the clientUserMessageId while the store keys them by run id,
+// and a page walk that crossed between the two produced an unresolvable cursor reported as an
+// unknown cursor -- naming the wrong cause entirely.
+test("a thread with no readable store refuses, rather than answering from memory", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ type: "text", text: "what is it" }],
+  });
+  const sessionId = (plugin.calls.find((call) => call.method === "open")!.params[0] as { sessionId: string }).sessionId;
+  plugin.say(sessionId, "forty-two");
+  plugin.finish(sessionId, "t1");
+  await new Promise((resolve) => setImmediate(resolve));
+
+  plugin.historyError = new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
+  await assert.rejects(
+    () => endpoint.request("thread/turns/list", { threadId: started.thread.id }),
+    (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY",
+    "a missing store must surface, not fall back to an in-process transcript",
+  );
+});
+
+// One store read serves a whole page walk: the reader pages with an RPC between pages, and
+// re-reading cost (pages x runs) sqlite round trips on storage this project has already had the
+// web UI stalled by. A turn starting or settling bumps the generation the cache is keyed on, so
+// a stale page is impossible by construction rather than by expiry.
+test("a page walk reads the store once, and a new turn invalidates it", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  plugin.historyTurns = Array.from({ length: 20 }, (_value, index) => ({
+    id: `run-${index}`, status: "completed",
+    items: [{ type: "agentMessage", id: `run-${index}:0`, text: `answer ${index}`, phase: "final_answer" }],
+  }));
+  const reads = () => plugin.calls.filter((call) => call.method === "history").length;
+
+  const first = await endpoint.request<{ nextCursor: string | null }>(
+    "thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 1);
+  await endpoint.request("thread/turns/list", { threadId, limit: 12, sortDirection: "desc", cursor: first.nextCursor });
+  assert.equal(reads(), 1, "the second page of one walk must not re-read the store");
+
+  await endpoint.request("turn/start", {
+    threadId, clientUserMessageId: "t1", input: [{ type: "text", text: "and now" }],
+  });
+  await endpoint.request("thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 2, "a turn starting must invalidate the cached transcript");
+});
+
+// A queued steer transfers ownership to a SEPARATE follow-up run. The id QiYan returns is
+// written into `assistantDelegatedTurns` and `managedEpochs`, so reporting the running turn --
+// or a null -- means a durable row keyed on something that is not the turn the owner's text
+// runs as.
+test("a queued steer reports the follow-up it will run as", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ type: "text", text: "go" }],
+  });
+
+  plugin.steerOutcome = { outcome: "queued", followUpTurnId: "run-followup" };
+  const steered = await endpoint.request<{ turnId: string }>("turn/steer", {
+    threadId: started.thread.id, input: [{ type: "text", text: "and also" }],
+  });
+  assert.equal(steered.turnId, "run-followup", "the follow-up's own id, not the running turn's");
+});
+
+// When Cursor does not name the follow-up, QiYan cannot say which turn the text becomes. That
+// is an uncertain send, not a success carrying a field that is not true. OPERATION_UNCERTAIN is
+// deliberately not proven-no-effect, so attachment holds stay retained: the text IS going to run.
+test("a queued steer Cursor did not name is uncertain, not a success with no turn", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", {
+    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ type: "text", text: "go" }],
+  });
+
+  plugin.steerOutcome = { outcome: "queued" };
+  await assert.rejects(
+    () => endpoint.request("turn/steer", {
+      threadId: started.thread.id, input: [{ type: "text", text: "and also" }],
+    }),
+    (error: AppError) => error.code === "OPERATION_UNCERTAIN" && /cannot correlate/u.test(error.message),
+  );
+});
+
+// Listing and archiving are store operations on agents, not on live sessions, so neither needs
+// one open. The list is mapped into the thread shape adoption reads -- `status.type` in
+// particular, which adoption dereferences before it resumes anything.
+test("the cursor endpoint lists the agents this machine holds, and archives one", async () => {
+  const { endpoint, plugin } = await runtime();
+  plugin.agentPage = {
+    items: [
+      { agentId: "a-1", cwd: "/repo", summary: "first", lastModified: 20, archived: false },
+      { agentId: "a-2", cwd: "/repo", name: "named", createdAt: 10, archived: false },
+    ],
+    nextCursor: "page-2",
+  };
+
+  const page = await endpoint.request<{ data: Array<Record<string, unknown>>; nextCursor: string | null }>(
+    "thread/list", { cwd: "/repo", archived: false, limit: 50 },
+  );
+
+  assert.equal(page.nextCursor, "page-2");
+  assert.deepEqual(page.data[0], {
+    id: "a-1", cwd: "/repo", updatedAt: 20, preview: "first", status: { type: "idle" }, turns: [],
+  });
+  // `createdAt` stands in when a row has never been modified, and `name` when it has no summary:
+  // an adoption row with updatedAt 0 and an empty preview sorts as the oldest thread on the
+  // machine, which is a claim about order the SDK never made.
+  assert.equal(page.data[1]?.updatedAt, 10);
+  assert.equal(page.data[1]?.preview, "named");
+  assert.deepEqual(plugin.calls.at(-1), {
+    method: "agents", params: [{ cwd: "/repo", archived: false, limit: 50 }],
+  });
+
+  await endpoint.request("thread/archive", { threadId: "a-1", cwd: "/repo" });
+  assert.deepEqual(plugin.calls.at(-1), { method: "setArchived", params: ["a-1", true, "/repo"] });
+  await endpoint.request("thread/unarchive", { threadId: "a-1", cwd: "/repo" });
+  assert.deepEqual(plugin.calls.at(-1), { method: "setArchived", params: ["a-1", false, "/repo"] });
+});

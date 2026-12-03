@@ -37,7 +37,10 @@ async function assertProcessStopped(pid: number, startTime: string): Promise<voi
     let statLine: string;
     try { statLine = await readFile(`/proc/${pid}/stat`, "utf8"); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      // ESRCH as well as ENOENT: a process that exits DURING the read answers ESRCH rather than
+      // ENOENT, and both mean the one thing this function is asserting — it is gone.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ESRCH") return;
       throw error;
     }
     const fields = statLine.slice(statLine.lastIndexOf(") ") + 2).split(" ");

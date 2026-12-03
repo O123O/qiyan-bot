@@ -119,6 +119,10 @@ import { WeixinDeliveryAdapter } from "./chat-apps/weixin/delivery-adapter.ts";
 import { authorizationIncident, WeixinChatAdapter } from "./chat-apps/weixin/chat-adapter.ts";
 import { WeixinIncidentRouter } from "./chat-apps/weixin/incident-router.ts";
 import { EndpointCatalog } from "./endpoints/catalog.ts";
+import { ProviderRegistry } from "./endpoints/provider-registry.ts";
+import { CursorRuntime } from "./endpoints/cursor-runtime.ts";
+import type { CursorSessionEvent } from "./cursor-host/session.ts";
+import { PluginProcess } from "./plugins/process-host.ts";
 import { EndpointBindingStore } from "./endpoints/binding-store.ts";
 import { EndpointManager, type EndpointLifecycleObservation, type EndpointLifecycleOutcome, type EndpointRecoveryPause } from "./endpoints/manager.ts";
 import { SshGenerationPlanner, buildSshStreamArgs, type SshConnectionPlan } from "./endpoints/ssh-config.ts";
@@ -172,6 +176,57 @@ function runMonitorCheck(command: string, timeoutMs = 20_000): Promise<boolean> 
 const assistantAssetRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/assistant");
 const remoteAssetRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/remote");
 const webuiStaticRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/webui");
+// Local, not under assets/remote/: the Cursor plugin runs beside QiYan and is never installed
+// over ssh.
+const cursorHostAsset = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/qiyan-cursor-host.mjs");
+
+// Where the plugin finds @cursor/sdk. The bundle lives outside any node_modules tree, so a bare
+// specifier cannot resolve there and NODE_PATH does not apply to ESM — the path is resolved here
+// and passed down, exactly as the ssh helper does for the Claude SDK.
+function cursorSdkPath(env: NodeJS.ProcessEnv): string {
+  const explicit = env.CURSOR_SDK_PATH;
+  if (explicit) return explicit;
+  // The bare specifier, which resolves ONLY when QiYan runs from source with the SDK installed
+  // in this tree — it cannot reach a global install from the bundle, for the reason above. It is
+  // tried anyway because running from source is how this is developed; from the bundle it fails
+  // closed inside the plugin with a message naming CURSOR_SDK_PATH.
+  return "@cursor/sdk";
+}
+
+// What the Cursor plugin inherits. An allowlist rather than a few hard-coded keys, because the
+// absences that hurt are the ones that turn a configured machine into a confusing failure:
+// without the proxy and CA variables, a corporate network produces hangs and
+// UNABLE_TO_VERIFY_LEAF_SIGNATURE from a process the operator never configured, while every
+// other tool on the machine works — and reads as "Cursor is down".
+const CURSOR_PLUGIN_ENV_PASSTHROUGH = [
+  // The minted API key lives under HOME; PATH is what any spawned node process needs.
+  "HOME", "PATH",
+  // Set by `qiyan-bot cursor-login` callers who keep the key in the environment instead.
+  "CURSOR_API_KEY",
+  // Outbound HTTPS to Cursor, on networks that require a proxy to reach it at all.
+  "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
+  // TLS-inspecting proxies, where the system trust store is not enough.
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
+  // Node falls back to /tmp when unset, which on a host with a deliberate scratch TMPDIR writes
+  // somewhere the rest of the system does not expect, or somewhere full.
+  "TMPDIR",
+  // If the credential is stored under XDG rather than directly beneath HOME, HOME alone does not
+  // find it and the failure reads as "not logged in" when the login exists.
+  "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+] as const;
+
+function cursorPluginEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const passed: Record<string, string> = {};
+  for (const name of CURSOR_PLUGIN_ENV_PASSTHROUGH) {
+    const value = env[name];
+    if (value !== undefined) passed[name] = value;
+  }
+  // Always present, even when the parent has none: a node process with no HOME behaves in ways
+  // that are hard to attribute to a missing variable.
+  passed.HOME ??= "";
+  passed.PATH ??= "";
+  return passed;
+}
 const fullAccessWarning = "QiYan assistant is running non-interactively with full filesystem access and approvals disabled.";
 const assistantMappingId = "assistant";
 // How many consecutive failed recovery attempts retire an endpoint-lifecycle operation. It is a
@@ -911,7 +966,7 @@ export function selectRecoveredSendTurn<T extends {
 }>(
   turns: readonly T[],
   clientId: string,
-  options: { provider: string },
+  options: { turnIdIsClientMessageId: boolean },
 ): T | undefined {
   const correlated = turns.find((candidate) => candidate.items.some(
     (item) => item.type === "userMessage" && item.clientId === clientId,
@@ -920,7 +975,7 @@ export function selectRecoveredSendTurn<T extends {
   // A Claude turn's id IS the clientUserMessageId QiYan handed the SDK, which the SDK
   // writes as the transcript user row's uuid — so the send is correlated exactly, not
   // inferred from "the baseline was durable and exactly one turn was appended".
-  return options.provider === "claude" ? turns.find((candidate) => candidate.id === clientId) : undefined;
+  return options.turnIdIsClientMessageId ? turns.find((candidate) => candidate.id === clientId) : undefined;
 }
 
 export function recoverableOperationEndpointReferences(
@@ -2797,7 +2852,16 @@ export async function buildProductionApp(
       holdAssistantScheduler?: boolean;
       onManagerToolsBuilt?(
         tools: Readonly<Record<AssistantToolName, ToolHandler>>,
-        activity: { registerTool(attemptId: string): number; finishTool(attemptId: string): void },
+        activity: {
+          registerTool(attemptId: string): number;
+          finishTool(attemptId: string): void;
+          // Which attempt this PROCESS considers current. An acceptance harness writes its
+          // attempt rows directly, and the runtime keeps that choice in memory rather than
+          // reading it back from the database on every call — so without this a harness-made
+          // attempt is rejected as "not active in this process", which is the fence working
+          // correctly rather than a bug to route around.
+          activateAttempt(attemptId: string): void;
+        },
       ): void;
       onWebUiStarted?(url: string): void;
       onOperationRecoveryReady?(hooks: {
@@ -2837,6 +2901,7 @@ export async function buildProductionApp(
   let dashboardStore!: SessionDashboardStore;
   let dashboard!: SessionDashboard;
   let localClaudeEndpointId: string | undefined; // the local Claude endpoint id, if configured (for web file-browse locality)
+  let localCursorEndpointId: string | undefined; // the cursor endpoint id, if configured
   let webSshRuntimeRoot: string | undefined; // the ssh ControlMaster runtime root (for the web UI's remote file reads)
   let observations!: SessionObservationProcessor;
   let attachments!: AttachmentStore;
@@ -2853,10 +2918,23 @@ export async function buildProductionApp(
   let endpoint!: ManagedAppServerEndpoint;
   let assistantEndpoint!: ManagedAppServerEndpoint;
   let claudeEndpoint: ClaudeCodeRuntime | undefined;
+  let cursorEndpoint: CursorRuntime | undefined;
   let scheduling: SchedulingService | undefined;
   let workerMemoryWatch: WorkerMemoryWatch | undefined;
   let claudeArchives: ClaudeArchiveStore | undefined;
   let endpointCatalog!: EndpointCatalog;
+  // The provider (runtime kind) of an endpoint, asked as capability questions rather than as
+  // `=== "claude"`. Fixed at definition time: the built-in `local`/`assistant-local` endpoints are
+  // Codex; every other endpoint (local Claude and all remotes) is a catalog entry whose
+  // `provider` field is authoritative. Before the catalog is open nothing resolves — an endpoint
+  // that cannot be named is unavailable, not a guessed default, so a vanished or not-yet-loaded
+  // endpoint can never be acted on with another provider's protocol.
+  const providerRegistry = new ProviderRegistry((endpointId) => {
+    const assistantEndpointId = (assistantEndpoint as ManagedAppServerEndpoint | undefined)?.id;
+    if (endpointId === "local" || (assistantEndpointId !== undefined && endpointId === assistantEndpointId)) return "codex";
+    const catalog = endpointCatalog as EndpointCatalog | undefined;
+    return catalog?.snapshot().endpoints[endpointId]?.provider;
+  });
   let endpointBindings!: EndpointBindingStore;
   let endpointManager!: EndpointManager;
   let pool!: AppServerPool;
@@ -3113,7 +3191,13 @@ export async function buildProductionApp(
     cursor: string | undefined,
     signal: AbortSignal,
   ) => {
-    if (sessionProvider(endpointId) === "claude") {
+    const historySource = providerRegistry.require(endpointId).capabilities.historySource;
+    // "plugin" and "ready-work" share this reader, which asks the ENDPOINT for `thread/turns/list`
+    // rather than reaching into a transcript behind it. That is not two providers sharing a
+    // convenience: a plugin-owned history is served BY the plugin over the same method, so the
+    // reader is the same and only the source of the answer differs. (Cursor fills it from the
+    // conversation `session/load` replays into the endpoint when a thread is resumed.)
+    if (historySource === "plugin" || historySource === "ready-work") {
       return readReadyWorkerTurns({
         withReadyWorkLease: (id, run) => endpointManager.withReadyWorkLease(id, run),
         request: (id, method, params, requestSignal, lease) => pool.request(id, method, params, requestSignal, lease),
@@ -3444,6 +3528,7 @@ export async function buildProductionApp(
         options.testing?.onManagerToolsBuilt?.(tools, {
           registerTool: (attemptId) => assistant.registerTool(attemptId),
           finishTool: (attemptId) => assistant.finishTool(attemptId),
+          activateAttempt: (attemptId) => { assistant.activateAttempt(attemptId); },
         });
         mcp = new LoopbackMcpServer(tools, assistant, {
           host: config.mcpHost,
@@ -3530,6 +3615,22 @@ export async function buildProductionApp(
         }
         const localClaudeDef = localClaudeDefs[0];
         localClaudeEndpointId = localClaudeDef?.id;
+        // Cursor is local-only (the catalog refuses any other transport), and singular for the
+        // same reason the local Claude endpoint is: the wiring below is scalar.
+        const localCursorDefs = endpointDefinitions.filter((definition) => definition.provider === "cursor");
+        if (localCursorDefs.length > 1) {
+          throw new AppError("CONFIGURATION_ERROR", `at most one cursor endpoint is allowed; found: ${localCursorDefs.map((definition) => definition.id).join(", ")}`);
+        }
+        const localCursorDef = localCursorDefs[0];
+        localCursorEndpointId = localCursorDef?.id;
+        const localCursorWorkspaces = localCursorDef
+          ? new ProjectWorkspacePolicy({
+            ...localWorkspacePolicyOptions,
+            defaultProjectsRoot: localCursorDef.projectsRoot.startsWith("~/")
+              ? resolve(localWorkspacePolicyOptions.userHome, localCursorDef.projectsRoot.slice(2))
+              : localCursorDef.projectsRoot,
+          })
+          : undefined;
         const localClaudeWorkspaces = localClaudeDef
           ? new ProjectWorkspacePolicy({
             ...localWorkspacePolicyOptions,
@@ -3714,6 +3815,37 @@ export async function buildProductionApp(
           },
           ...claudeRuntimeOptions(localClaudeDef.id),
         });
+        // The Cursor endpoint, if one is configured. Its turns run in a `cursor-agent acp` child
+        // of this process, so it is a builtin like the local Claude endpoint rather than
+        // something `createRemote` builds.
+        // The Cursor endpoint, if one is configured. Its turns run in a plugin process that is a
+        // child of this one, so it is a builtin like the local Claude endpoint rather than
+        // something `createRemote` builds.
+        cursorEndpoint = localCursorDef === undefined ? undefined : new CursorRuntime({
+          id: localCursorDef.id,
+          model: localCursorDef.model!,
+          createPlugin: (handlers) => new PluginProcess({
+            id: "cursor",
+            command: process.execPath,
+            args: [cursorHostAsset, "--sdk", cursorSdkPath(process.env), "--self", cursorHostAsset],
+            // The plugin inherits an explicit allowlist, not this process's whole environment.
+            env: cursorPluginEnv(process.env),
+            // Frames are forwarded, not vetted: `CursorRuntime.project` owns the event type and
+            // narrows on it. The sessionId check is belt and braces for the cast alone.
+            onEvent: (event) => {
+              if (typeof event.sessionId === "string") handlers.onEvent(event as unknown as CursorSessionEvent);
+            },
+            onExit: (reason) => { handlers.onExit(reason); },
+            onStderr: (line) => reportOperationalSafely(report, {
+              level: "warn", code: "cursor_plugin_stderr", component: "cursor_host", reason: line,
+            }),
+          }),
+        });
+        if (localCursorDef) providerRegistry.pin(localCursorDef.id, localCursorDef.provider);
+        // Built once at startup from its definition and never rebuilt (a local endpoint change
+        // requires a restart), so this is its activation — and the one activation path that does
+        // not pass through `createRemote`, since `prepareCandidate` returns builtins early.
+        if (localClaudeDef) providerRegistry.pin(localClaudeDef.id, localClaudeDef.provider);
         // The local worker's `monitor` check runs on this host.
         if (localClaudeDef) monitorCheckRunners.set(localClaudeDef.id, (command) => runMonitorCheck(command));
         if (localClaudeDef) {
@@ -3741,14 +3873,33 @@ export async function buildProductionApp(
         const sshSocketRedirects = new Set<string>();
         endpointManager = new EndpointManager({
           localEndpoint: endpoint,
-          ...(claudeEndpoint ? { builtinEndpoints: [claudeEndpoint] } : {}),
+          builtinEndpoints: [
+            ...(claudeEndpoint ? [claudeEndpoint] : []),
+            ...(cursorEndpoint ? [cursorEndpoint] : []),
+          ],
           catalog: endpointCatalog,
           createRemote: async (definition) => {
+            // Activation is the one moment an endpoint's provider is authoritative: the manager
+            // has just re-read the catalog for it. Pinning here is what keeps a later edit or
+            // removal of the entry from changing what this live endpoint is. Deliberately before
+            // the refusal below: the pin records what the catalog authoritatively said, and an
+            // entry rejected here is unusable either way until a corrected one re-pins.
+            providerRegistry.pin(definition.id, definition.provider);
             // Local endpoints are built at startup as builtins; only ssh endpoints reach here. A
             // transport:local entry added to endpoints.json after startup is not in the frozen
             // builtins map — reject it loudly rather than mis-run it as remote ssh (it has no host).
             if (definition.transport === "local") {
               throw new AppError("CONFIGURATION_ERROR", `local endpoint '${definition.id}' cannot be activated remotely; local endpoint changes require a restart`);
+            }
+            // Every provider this path can actually build, named. Without it a provider the
+            // catalog has learned to PARSE but this path cannot build falls through to the
+            // Codex branch below and is activated as a Codex app-server — installing the Codex
+            // runtime on the host and speaking the Codex protocol to it. That is the same
+            // "quietly routed into another provider's path" failure `historySource` was changed
+            // to prevent, on the one path where it costs a remote install rather than a read.
+            if (definition.provider !== "codex" && definition.provider !== "claude") {
+              throw new AppError("UNSUPPORTED_CAPABILITY",
+                `endpoint '${definition.id}' is provider '${definition.provider}', which has no remote runtime in this build`);
             }
             // host drives the ssh alias (ssh -G, ControlMaster path); id stays the identity/binding key.
             const generation = await planner.createGeneration(definition.id, definition.host!);
@@ -3886,7 +4037,11 @@ export async function buildProductionApp(
         }).restoreBeforeIngress();
         // Bind the shared locality predicate to this deployment's local Claude endpoint id,
         // then inject it into the workspace router and worker file bridge.
-        const isLocalEndpoint = (id: string): boolean => isLocalEndpointId(id, localClaudeDef?.id);
+        // The Cursor endpoint is local too: its plugin is a child of this process, so its files
+        // are THIS machine's. Without it the file bridge treated a Cursor worker as remote and
+        // tried to ship attachments over ssh to a host that does not exist.
+        const isLocalEndpoint = (id: string): boolean =>
+          isLocalEndpointId(id, localClaudeDef?.id) || (localCursorDef !== undefined && id === localCursorDef.id);
         // Reuse the ProjectWorkspacePolicy (and its SshHost + resolved-constant cache) while the
         // endpoint's remote context is unchanged. A new generation installs a fresh RemoteContext
         // (bindProjectEndpoint), so the `=== context` check rebuilds — never handing back a policy
@@ -3895,6 +4050,7 @@ export async function buildProductionApp(
         workspaceRouter = new WorkspaceRouter(async (id) => {
           if (id === "local") return localCodexWorkspaces;
           if (id === localClaudeDef?.id) return localClaudeWorkspaces!;
+          if (id === localCursorDef?.id) return localCursorWorkspaces!;
           await endpointManager.ensureReady(id);
           const context = remoteContexts.get(id);
           if (!context) throw new AppError("ENDPOINT_UNAVAILABLE", `SSH workspace host is unavailable: ${id}`);
@@ -3961,7 +4117,7 @@ export async function buildProductionApp(
             observeGoal(registered.nickname, currentGoal);
             if ((control.controlled || hasGoal) && !active) setGoalControlled(registered.nickname, false);
           },
-          sessionProvider,
+          (id: string) => providerRegistry.require(id).capabilities,
         );
         sessions = new SessionService(
           pool,
@@ -3973,13 +4129,14 @@ export async function buildProductionApp(
           workspaceRouter,
           threadGate,
           endpointManager,
-          (id: string) => sessionProvider(id) !== "claude",
+          (id: string) => providerRegistry.require(id).capabilities.settingsPersistNatively,
           (session, turnId) => {
             managedEpochs.recordFirstTurn(session.endpoint, session.thread_id, session.mapping_id, turnId);
           },
           (endpointId, threadId, mappingId) => mappingId === assistantMappingId
             ? assistantCurrentSettings
             : dashboardStore.facts({ endpointId, threadId }).currentSettings,
+          (id: string) => providerRegistry.require(id).capabilities.supportsGoals,
         );
         // An upstream failure that produced nothing is worth trying again; the worker used to be
         // finished for the day instead. Bounded, because a provider at capacity is not helped by
@@ -4032,7 +4189,12 @@ export async function buildProductionApp(
         });
         observations = new SessionObservationProcessor(dashboardStore, registry, sessionControls, {
           now: () => Date.now(),
-          readGoal: (endpointId, threadId) => pool.request(endpointId, "thread/goal/get", { threadId }),
+          // A provider with no goal surface is not asked; its refusal would be reported as an
+          // observation failure on every poll. `known: false` says QiYan has no reading, which
+          // is the truth: a goal its own model set is not visible to any client.
+          readGoal: (endpointId, threadId) => providerRegistry.require(endpointId).capabilities.supportsGoals
+            ? pool.request(endpointId, "thread/goal/get", { threadId })
+            : Promise.resolve({ goal: null, known: false }),
           onChanged: () => runBackground(() => renderDashboardSafely(), () => recordBackgroundFailure("dashboard rendering")),
           classifyFailure: (error) => error instanceof RpcRequestTimeoutError
             ? "retry"
@@ -4381,13 +4543,19 @@ export async function buildProductionApp(
         },
         readWorkerTurns,
         listOwnerConversation: (before, limit) => conversations.listOwnerConversation(before, limit),
-        provider: (id) => sessionProvider(id),
+        provider: (id) => providerRegistry.providerId(id),
         // Codex history is read from a rollout whose location the provider has to tell us. A
         // thread that resumes without one is only nominally available: its history cannot be
         // read, and in practice it is not working either. Claude reads its own transcript, so
         // it has no such dependency.
-        historyReadable: (endpointId, threadId) => sessionProvider(endpointId) !== "codex"
-          || codexRolloutLocations.get(endpointId, threadId) !== undefined,
+        // An endpoint that no longer resolves has no history to read either: there is nothing
+        // left to ask, and a cached rollout location is not evidence that there is.
+        historyReadable: (endpointId, threadId) => {
+          const capabilities = providerRegistry.describe(endpointId)?.capabilities;
+          if (!capabilities) return false;
+          return capabilities.historySource !== "rollout"
+            || codexRolloutLocations.get(endpointId, threadId) !== undefined;
+        },
         host: (id) => {
           if (isLocalEndpointId(id, localClaudeEndpointId)) return localHostName;
           return endpointCatalog.definitions().find((definition) => definition.id === id)?.host ?? id;
@@ -4480,7 +4648,7 @@ export async function buildProductionApp(
         return {
           ...snapshot,
           sessions: Object.fromEntries(Object.entries(snapshot.sessions).map(([nickname, session]) =>
-            [nickname, { ...session, provider: sessionProvider(session.endpoint) }])),
+            [nickname, { ...session, provider: providerRegistry.providerId(session.endpoint) }])),
         };
       },
       discover_sessions: async (args) => discovery.list({ endpointId: projectEndpoint(args.endpoint), ...(args.search ? { search: args.search } : {}), ...(args.cwd ? { cwd: args.cwd } : {}), ...(args.limit ? { limit: args.limit } : {}), ...(args.cursor ? { cursor: args.cursor } : {}) }),
@@ -4627,6 +4795,14 @@ export async function buildProductionApp(
         if (args.mode === "start") {
           context.checkpoint({ pendingSettings, ...(settingsObservationSequence === undefined ? {} : { settingsObservationSequence }) });
         }
+        // Asked before any attachment hold is retained. This throws for an endpoint that cannot
+        // be resolved, and a throw between the retain and the `try` below would leak the holds:
+        // the catch that releases them only covers `sessions.send` itself, and
+        // `isProvenSendNoEffect` does not count ENDPOINT_UNAVAILABLE — nor should it, since the
+        // same code can come from `pool.request` losing the transport AFTER the runtime accepted
+        // the turn, which proves nothing about dispatch. Releasing holds there would be a
+        // use-after-release traded for a leak.
+        const needsBaselineTurn = providerRegistry.require(worker.endpoint).capabilities.recoveryNeedsBaselineTurn;
         const resolvedAttachments: Array<{ contextId: string; attachmentId: FileHandleId }> = (args.attachment_ids as string[])
           .map((id) => attemptScope.resolveAttachment(context.attemptId, id));
         const holds = resolvedAttachments.map((attachment, index) => ({
@@ -4639,7 +4815,7 @@ export async function buildProductionApp(
           result = await sessions.send(args.nickname, args.content, {
             mode: args.mode,
             clientUserMessageId: `${context.effectiveSourceContextId}:${context.callId}`,
-            captureBaselineTurn: args.mode === "start" && sessionProvider(worker.endpoint) === "claude",
+            captureBaselineTurn: args.mode === "start" && needsBaselineTurn,
             prepareInput: async ({ session, projectRoot, lease }) => {
               if (!lease) throw new AppError("ENDPOINT_UNAVAILABLE", "worker endpoint lease is unavailable");
               const files = await Promise.all(resolvedAttachments.map((attachment) => workerFiles.toWorkerInput({
@@ -4673,6 +4849,16 @@ export async function buildProductionApp(
             // from a message the owner sent directly, which is the one case that must stay
             // silent. QiYan then had to reason about why a completion it was waiting for never
             // arrived.
+            //
+            // CONSEQUENCE, because it looks like a bug otherwise: on a provider whose steer
+            // FOLDS INTO the running turn (Cursor), this record is a no-op -- the turn already
+            // has a supervisor, and `record` leaves the first operation owning it. So the
+            // steering operation ends up with NO delegated-turn row and nothing ever wakes it.
+            // That is correct and deliberate. Its tool call already returned when the steer was
+            // accepted, one turn produces one answer, and the owner route is a singleton, so the
+            // answer reaches the owner through the first operation's wake whichever context
+            // asked. Do NOT "fix" the missing row by giving the steer one: that puts two
+            // supervisors on one answer, which is the thing the table's primary key prevents.
             onTurnAccepted: ({ session, turnId }: { session: RegistrySession; turnId: string }) => {
               assistantDelegatedTurns.record({
                 endpointId: session.endpoint,
@@ -4880,6 +5066,7 @@ export async function buildProductionApp(
         };
       },
       set_session_model: async (args, context) => {
+        assertSettingsSettable(args.nickname, "model");
         if (args.nickname === "assistant") {
           const identity = registry.snapshot().assistant;
           await sessions.setModelForIdentity(identity.endpoint, identity.thread_id, assistantMappingId, args.model);
@@ -4893,6 +5080,7 @@ export async function buildProductionApp(
         return { pending: true };
       },
       set_reasoning_effort: async (args, context) => {
+        assertReasoningEffortSupported(args.nickname);
         if (args.nickname === "assistant") {
           const identity = registry.snapshot().assistant;
           await sessions.setEffortForIdentity(identity.endpoint, identity.thread_id, assistantMappingId, args.effort);
@@ -5236,19 +5424,32 @@ export async function buildProductionApp(
     return endpointId;
   }
 
-  // The provider (runtime kind) of an endpoint. Fixed at definition time: the built-in
-  // `local`/`assistant-local` endpoints are Codex; every other endpoint (local Claude and all
-  // remotes) is a catalog entry whose `provider` field is authoritative.
-  function sessionProvider(endpointId: string): "codex" | "claude" {
-    // The built-in `local`/`assistant-local` endpoints are Codex; every other endpoint (local
-    // Claude and all remotes) is a catalog entry whose `provider` is authoritative.
-    if (endpointId !== "local" && endpointId !== assistantEndpoint.id) {
-      try {
-        const entry = endpointCatalog.snapshot().endpoints[endpointId] as { provider?: string } | undefined;
-        if (entry?.provider === "claude") return "claude";
-      } catch { /* catalog unavailable — treat as codex */ }
+  // Refused HERE, where the owner asked, rather than at the next turn. A provider that fixes
+  // model and effort when the session is created cannot apply a later change, and accepting one
+  // would report "will use model X on its next turn" for a turn that will use something else.
+  function assertSettingsSettable(nickname: string, what: string): void {
+    const session = registry.get(nickname);
+    if (!session) return; // an unknown nickname is the caller's own error, reported downstream
+    const capabilities = providerRegistry.describe(session.endpoint)?.capabilities;
+    if (capabilities && !capabilities.settingsSettablePerSession) {
+      throw new AppError("UNSUPPORTED_CAPABILITY",
+        `${nickname} runs on a ${providerRegistry.providerId(session.endpoint)} endpoint, whose ${what} is fixed when the session is created`);
     }
-    return "codex";
+  }
+
+  // Refused HERE for the same reason, and separately: a provider can accept a new model for a
+  // live session and still have nowhere to put a reasoning effort. Cursor encodes effort inside
+  // the model id, so accepting one told the owner it "will use" an effort on its next turn — and
+  // that turn then failed.
+  function assertReasoningEffortSupported(nickname: string): void {
+    assertSettingsSettable(nickname, "reasoning effort");
+    const session = registry.get(nickname);
+    if (!session) return;
+    const capabilities = providerRegistry.describe(session.endpoint)?.capabilities;
+    if (capabilities && !capabilities.supportsReasoningEffort) {
+      throw new AppError("UNSUPPORTED_CAPABILITY",
+        `${nickname} runs on a ${providerRegistry.providerId(session.endpoint)} endpoint, which has no separate reasoning effort: it is part of the model id`);
+    }
   }
 
   function operationTargetResolver(): OperationRecoveryTargetResolver {
@@ -5954,7 +6155,7 @@ export async function buildProductionApp(
           ) };
           const clientId = `${operation.contextId}:${operation.callId}`;
           const turn = selectRecoveredSendTurn(history.thread.turns, clientId, {
-            provider: sessionProvider(session.endpoint),
+            turnIdIsClientMessageId: providerRegistry.describe(session.endpoint)?.capabilities.turnIdIsClientMessageId === true,
           });
           if (turn) {
             managedEpochs.recordFirstTurn(session.endpoint, session.thread_id, session.mapping_id, turn.id);
@@ -6071,6 +6272,16 @@ export async function buildProductionApp(
           const expectedThread = args.thread_id as string | undefined ?? (operation.kind === "create_session" ? checkpoint?.threadId : undefined);
           const expectedDir = project?.path;
           if (!session && operation.kind === "create_session" && checkpoint?.dispatchStarted === true && !checkpoint.threadId && project) {
+            // A provider whose threads cannot be found again by creation source cannot answer
+            // this question, and an empty list from it is not evidence of anything. Claiming it
+            // proved the thread was not created is a claim QiYan is not entitled to make -- and
+            // it is actively harmful: it reported a Cursor startup defect as a fact about
+            // discovery and sent debugging at the wrong layer entirely.
+            if (!providerRegistry.describe(recoveryEndpointId)?.capabilities.threadsDiscoverableBySource) {
+              failRecoveredNoEffect(operation.id,
+                `QiYan cannot determine whether the worker thread was created: a ${providerRegistry.providerId(recoveryEndpointId)} endpoint cannot find a thread by its creation source. If a thread was created it is now unmanaged.`);
+              return;
+            }
             const candidates = (await discovery.list({ endpointId: recoveryEndpointId, cwd: project.path, limit: 100 }, lease)).sessions
               .filter((candidate) => candidate.threadSource === operation.id && !candidate.archived);
             if (candidates.length === 0) {
@@ -6421,7 +6632,7 @@ export async function buildProductionApp(
   // The goal itself is the durable evidence — it is read from the session's own transcript — so
   // one message restarts the loop, and the Stop hook carries it from there.
   async function resumeGoalDrivenClaudeWorker(nickname: string, session: RegistrySession): Promise<void> {
-    if (sessionProvider(session.endpoint) !== "claude") return;
+    if (providerRegistry.describe(session.endpoint)?.capabilities.goalNeedsRestartResume !== true) return;
     const live = nativeSessions.view({
       endpointId: session.endpoint, threadId: session.thread_id, mappingId: session.mapping_id,
     });
