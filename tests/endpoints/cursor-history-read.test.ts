@@ -9,6 +9,9 @@ import type { AcpClient, AcpSession, AcpUpdate } from "../../src/cursor-acp/clie
 // intends; they cannot prove the READER understands it, and the deployment test found exactly
 // that gap twice — history refused by routing, then history served in a shape the reader
 // dropped on the floor. This is the cheap test that catches the next one.
+//
+// Why a 7ms test exists beside a 600s one: docs/development/hot-plugin-harness-design.md §11,
+// "an acceptance test proves the wiring EXISTS; a seam test proves the shapes AGREE".
 class FakeAcp {
   running = true;
   private counter = 0;
@@ -63,6 +66,64 @@ test("a transcript longer than one reader page is readable in full", async () =>
   const bodies = page.messages.map((message) => message.body);
   assert.ok(bodies.includes("question 0"), "the oldest turn should still be reachable");
   assert.ok(bodies.includes("answer 19"), "the newest turn should be present");
+});
+
+// The reader walks pages with an RPC between them, and the view it reads is DESCENDING. A
+// position-based cursor shifts by one when a turn is appended mid-walk, because appending to
+// history prepends to that view — so exactly one turn is skipped, silently, on a worker that is
+// answering while someone reads its transcript. Naming the turn survives it.
+test("a turn arriving mid-read does not displace the page that follows", async () => {
+  let acp!: FakeAcp;
+  const endpoint = new CursorRuntime({
+    id: "cursor-local",
+    createClient: (handlers) => { acp = new FakeAcp(handlers.onUpdate); return acp as unknown as AcpClient; },
+  });
+  await endpoint.start();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  const answer = async (index: number) => {
+    await endpoint.request("turn/start", {
+      threadId: "session-1", clientUserMessageId: `ctx:${index}`,
+      input: [{ type: "text", text: `question ${index}` }],
+    });
+    acp.emit("session-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `answer ${index}` } });
+    acp.settle("session-1", "end_turn");
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  for (let index = 0; index < 20; index += 1) await answer(index);
+
+  // Page one, newest first, exactly as the reader asks for it.
+  const first = await endpoint.request<{ data: Array<{ id: string }>; nextCursor: string | null }>(
+    "thread/turns/list", { threadId: "session-1", limit: 12, sortDirection: "desc" },
+  );
+  assert.equal(first.data.length, 12);
+  assert.ok(first.nextCursor);
+
+  // The worker answers again before the reader asks for page two.
+  await answer(20);
+
+  const second = await endpoint.request<{ data: Array<{ id: string }> }>(
+    "thread/turns/list", { threadId: "session-1", limit: 12, sortDirection: "desc", cursor: first.nextCursor },
+  );
+  const seen = [...first.data, ...second.data].map((turn) => turn.id);
+  // Every turn page one did not cover is still reachable, and none is reported twice.
+  assert.deepEqual(new Set(seen).size, seen.length, "no turn should be repeated across pages");
+  for (let index = 0; index < 20; index += 1) {
+    assert.ok(seen.includes(`ctx:${index}`), `ctx:${index} was skipped between pages`);
+  }
+});
+
+test("a cursor handed back from somewhere else is refused, not read as the beginning", async () => {
+  let acp!: FakeAcp;
+  const endpoint = new CursorRuntime({
+    id: "cursor-local",
+    createClient: (handlers) => { acp = new FakeAcp(handlers.onUpdate); return acp as unknown as AcpClient; },
+  });
+  await endpoint.start();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await assert.rejects(
+    () => endpoint.request("thread/turns/list", { threadId: "session-1", cursor: "a-turn-from-elsewhere" }),
+    (error: { code?: string }) => error.code === "CONFIGURATION_ERROR",
+  );
 });
 
 test("a cursor worker's turn reaches the reader as a question and an answer", async () => {

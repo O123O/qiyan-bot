@@ -268,15 +268,18 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // `nextCursor` is non-null, so returning null once capped a worker's readable transcript at
   // its newest 12 turns — healthy-looking and quietly missing its past.
   //
-  // The cursor is an index into this thread's history, which is stable because history is only
-  // ever appended to.
+  // The cursor names the last TURN of the page, never its index. An index is stable under append
+  // only in ascending order, and the reader always asks for descending — where appending to
+  // history PREPENDS to the view and shifts every index by one. A worker that answered between
+  // two pages of one read would then skip exactly one turn, silently. Ids are unique and history
+  // is only appended to, so naming the turn is stable in either direction.
   private turnsList(params: Record<string, unknown>): Record<string, unknown> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
     const descending = params.sortDirection === "desc";
     const ordered = descending ? [...state.history].reverse() : [...state.history];
     const limit = typeof params.limit === "number" && params.limit > 0 ? Math.trunc(params.limit) : ordered.length;
-    const offset = decodeHistoryCursor(params.cursor, ordered.length);
+    const offset = decodeHistoryCursor(params.cursor, ordered);
     const page = ordered.slice(offset, offset + limit);
     const next = offset + page.length;
     return {
@@ -285,7 +288,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       })),
       // Null only when this page reached the end. A cursor that points past the last turn would
       // send the reader round again for nothing.
-      nextCursor: next < ordered.length ? String(next) : null,
+      nextCursor: next < ordered.length ? (page.at(-1)?.id ?? null) : null,
     };
   }
 
@@ -647,15 +650,20 @@ function inputToBlocks(input: unknown): Array<Record<string, unknown>> {
   return blocks;
 }
 
-// A history cursor is an index, and anything else is refused rather than quietly read as zero:
-// a caller handed back a cursor from another provider would otherwise silently re-read page one
-// forever, which looks like a transcript that will not advance.
-function decodeHistoryCursor(value: unknown, length: number): number {
+// Where to resume, given the id of the last turn of the previous page. Resolved against the
+// CURRENT ordering, which is what makes it survive a turn arriving mid-read.
+//
+// An id this thread does not have is refused rather than quietly read as position zero: a cursor
+// handed back from another provider, or from a thread that was replaced, would otherwise re-read
+// page one forever — a transcript that will not advance, with nothing saying why.
+function decodeHistoryCursor(value: unknown, ordered: readonly ReplayTurn[]): number {
   if (value === undefined || value === null || value === "") return 0;
-  if (typeof value !== "string" || !/^\d+$/u.test(value)) {
+  if (typeof value !== "string") {
     throw new AppError("CONFIGURATION_ERROR", `cursor endpoint: invalid history cursor ${String(value)}`);
   }
-  return Math.min(Number(value), length);
+  const index = ordered.findIndex((turn) => turn.id === value);
+  if (index < 0) throw new AppError("CONFIGURATION_ERROR", `cursor endpoint: unknown history cursor ${value}`);
+  return index + 1;
 }
 
 function requireString(value: unknown, field: string): string {
