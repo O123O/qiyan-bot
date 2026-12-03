@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 // src/cursor-host/bin.ts
-import { pathToFileURL } from "node:url";
+import { pathToFileURL as pathToFileURL2 } from "node:url";
 
 // src/core/errors.ts
 var AppError = class extends Error {
@@ -438,6 +438,7 @@ var LocalCursorHost = class {
 
 // src/cursor-host/requirements.ts
 import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
 import { join } from "node:path";
 var CURSOR_SDK_AUTH_PATH = join(homedir(), ".cursor", "sdk", "auth.json");
@@ -484,6 +485,32 @@ async function readCursorApiKey(path = CURSOR_SDK_AUTH_PATH, env = process.env) 
     ...typeof record.apiKeyExpiresAtMs === "number" ? { apiKeyExpiresAtMs: record.apiKeyExpiresAtMs } : {}
   };
 }
+function cursorSqliteSpecifier(sdkPath) {
+  if (!isModulePath(sdkPath)) return `${sdkPath}/sqlite`;
+  return sdkPath.replace(/(^|[\\/])index(\.[^\\/.]+)$/u, "$1sqlite$2");
+}
+function isModulePath(specifier) {
+  return specifier.startsWith(".") || specifier.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(specifier);
+}
+async function loadCursorLocalStore(importer) {
+  let module;
+  try {
+    module = await importer();
+  } catch (error) {
+    throw new AppError(
+      "UNSUPPORTED_CAPABILITY",
+      `@cursor/sdk exposes no local agent store on this machine: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+  const factory = module.SqliteLocalAgentStore;
+  if (!factory || typeof factory.open !== "function") {
+    throw new AppError("UNSUPPORTED_CAPABILITY", "@cursor/sdk/sqlite exposes no SqliteLocalAgentStore.open");
+  }
+  return factory;
+}
+async function importCursorModule(specifier) {
+  return await (isModulePath(specifier) ? import(pathToFileURL(specifier).href) : import(specifier));
+}
 
 // src/cursor-host/bin.ts
 function parseCursorHostArgs(argv) {
@@ -501,19 +528,22 @@ function parseCursorHostArgs(argv) {
   };
 }
 async function serveCursorHost(options, io) {
-  const sdk = await loadCursorSdk(() => import(pathToFileURL(options.sdkPath).href));
+  const sdk = await loadCursorSdk(() => importCursorModule(options.sdkPath));
+  const sqlitePath = cursorSqliteSpecifier(options.sdkPath);
   const { apiKey } = await readCursorApiKey();
   const host = new LocalCursorHost(sdk, {
     apiKey,
     ...options.mcpConfig ? { mcpServers: JSON.parse(options.mcpConfig) } : {},
-    // The SDK's own local store, opened per read. `openDefaultLocalAgentStore` is part of the
-    // published surface, so this is not reaching into private state — the conversation it holds
-    // is JSON the host already understands, unlike the protobuf turns `Agent.messages.list()`
-    // returns, whose field names the SDK does not publish.
+    // The SDK's own local store, opened per read, from the `@cursor/sdk/sqlite` subpath it is
+    // published on. This is not reaching into private state — the conversation it holds is JSON
+    // the host already understands, unlike the protobuf turns `Agent.messages.list()` returns,
+    // whose field names the SDK does not publish.
+    //
+    // Resolved lazily rather than at startup: a machine whose SDK has no store should still run
+    // turns, and fail only the history read that actually needs it.
     openStore: async (workspaceRef) => {
-      const open = sdk.openDefaultLocalAgentStore;
-      if (!open) throw new AppError("UNSUPPORTED_CAPABILITY", "this @cursor/sdk exposes no local agent store");
-      return await open({ workspaceRef });
+      const factory = await loadCursorLocalStore(() => importCursorModule(sqlitePath));
+      return await factory.open({ workspaceRef });
     }
   });
   io.write(encodeFrame({
@@ -582,7 +612,7 @@ async function invoke(host, method, params) {
       throw new AppError("UNSUPPORTED_CAPABILITY", `cursor host does not implement ${method}`);
   }
 }
-if (process.argv[1] !== void 0 && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] !== void 0 && import.meta.url === pathToFileURL2(process.argv[1]).href) {
   process.stdin.setEncoding("utf8");
   void serveCursorHost(parseCursorHostArgs(process.argv.slice(2)), {
     write: (line) => {

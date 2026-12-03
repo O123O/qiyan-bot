@@ -18,10 +18,10 @@ import { OperationStore } from "../../src/storage/operation-store.ts";
 import { webUiStatePath, writeWebUiState } from "../../src/webui/webui-state.ts";
 
 // A Cursor worker in a REAL deployment: the production app, its real MCP tool surface over HTTP,
-// its real web HTTP API, and a real `cursor-agent acp` doing the work.
+// its real web HTTP API, and a real `@cursor/sdk` agent doing the work.
 //
-// The unit tests prove the runtime's logic and tests/cursor-acp/live.test.ts proves the server
-// behaves as the runtime assumes. Neither proves the thing an owner actually does — send a
+// The unit tests prove the runtime's logic against a stand-in SDK, and the seam test proves the
+// runtime and the conversation reader agree on shapes. Neither proves the thing an owner actually does — send a
 // message to a worker and get an answer back — which crosses the tool layer, the session
 // registry, the durable operation store, the delivery path and the web surface. This does that.
 //

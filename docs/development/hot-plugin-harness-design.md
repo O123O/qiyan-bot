@@ -56,9 +56,10 @@ wanted". That assumption is now wrong. Everything else in that document stands, 
   `node:sqlite` handles and in-flight promises. There is no way to *prove* such a swap took effect —
   the "maybe" this project does not allow.
 
-A Cursor provider is a child process for the same reason (§8): `cursor-agent acp` IS a separate
-process with a line protocol, and the `@cursor/sdk` alternative ran the agent loop inside the calling
-Node process — which would have put a provider's code in the one place a swap cannot reach.
+A Cursor provider is a child process for the same reason (§8). `@cursor/sdk` runs the agent loop
+inside the importing process, so embedding it in QiYan would have put a provider's code in the one
+place a swap cannot reach. It is hosted in a plugin process instead — `src/cursor-host/` behind the
+plugin protocol — which is the same shape the Claude host already has.
 
 ## 2. Decision: a plugin is a process — and what a plugin owns
 
@@ -358,7 +359,7 @@ QiYan may self-review and self-approve a *plugin* change; validation is required
 to main.
 
 1. **Branch and edit** — `mxin/<name>`.
-2. **Scope check, mechanically.** A literal path allowlist in the repo (e.g. `src/cursor-acp/**`,
+2. **Scope check, mechanically.** A literal path allowlist in the repo (e.g. `src/cursor-host/**`,
    `src/chat-apps/<id>/**` — explicitly **not** `src/chat-apps/shared/**`, `src/endpoints/**`,
    `src/storage/**`, the harness, or credential code). Any diff hunk outside it is a hard stop for the
    user. This replaces revision 1's prose guardrail, which had no mechanical definition and which the
@@ -381,43 +382,64 @@ CI plus the canary artifacts are the gate.
 
 ## 8. The new provider: Cursor
 
-**Transport: `cursor-agent acp`, not `@cursor/sdk`.** The first implementation embedded the SDK in a
-child process mirroring `src/claude-host/`. It was replaced, and the reasons are worth keeping because
-they are the criteria any future provider should be judged by:
+**Transport: `@cursor/sdk`, not `cursor-agent acp`.** Both were built. ACP was tried second and
+reverted, and the round trip is worth keeping because it corrects a reading of the SDK that was wrong
+in four places — the comparison that argued for ACP was mostly a comparison against QiYan's first SDK
+implementation, not against the SDK.
 
-- **Credential.** The SDK accepts a minted user API key and nothing else, so it needed a
-  `qiyan-bot cursor-login` of its own and could not run at all until the owner performed an
-  interactive login. ACP authenticates with what `cursor-agent login` already wrote. A machine where
-  the CLI works is a machine where this endpoint works, and QiYan holds no Cursor credential.
-- **History.** `session/load` replays the whole conversation as ordinary `user_message_chunk` /
-  `agent_message_chunk` updates before it returns. The SDK's equivalent, `Agent.messages.list()`,
-  returns decoded protobuf turns whose field names are not in the published types.
-- **Attachments.** `promptCapabilities.image` is advertised and works. The SDK path silently dropped
-  every non-text input item.
-- **Settings.** `session/set_model` and `session/set_mode` apply to a session that already exists.
-  Under the SDK the model was fixed when the agent was created.
-- **Shape.** ACP is already a process speaking a line protocol, which is what §2 argues a plugin
-  should be. The SDK integration had to build that boundary; this one is handed it.
+**What decided it: steer.** ACP has no steer and no queue. A second concurrent `session/prompt`
+CANCELS the running turn — observed against the live server, not inferred. The SDK has
+`run.steer(text)`, returning a `SteerAckOutcome` that states what the caller must do with the text:
+`"complete_delivered"` and `{ outcome: "queued" }` transfer ownership, `"revert_to_followup"` leaves
+it with the caller, who must send it. A worker that cannot be redirected mid-turn is a worker whose
+owner must wait out every mistake, so this is not a trade among equals.
 
-What ACP costs, both verified against the CLI's own method table rather than assumed:
+**The four "SDK limitations" that were defects in QiYan's first implementation, not the SDK's:**
 
-- **No steer, and a second prompt is NOT a queue — it CANCELS the running turn.** Observed against the
-  live server and pinned by a live test. `turn/steer` is therefore refused with OPERATION_CONFLICT,
-  which `turnNoLongerSteerable` already answers by sending the text as its own turn once the current
-  one ends. The owner's words arrive late instead of destroying work in flight.
-- **No manual compaction.** `session/compact` and `session/summarize` are both "method not found".
-  The CLI compacts automatically inside the agent and ACP reports no boundary, so
-  `thread/compact/start` is refused rather than answered with a no-op.
+| Claimed limitation | What the SDK actually offers |
+| --- | --- |
+| Attachments silently dropped | `SDKUserMessage { text, images }` — the host now refuses an unrepresentable item rather than dropping it |
+| Model fixed at agent creation | `send(message, { model })` sets the model for the turn and keeps it |
+| History unreachable | The local store, below |
+| No session listing | `Agent.list({ runtime: "local" })` |
 
-Goals are unavailable over either transport, and §11 records why: `CreateGoalToolCall` /
-`UpdateGoalToolCall` are tools the MODEL calls, with no client entry point anywhere.
+**History comes from the SDK's own local store**, not from `Agent.messages.list()` — that returns
+decoded protobuf turns whose field names are not in the published types, and projecting them would be
+a guess at a shape. The store keeps something better: `runs` carries one row per turn with its final
+`result`, and `runEvents` carries the SDK message stream as ORDINARY JSON, the same `SDKMessage` union
+this host already understands from a live run. `src/cursor-host/history.ts` reads it. This is also why
+a Cursor worker's past survives QiYan restarting: the in-memory record of a turn dies with the
+process, and the store does not.
 
-The surface, read off the shipped CLI bundle: `session/{new,load,list,fork,resume,prompt,cancel,
-set_model,set_mode,set_config_option,status,update,request_permission}` plus `fs/*` and `terminal/*`
-requests the agent may make of the client. QiYan declares `fs` false and no terminal capability, so the
-agent uses its own tools rather than making QiYan an executor for the process it is supervising.
-`session/request_permission` IS answered — with `allow_once`, never `allow_always`, because
-`allow_always` writes a lasting rule into the owner's own Cursor configuration.
+Three facts about that store, each established by probing the installed SDK and each one QiYan had
+wrong first — the version here is 1.5.3, and the host pins none:
+
+- It is on the **`@cursor/sdk/sqlite` subpath**, exported as `SqliteLocalAgentStore`. The main entry
+  has no `openDefaultLocalAgentStore`; assuming it did would have refused every history read.
+- `open({ workspaceRef })` with no `stateRoot` resolves the same directory the SDK's own runs write
+  to — `~/.cursor/projects/<slug>/sdk-agent-store/<sha256(workspaceRef)>`. That is the only reason
+  reading it returns a real conversation rather than an empty one.
+- **`auth` is a static on the exported `Cursor` class**, not a top-level export. Reading the top level
+  made `qiyan-bot cursor-login` answer "exposes no auth.login" on a machine where login works.
+
+**What the SDK costs, stated rather than discovered later:**
+
+- **A credential of its own.** It accepts a minted user API key and nothing else — the CLI's OAuth
+  tokens at `~/.config/cursor/auth.json` are not usable, verified by probing with the CLI logged in
+  and no key present. So `qiyan-bot cursor-login` exists, the owner performs an interactive login
+  once per account, and QiYan holds a Cursor credential it would not otherwise hold. ACP needed
+  neither. This is the real price of steer.
+- **The SDK must be installed on the machine**, exactly as the Claude Agent SDK is, and the bundled
+  plugin cannot resolve a bare specifier from outside a `node_modules` tree — hence `CURSOR_SDK_PATH`.
+
+Goals are unavailable over **all three** transports — SDK, ACP, and the Cloud Agents REST API — and
+§11 records why: `CreateGoalToolCall` / `UpdateGoalToolCall` are tools the MODEL calls, with no client
+entry point anywhere. For Cursor `supportsGoals: false` is permanent, unlike Claude's, where `known:
+false` is transient.
+
+Permission requests ARE answered — with `allow_once`, never `allow_always`, because `allow_always`
+writes a lasting rule into the owner's own Cursor configuration. Read-only modes set
+`approveTools: false` rather than being silently overridden.
 
 ## 9. Phases
 
@@ -532,11 +554,11 @@ document someone will act on as though all of it does.
 - **P3 — the provider drain contract.** `ClaudeHost.quiesce()` plus
   `src/plugins/provider-drain.ts`: gate first, then leases, then host emptiness, with an
   installed goal deferring at once.
-- **P4 — the Cursor provider.** `src/cursor-acp/client.ts` and `src/endpoints/cursor-runtime.ts`:
-  the ACP handshake with its capabilities verified, sessions, history replay, prompts, cancel,
-  per-session model and mode, subagents, permission answering, and quiesce. Tested against a
-  stand-in server, and against the real `cursor-agent acp` where it is installed. The earlier
-  `@cursor/sdk` host and `qiyan-bot cursor-login` were deleted with it.
+- **P4 — the Cursor provider.** `src/cursor-host/` (the plugin process: session, host, history,
+  SDK surface, bin) and `src/endpoints/cursor-runtime.ts`: agent creation and resume, prompts with
+  attachments and a per-turn model, steer, cancel, permission answering, history from the SDK's
+  local store, and quiesce. Tested against a stand-in SDK, at the reader seam, and end to end
+  against the real SDK where a credential exists.
 - **P5 — the chat drain contract.** Per-adapter pause in `DeliveryWorker`,
   `DeliveryStore.recoverAfterSwap`, `ChatAdapterRegistry.replace`/`swappable`, and
   `src/plugins/chat-drain.ts`.
@@ -591,43 +613,59 @@ document someone will act on as though all of it does.
 
 ### Not built
 
-- **The Cursor provider was rebuilt on `cursor-agent acp` and the `@cursor/sdk` path was deleted.**
-  §8 records why. What that changed in this section, all of it verified against the live server by
-  `tests/cursor-acp/live.test.ts` rather than inferred:
-  - **History — BUILT.** `session/load` replays the conversation into the endpoint when a thread is
-    resumed, and `thread/turns/list` serves it. `historySource` stays `"plugin"`, which is now
-    accurate in a stronger sense: the endpoint owns this history rather than lacking it.
-  - **Attachments — BUILT, and the silent drop is gone.** Input items become ACP blocks, with images
-    and file mentions carried as `resource_link`/`image`. An item with no block REFUSES the turn.
-    The SDK path joined non-text items into the empty string, so an attachment could vanish while
-    the turn looked healthy — the worst available failure, since the answer still reads fine.
-  - **Per-session model and mode — BUILT.** `session/set_model` and `session/set_mode` apply to a
-    live session, so `settingsSettablePerSession` is true and the catalog's `model` is now optional:
-    ACP reports the account's catalogue and picks a default.
-  - **Session list — BUILT.** `thread/list` answers from `session/list` instead of an empty page.
-  - **Subagents — BUILT, and better than before.** ACP reports them as first-class
-    `subagent_spawned` / `subagent_state_update` events. They are counted by `quiesce`, and cleared
-    when the parent turn settles so one dropped state update cannot leave a session unswappable.
-  - **Steering — LOST, deliberately, and this is the real cost of the transport.** ACP has no steer,
-    and a second concurrent `session/prompt` CANCELS the running one. `turn/steer` is refused with
-    OPERATION_CONFLICT so the dispatcher sends the text as its own turn after the current one — the
-    same resolution the SDK's `revert_to_followup` asked for. A live test pins the cancellation
-    behaviour, because the day it stops being true the SESSION_BUSY refusal stops being necessary.
-  - **Manual compaction — LOST.** `session/compact` and `session/summarize` do not exist on this
-    surface, and no event reports an automatic boundary, so `thread/compact/start` refuses.
-  - **Goals — still refused, and now for a reason that holds over BOTH transports.** ACP has no goal
-    method at all. Underneath, `CreateGoalToolCall{objective}` and `UpdateGoalToolCall{status}`
-    (`GoalStatus = UNSPECIFIED | ACTIVE | PAUSED | COMPLETE | CLEARED`) are tools the MODEL calls;
-    `goal_state` is `ConversationStateStructure` field 32 and is exposed on no public method. There
-    is no client entry point to set, clear or read one, so all three `thread/goal/*` refuse.
-  Still unwired: token accounting (ACP sends `usage_update`, which the runtime forwards as
-  `thread/usage/updated` but nothing consumes yet), worker-initiated scheduling, remote endpoints,
-  and `thread/tasks/stop` (subagents are reported but have no individual stop; `turn/interrupt` ends
-  the turn they live in).
-- **The live tests are the only proof the real server behaves this way, and they skip where it is
-  absent.** `tests/cursor-acp/live.test.ts` runs against `cursor-agent acp` when the CLI is installed
-  and logged in, and states its reason when it skips, because a skip that does not say why cannot be
-  told from a pass. Everything else about this provider is tested against a stand-in.
+- **The Cursor provider runs on `@cursor/sdk`.** It was built on the SDK, rebuilt on
+  `cursor-agent acp`, and rebuilt on the SDK again; §8 records why, and the deciding fact is steer.
+  Most of what the ACP round "gained" was gained by fixing QiYan's first implementation, and came
+  back with it:
+  - **Steering — BUILT, and it is why this transport won.** `run.steer(text)` delivers the owner's
+    words into a turn in flight. All three `SteerAckOutcome` cases are handled, including the
+    object-shaped `{ outcome: "queued" }` that a `!== "complete_delivered"` string check takes the
+    wrong branch on. ACP has no steer at all: a second concurrent `session/prompt` CANCELS the
+    running turn, which a live test pinned before the transport was abandoned.
+  - **History — BUILT, and durable.** `src/cursor-host/history.ts` reads the SDK's local store:
+    `runs` for one row per turn with its final `result`, `runEvents` for the SDK message stream as
+    ordinary JSON. `historySource` stays `"plugin"`, and it is now accurate in a stronger sense —
+    the endpoint serves a conversation that outlives QiYan's process, which the in-memory version
+    did not. A store that cannot be read is REPORTED, never answered as an empty conversation:
+    "this worker has said nothing" and "QiYan could not find out" are different answers.
+  - **Attachments — BUILT, and the silent drop is gone.** Input items become `SDKUserMessage
+    { text, images }`. An item with no representation REFUSES the turn. The first implementation
+    joined non-text items into the empty string, so an attachment could vanish while the turn
+    looked healthy — the worst available failure, since the answer still reads fine.
+  - **Per-turn model — BUILT.** `send(message, { model })` applies a model to the turn and the
+    agent keeps it, so `settingsSettablePerSession` is true.
+  - **Reasoning effort — REFUSED, at the moment the owner asks.** Cursor encodes effort inside the
+    model id (`grok-4.7[reasoning_effort=xhigh]`), so there is no separate setting. This needed its
+    own capability (`supportsReasoningEffort`): conflated with the one above, Cursor accepted an
+    effort, told the owner it would be used on the next turn, and then failed that turn.
+  - **Goals — refused, for a reason that holds over ALL THREE transports.**
+    `CreateGoalToolCall{objective}` and `UpdateGoalToolCall{status}` (`GoalStatus = UNSPECIFIED |
+    ACTIVE | PAUSED | COMPLETE | CLEARED`) are tools the MODEL calls; `goal_state` is
+    `ConversationStateStructure` field 32, exposed on no public method; `createLocalGoalContinuation`
+    only CONTINUES an existing goal, is gated on the server flag `agent_goal_continuation`, and
+    declines by leaving `continuation_count` unchanged. There is no client entry point to set, clear
+    or read one on the SDK, on ACP, or on the Cloud Agents REST API, so all three `thread/goal/*`
+    refuse and `supportsGoals` is false — PERMANENTLY, unlike Claude's transient `known: false`.
+  Still unwired: session listing (`Agent.list({ runtime: "local" })` exists; `thread/list` answers
+  an empty page), token accounting (`Agent.getUsage` exists), archive (`Agent.archive` exists),
+  worker-initiated scheduling (`mcpServers` is passed per host, not per send), remote endpoints,
+  and `thread/tasks/stop` — `turn/interrupt` ends the turn a task lives in, and the SDK offers no
+  stop for an individual one. Each refuses BY NAME rather than answering emptily, so nothing reads
+  a gap as a fact about the session.
+- **Three facts about the installed SDK were wrong on first reading, and each would have failed at
+  the first real call.** The host pins no version; these were probed against 1.5.3. `auth` is a
+  static on the exported `Cursor` class, not a top-level export — so `cursor-login` refused every
+  machine. The local store is on the `@cursor/sdk/sqlite` subpath as `SqliteLocalAgentStore`, and
+  the main entry has no `openDefaultLocalAgentStore` — so every history read would have refused.
+  And `pathToFileURL` applied to a bare specifier yields a path under the CWD, so a from-source run
+  reported the SDK "not installed" on a machine where it is. All three are now pinned by tests that
+  accept both the observed shape and the one assumed before it.
+- **The acceptance test is the only proof the real thing behaves this way, and it skips where the
+  credential is absent.** `tests/integration/cursor-acceptance.test.ts` boots the production app,
+  drives the real MCP tool surface over HTTP and `POST /api/input`, and states its skip reason,
+  because a skip that does not say why cannot be told from a pass. Everything else about this
+  provider is tested against a stand-in SDK — and the seam between the runtime and the conversation
+  reader has a test of its own, which is where three defects actually lived.
 - **An unresolvable delivery costs about four reads at 1 Hz, measured and accepted.** A row the
   ledger cannot resolve stays in the ready queue and is re-read on the worker's retry interval
   until the bound gives up on it — so it self-terminates in a few seconds rather than spinning
@@ -642,11 +680,12 @@ document someone will act on as though all of it does.
   uncertain and send nothing — would have dropped the owner's steer entirely. There is also a
   third, object-shaped outcome that a `!== "complete_delivered"` string check takes the wrong
   branch on. All three are handled, and `confirm_steering` is documented as never observable.
-- **Real Cursor turns now run, and the credential blocker is gone.** The previous note here said no
-  Cursor turn had ever been run against the real thing, because minting the SDK's API key was an
-  interactive login on the owner's account. ACP uses the credential `cursor-agent login` already
-  wrote, so the live tests run real turns: a prompt that streams and settles, a history reload in a
-  fresh process, a cancel, and the concurrent-prompt cancellation.
+- **The credential blocker is REAL again, and it is the accepted price of steer.** The SDK accepts
+  a minted user API key and nothing else — the CLI's OAuth tokens at `~/.config/cursor/auth.json`
+  are not usable, verified by probing with the CLI logged in and no key present. So no Cursor turn
+  runs until the owner performs `qiyan-bot cursor-login` once, and the acceptance test skips with
+  that reason until they do. ACP needed no credential of its own; it also could not steer, and a
+  worker that cannot be redirected mid-turn makes its owner wait out every mistake.
 - **Nothing drives a swap yet.** `runPluginSwap` and both drain contracts exist and are tested;
   no operator surface, tool or scheduler calls them. That is deliberate: a swap path with no
   caller is inert, while a swap path wired to a live endpoint before the Cursor integration
