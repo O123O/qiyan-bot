@@ -39,6 +39,11 @@ interface ThreadState {
   subagents: Map<string, string>;
   // Replayed history from `session/load`, in order. Serves `thread/turns/list`.
   history: ReplayTurn[];
+  // True only while THIS thread's `session/load` is replaying. Per-thread rather than one field
+  // on the runtime: nothing serializes two loads — work leases are per-RPC — and a single field
+  // would be corrupted by any interleaving, republishing a whole past conversation to the owner
+  // as new messages.
+  replaying?: boolean;
   models?: ReadonlyArray<{ modelId: string; name?: string }>;
   currentModelId?: string;
 }
@@ -67,9 +72,6 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   private readonly threads = new Map<string, ThreadState>();
   private client: AcpClient | undefined;
   private digest: string | undefined;
-  // Set while `session/load` is replaying, so replayed chunks build history instead of being
-  // published as live output the owner would see a second time.
-  private replaying: string | undefined;
 
   constructor(private readonly options: CursorRuntimeOptions) {
     this.id = options.id;
@@ -211,10 +213,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (existing) return this.threadView(threadId, existing.cwd);
     const state: ThreadState = { cwd, running: [], items: new Map(), subagents: new Map(), history: [] };
     this.threads.set(threadId, state);
-    // The replay flag is set across the call, because `session/load` publishes the whole past
-    // conversation as ordinary updates BEFORE it returns. Without this the owner would be sent
-    // every message of the thread again as if it had just been said.
-    this.replaying = threadId;
+    // Set across the call, because `session/load` publishes the whole past conversation as
+    // ordinary updates BEFORE it returns. Without this the owner would be sent every message of
+    // the thread again as if it had just been said.
+    state.replaying = true;
     try {
       const session = await this.requireClient().loadSession(threadId, cwd);
       if (session.models?.availableModels) state.models = session.models.availableModels;
@@ -223,7 +225,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       this.threads.delete(threadId);
       throw error;
     } finally {
-      this.replaying = undefined;
+      state.replaying = false;
     }
     await this.applyConfiguredSettings(threadId, state);
     return this.threadView(threadId, cwd);
@@ -329,16 +331,23 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     return { turn: { id: turnId, status: "inProgress" } };
   }
 
-  // ACP has no steer. Refused with OPERATION_CONFLICT, which `turnNoLongerSteerable` reads as
-  // "no longer steerable" and answers by sending the text as its own turn once this one ends —
-  // the same resolution the Cursor SDK's own `revert_to_followup` asks a caller for.
+  // ACP has no steer at all, so this throws before any RPC is sent: nothing reached the agent,
+  // and that is PROVEN rather than assumed. OPERATION_CONFLICT is the code for exactly that —
+  // `isProvenSendNoEffect` lists it, so the attachment holds are released on this path.
+  //
+  // The message says the text was NOT sent, and deliberately does not promise a follow-up. The
+  // assistant's own conversation has `turnNoLongerSteerable`, which re-sends; a WORKER steer
+  // does not go through it — it returns straight out of `send_to_session` to the caller. Saying
+  // "sent as its own turn" here would be an assertion the caller believes and then repeats to
+  // the owner, about something nothing did.
   private turnSteer(params: Record<string, unknown>): never {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
     const running = state.running[0];
     if (!running) throw new AppError("SESSION_IDLE", `${threadId} has no turn to steer`);
     throw new AppError("OPERATION_CONFLICT",
-      `cursor cannot steer a running turn; ${running} keeps the floor and this is sent as its own turn`);
+      `cursor cannot steer a running turn: nothing was sent. ${running} holds the session; `
+      + "send this text as a new turn once it finishes.");
   }
 
   private turnInterrupt(params: Record<string, unknown>): Record<string, never> {
@@ -370,7 +379,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
         itemsView: "full",
         status: { type: busy ? "active" : "idle" },
         ...(busy ? { activeTurnId: state?.running[0] } : {}),
-        ...((state?.subagents.size ?? 0) > 0 ? { backgroundWork: state?.subagents.size } : {}),
+        // Deliberately NOT a `backgroundWork` field. `NativeSessionView.backgroundWork` is a
+        // BOOLEAN built elsewhere from native activity, and emitting a count under the same name
+        // through a different channel is a collision waiting to be read as that field. Live
+        // subagents are reported through `thread/tasks/updated` and counted by `quiesce`.
         turns: [],
       },
       ...(state?.currentModelId === undefined ? {} : { model: state.currentModelId }),
@@ -389,7 +401,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (kind === "user_message_chunk" || kind === "agent_message_chunk") {
       const text = chunkText(event.update.content);
       if (text.length === 0) return;
-      if (this.replaying === threadId) { this.recordHistory(state, kind, text); return; }
+      if (state.replaying) { this.recordHistory(state, kind, text); return; }
       if (kind !== "agent_message_chunk") return;
       const turnId = state.running[0];
       if (!turnId) return;
@@ -401,7 +413,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       });
       return;
     }
-    if (this.replaying === threadId) return;
+    if (state.replaying) return;
 
     if (kind === "subagent_spawned") {
       const id = event.update.subagentSessionId;

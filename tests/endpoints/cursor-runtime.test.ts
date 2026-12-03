@@ -31,12 +31,16 @@ class FakeAcp {
     return { sessionId, ...(this.models === undefined ? {} : { models: this.models }) };
   }
 
+  // Lets a test hold a load open so two of them can interleave.
+  gate?: Promise<void>;
+
   async loadSession(sessionId: string, cwd: string): Promise<AcpSession> {
     this.calls.push({ method: "loadSession", args: [sessionId, cwd] });
     // The real server replays the conversation as ordinary updates BEFORE the call returns.
     for (const entry of this.replay) {
       this.onUpdate({ sessionId, update: { sessionUpdate: entry.kind, content: { type: "text", text: entry.text } } });
     }
+    if (this.gate) await this.gate;
     return { sessionId, ...(this.models === undefined ? {} : { models: this.models }) };
   }
 
@@ -124,6 +128,30 @@ test("resume replays history into thread/turns/list without republishing it as l
     ["first question", "first answer"],
     ["second question", "second answer"],
   ]);
+});
+
+// The replay flag is per THREAD, not per runtime. Nothing serializes two loads, and a single
+// shared flag would be cleared by whichever finished first — after which the other thread's
+// remaining replay would be republished to the owner as brand-new messages.
+test("two interleaved resumes keep their own history and publish neither as live output", async () => {
+  const { endpoint, acp, notes } = await started();
+  let open!: () => void;
+  acp.gate = new Promise<void>((resolve) => { open = resolve; });
+
+  acp.replay = [{ kind: "user_message_chunk", text: "alpha question" }];
+  const first = endpoint.request("thread/resume", { threadId: "thread-a", cwd: "/work/a" });
+  acp.replay = [{ kind: "user_message_chunk", text: "beta question" }];
+  const second = endpoint.request("thread/resume", { threadId: "thread-b", cwd: "/work/b" });
+  open();
+  await Promise.all([first, second]);
+
+  for (const [threadId, expected] of [["thread-a", "alpha question"], ["thread-b", "beta question"]] as const) {
+    const page = await endpoint.request<{ data: Array<{ items: Array<{ text: string }> }> }>(
+      "thread/turns/list", { threadId },
+    );
+    assert.deepEqual(page.data.map((turn) => turn.items.map((item) => item.text)), [[expected]]);
+  }
+  assert.deepEqual(notes.filter((note) => note.method === "item/completed"), []);
 });
 
 test("a turn streams its text and settles completed; end_turn is not a failure", async () => {
