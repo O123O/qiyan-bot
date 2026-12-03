@@ -928,4 +928,20 @@ export const migrations: readonly Migration[] = [
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (adapter_id, delivery_id)
     );`,
+  // Settable session options beyond `model` and `effort`, as one JSON object.
+  //
+  // `model` and `effort` KEEP THEIR COLUMNS. They are read by the live send path, two recovery
+  // paths and the recovery proof; moving them would put a migration under crash recovery for no
+  // gain. `optionSlot` in the control store is the one place that knows which of the two a given
+  // option lives in, and the invariant it enforces is that `model` and `effort` never appear as
+  // JSON keys.
+  //
+  // Nothing is backfilled and nothing is fetched: this adds an empty column. A migration here is
+  // synchronous by type and runs at startup under the database lease, so it could not consult a
+  // provider catalogue even if a value needed resolving.
+  (db) => {
+    if (!tableExists(db, "session_controls")) return;
+    if (tableColumns(db, "session_controls").has("options")) return;
+    db.exec("ALTER TABLE session_controls ADD COLUMN options TEXT");
+  },
 ];

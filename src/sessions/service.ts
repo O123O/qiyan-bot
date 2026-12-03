@@ -3,7 +3,7 @@ import { AppError } from "../core/errors.ts";
 import type { RegistrySession, SessionRegistry } from "../registry/session-registry.ts";
 import type { DeliveryStore } from "../storage/delivery-store.ts";
 import type { ConversationBinding } from "../chat-apps/shared/binding.ts";
-import type { SessionControlStore } from "../storage/session-control-store.ts";
+import type { PendingSessionSettings, SessionControlStore } from "../storage/session-control-store.ts";
 import type { FinalMessageStore, LogicalFinalMessage } from "./final-messages.ts";
 import type { ProjectWorkspacePolicy } from "./project-workspace.ts";
 import type { ThreadGate } from "./thread-gate.ts";
@@ -16,6 +16,22 @@ import { repairActiveTurnIdentity } from "./native-session-probe.ts";
 import { createHistoryScanBudget } from "../app-server/thread-history.ts";
 import { waitForCompactionEvidence } from "./compaction.ts";
 import { declaredEffortValues, isCanonicalEffort, resolveEffort } from "../cursor-host/effort.ts";
+
+/** One option, as the owner sees it. `applied` is what the last turn was SENT with. */
+export interface SessionOptionView {
+  readonly name: string;
+  readonly settable: boolean;
+  readonly values: readonly string[];
+  // Recorded and not yet sent.
+  readonly requested: string | null;
+  // What the most recent turn was sent with -- a self-echo, strengthened by provider
+  // notifications where a provider has them and never strengthened for Cursor. It is called
+  // `applied`, not `current`, because QiYan knows what it SENT and not what the provider did
+  // with it. There is deliberately no third field claiming provider confirmation: for two of
+  // three providers nothing could write it.
+  readonly applied: string | null;
+  readonly note?: string;
+}
 
 export class SessionService {
   constructor(
@@ -44,13 +60,16 @@ export class SessionService {
     // signature, and inserting a parameter in the middle rebinds every caller's later arguments
     // silently.
     private readonly supportsGoals: (endpointId: string) => boolean = () => true,
+    // Which options the endpoint's PROVIDER takes, before any model is consulted. Appended, for
+    // the reason the comment above gives.
+    private readonly settableOptions: (endpointId: string) => readonly string[] = () => ["model", "effort"],
   ) {}
 
   async send(nickname: string, text: string, options: {
     mode?: "auto" | "start" | "steer";
     clientUserMessageId?: string;
     input?: unknown[];
-    settings?: { model?: string; effort?: string };
+    settings?: PendingSessionSettings;
     captureBaselineTurn?: boolean;
     prepareInput?(context: { session: RegistrySession; projectRoot: string; lease?: EndpointWorkLease }): Promise<unknown[]>;
     onBeforeNativeDispatch?(context: {
@@ -135,7 +154,17 @@ export class SessionService {
           if (mode === "steer" || !turnNoLongerSteerable(error)) throw error;
         }
       }
-      const settings = options.settings ?? this.controls.settings(session.endpoint, session.thread_id, session.mapping_id);
+      const pending = options.settings ?? this.controls.settings(session.endpoint, session.thread_id, session.mapping_id);
+      // `options` is DELIBERATELY NOT spread into the turn parameters below. The spread reaches
+      // the real Codex app-server, whose `TurnStartParams` is generated and closed, so an extra
+      // key there is a protocol error on a provider that has no such option in the first place.
+      // The providers that take these receive them through their own send path.
+      // `options` is DELIBERATELY not spread wholesale. Each one is projected per provider, so a
+      // key only ever reaches a provider that declares it.
+      const { options: pendingOptions, ...columns } = pending;
+      const projected = Object.fromEntries(Object.entries(pendingOptions ?? {})
+        .filter(([name]) => this.settableOptions(session.endpoint).includes(name)));
+      const settings = { ...columns, ...projected };
       this.assertExactManaged(nickname, session.mapping_id);
       const baselineTurnId = options.onBeforeNativeDispatch && options.captureBaselineTurn === true
         ? (await this.pool.historyReader(session.endpoint, lease).latestTurn(session.thread_id))?.id ?? null
@@ -157,7 +186,9 @@ export class SessionService {
       }, undefined, lease);
       options.onTurnAccepted?.({ session, mode: "start", turnId: response.turn.id });
       this.onTurnAccepted(session, response.turn.id);
-      this.consumeSettingsIfNative(session.endpoint, session.thread_id, session.mapping_id, settings);
+      // The PENDING shape, not the projected one: `consumeSettings` clears the JSON column by
+      // key, and the projection has already flattened those keys away.
+      this.consumeSettingsIfNative(session.endpoint, session.thread_id, session.mapping_id, pending);
       const terminal = new Set(["completed", "failed", "interrupted"]).has(response.turn.status ?? "");
       if (terminal) {
         this.native.observe(session.endpoint, generation, "turn/completed", {
@@ -468,11 +499,138 @@ export class SessionService {
     return resolveEffort({ id: parameter.id, values: declaredEffortValues(parameter.values) }, effort);
   }
 
+  // ---- The option surface -------------------------------------------------------------------
+  //
+  // Options are a PROJECTION over `model/list`, not a new protocol method. Every provider already
+  // answers `model/list`; Codex's protocol is generated and closed, so asking it anything new is
+  // not available at any price. The projection reads the session's model row and reports, per
+  // option, whether it is settable and what values it declares.
+
+  async options(nickname: string, option?: string): Promise<SessionOptionView[]> {
+    const session = this.managed(nickname);
+    return await this.optionsForIdentity(session.endpoint, session.thread_id, session.mapping_id, option);
+  }
+
+  async optionsForIdentity(endpointId: string, threadId: string, mappingId: string, option?: string): Promise<SessionOptionView[]> {
+    const provider = this.settableOptions(endpointId);
+    if (option !== undefined && !provider.includes(option)) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", `${endpointId} has no option ${option}`);
+    }
+    const available = await this.listModels(endpointId);
+    const pending = this.controls.settings(endpointId, threadId, mappingId);
+    const observed = this.observedSettings(endpointId, threadId, mappingId);
+    const configured = pending.model ?? observed.model ?? undefined;
+    const row = configured === undefined
+      ? undefined
+      : available.find((candidate) => candidate.id === configured || candidate.model === configured);
+
+    const wanted = option === undefined ? provider : [option];
+    return wanted.map((name) => this.projectOption(name, { available, row, pending, observed }));
+  }
+
+  private projectOption(name: string, context: {
+    available: any[];
+    row: any;
+    pending: PendingSessionSettings;
+    observed: { model?: string | null; effort?: string | null };
+  }): SessionOptionView {
+    const { available, row, pending, observed } = context;
+    if (name === "model") {
+      return {
+        name,
+        settable: available.length > 0,
+        values: available.map((candidate: any) => String(candidate.id ?? candidate.model)),
+        requested: pending.model ?? null,
+        applied: observed.model ?? null,
+      };
+    }
+    // Below here the answer depends on the SESSION'S CURRENT MODEL, which may not be known yet:
+    // a fresh worker has no observed model until its first turn. "Unknown" is reported as such
+    // rather than as an empty list, which would read as "this model has no such option".
+    if (row === undefined) {
+      return { name, settable: false, values: [], requested: this.recordedOption(pending, name), applied: null,
+        note: "the session's model is not known yet, so its options cannot be read" };
+    }
+    if (name === "effort") {
+      // Declared values ONLY. Cursor rows carry both vocabularies -- the model's own parameter
+      // and QiYan's ladder in `supportedReasoningEfforts` -- and reporting the ladder here would
+      // offer the owner a level `set_option` then refuses.
+      const declared = row.effortParameter
+        ? declaredEffortValues(row.effortParameter.values)
+        : declaredEffortValues(row.supportedReasoningEfforts);
+      return {
+        name, settable: declared.length > 0, values: declared,
+        requested: pending.effort ?? null, applied: observed.effort ?? null,
+        ...(declared.length === 0 ? { note: `${row.id ?? row.model} has no reasoning effort to set` } : {}),
+      };
+    }
+    if (name === "context_len") {
+      const declared = row.contextLengths ?? [];
+      return {
+        name, settable: declared.length > 0, values: [...declared],
+        requested: this.recordedOption(pending, name),
+        // Cursor applies its default server-side and reports nothing back, so there is no
+        // observation to echo: what QiYan sent is all it knows, and before a turn it has sent
+        // nothing. A fabricated "default" here would assert a value nobody can see.
+        applied: null,
+        ...(declared.length === 0 ? { note: `${row.id ?? row.model} has no context length to set` } : {}),
+      };
+    }
+    return { name, settable: false, values: [], requested: null, applied: null, note: `unknown option ${name}` };
+  }
+
+  private recordedOption(pending: PendingSessionSettings, name: string): string | null {
+    return pending.options?.[name] ?? null;
+  }
+
+  async setOption(nickname: string, option: string, value: string): Promise<void> {
+    const session = this.managed(nickname);
+    await this.setOptionForIdentity(session.endpoint, session.thread_id, session.mapping_id, option, value);
+  }
+
+  // Validates against the model's DECLARED values and stores exactly what it validated, so the
+  // send path's check is a guard rather than a translation.
+  async setOptionForIdentity(endpointId: string, threadId: string, mappingId: string, option: string, value: string): Promise<void> {
+    const [view] = await this.optionsForIdentity(endpointId, threadId, mappingId, option);
+    if (!view) throw new AppError("UNSUPPORTED_CAPABILITY", `${endpointId} has no option ${option}`);
+    if (!view.settable) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", view.note ?? `${option} is not settable on this session`);
+    }
+    if (!view.values.includes(value)) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", `${option} must be one of ${view.values.join(", ")}; got ${value}`);
+    }
+    this.controls.setOption(endpointId, threadId, mappingId, option, value);
+  }
+
+  /** Options recorded for a model that no longer declares them. Read BEFORE a model change. */
+  async staleOptions(endpointId: string, threadId: string, mappingId: string, nextModel: string): Promise<string[]> {
+    const available = await this.listModels(endpointId);
+    const row = available.find((candidate) => candidate.id === nextModel || candidate.model === nextModel);
+    if (!row) return [];
+    const pending = this.controls.settings(endpointId, threadId, mappingId);
+    const stale: string[] = [];
+    const effort = pending.effort;
+    if (effort !== undefined) {
+      const declared = row.effortParameter
+        ? declaredEffortValues(row.effortParameter.values)
+        : declaredEffortValues(row.supportedReasoningEfforts);
+      // A canonical word still resolves on a model that declares a ladder, so it is not stale.
+      const resolvable = declared.includes(effort)
+        || (row.effortParameter !== undefined && isCanonicalEffort(effort) && declared.length > 0);
+      if (!resolvable) stale.push("effort");
+    }
+    for (const [name, value] of Object.entries(pending.options ?? {})) {
+      const declared: string[] = name === "context_len" ? [...(row.contextLengths ?? [])] : [];
+      if (!declared.includes(value)) stale.push(name);
+    }
+    return stale;
+  }
+
   // Consume the pending model/effort ONLY when the endpoint's backend persists them itself
   // (Codex app-server). For Claude they are sticky (no server), so this is a no-op and the
   // value re-applies every turn. Shared by the live send AND the crashed-send recovery path
   // (production-app) so the two consume sites can never diverge on the provider guard.
-  consumeSettingsIfNative(endpointId: string, threadId: string, mappingId: string, settings: { model?: string; effort?: string }): void {
+  consumeSettingsIfNative(endpointId: string, threadId: string, mappingId: string, settings: PendingSessionSettings): void {
     if (this.settingsPersistNatively(endpointId)) this.controls.consumeSettings(endpointId, threadId, mappingId, settings);
   }
 

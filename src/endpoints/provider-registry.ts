@@ -43,7 +43,11 @@ export interface ProviderCapabilities {
   // came of it is the one that gate exists to prevent: Cursor accepted a reasoning effort, told
   // the owner it "will use" it on the next turn, and then failed that turn. A refusal the owner
   // reads at the moment they ask is the whole point.
-  readonly supportsReasoningEffort: boolean;
+  // Which options this provider takes at all, BEFORE any model is consulted. The order of the
+  // three gates is: `settingsSettablePerSession` (does the session take settings?), then this
+  // (does the provider have this option?), then the model's own declared values (does THIS model
+  // offer it?). A provider missing from an option's list refuses it by name.
+  readonly settableOptions: readonly OptionName[];
   // Whether a thread this provider created can be FOUND AGAIN by the creation source QiYan
   // stamped on it. Recovery uses this to decide whether an empty discovery result is evidence.
   //
@@ -70,6 +74,8 @@ export interface ProviderCapabilities {
   readonly supportsGoals: boolean;
 }
 
+export type OptionName = "model" | "effort" | "context_len";
+
 export interface ProviderDescriptor {
   readonly id: string;
   readonly capabilities: ProviderCapabilities;
@@ -89,7 +95,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
     recoveryNeedsBaselineTurn: false,
     turnIdIsClientMessageId: false,
     settingsSettablePerSession: true,
-    supportsReasoningEffort: true,
+    settableOptions: ["model", "effort"],
     threadsDiscoverableBySource: true,
     goalNeedsRestartResume: false,
   },
@@ -105,7 +111,7 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
     resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,
-    supportsReasoningEffort: true,
+    settableOptions: ["model", "effort"],
     settingsSettablePerSession: true,
     threadsDiscoverableBySource: true,
     goalNeedsRestartResume: true,
@@ -147,12 +153,18 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // afterwards. An earlier reading had it fixed at agent creation, which was a limitation of
     // QiYan's first implementation rather than of the SDK.
     settingsSettablePerSession: true,
-    // Settable, through `ModelSelection.params`. Each model declares its own effort parameter --
-    // a different ID (`effort`, `reasoning`, `reasoning_effort`), a different set of levels, and
-    // a different name for the top one -- so QiYan's ladder is resolved per model rather than
-    // passed through. Models with no effort parameter at all (the Gemini 3.x line, composer-2)
-    // advertise none, and the tool layer refuses on those by name.
-    supportsReasoningEffort: true,
+    // Effort and context length are both settable, through `ModelSelection.params`. Each model
+    // declares its own parameters -- effort under a different ID per model (`effort`,
+    // `reasoning`, `reasoning_effort`), with a different set of levels and a different name for
+    // the top one -- so a requested level is resolved against the model rather than passed
+    // through. Models with no effort parameter at all (the Gemini 3.x line, composer-2) report
+    // `settable: false` for it, and the refusal comes from the option layer looking the session's
+    // CURRENT model up in the catalogue -- not, as an earlier comment here claimed, from the tool
+    // layer knowing the model by name.
+    //
+    // Context length is Cursor's alone: `300k` or `1m`, per model. Every `1m` variant the
+    // catalogue declares is `isMaxMode: true`, which is a PRICING change as well as a size one.
+    settableOptions: ["model", "effort", "context_len"],
     // The SDK has nowhere to persist a creation source on an agent, so `thread/list` cannot
     // answer "which thread did operation X create". It DOES list the agents this machine holds,
     // which is what adoption needs -- the two are different claims, and only the second is

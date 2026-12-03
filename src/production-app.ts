@@ -5484,7 +5484,7 @@ export async function buildProductionApp(
     const session = registry.get(nickname);
     if (!session) return;
     const capabilities = providerRegistry.describe(session.endpoint)?.capabilities;
-    if (capabilities && !capabilities.supportsReasoningEffort) {
+    if (capabilities && !capabilities.settableOptions.includes("effort")) {
       throw new AppError("UNSUPPORTED_CAPABILITY",
         `${nickname} runs on a ${providerRegistry.providerId(session.endpoint)} endpoint, which has no separate reasoning effort: it is part of the model id`);
     }
