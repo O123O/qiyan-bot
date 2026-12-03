@@ -12,7 +12,9 @@ import { encodeFrame, decodeFrames, type PluginFrame } from "../plugins/frames.t
 import { digestFile } from "../plugins/artifact.ts";
 import { PLUGIN_PROTOCOL_VERSION } from "../plugins/manifest.ts";
 import { LocalCursorHost, type OpenCursorSessionRequest } from "./host.ts";
-import { loadCursorSdk, readCursorApiKey } from "./requirements.ts";
+import {
+  loadCursorSdk, loadCursorLocalStore, cursorSqliteSpecifier, importCursorModule, readCursorApiKey,
+} from "./requirements.ts";
 
 export interface CursorHostBinOptions {
   // Absolute path to the installed `@cursor/sdk` entry. Mandatory for the same reason the Claude
@@ -44,21 +46,22 @@ export async function serveCursorHost(
   options: CursorHostBinOptions,
   io: { write(line: string): void; input: AsyncIterable<string> },
 ): Promise<void> {
-  const sdk = await loadCursorSdk(() => import(pathToFileURL(options.sdkPath).href));
+  const sdk = await loadCursorSdk(() => importCursorModule(options.sdkPath));
+  const sqlitePath = cursorSqliteSpecifier(options.sdkPath);
   const { apiKey } = await readCursorApiKey();
   const host = new LocalCursorHost(sdk, {
     apiKey,
     ...(options.mcpConfig ? { mcpServers: JSON.parse(options.mcpConfig) as Record<string, unknown> } : {}),
-    // The SDK's own local store, opened per read. `openDefaultLocalAgentStore` is part of the
-    // published surface, so this is not reaching into private state — the conversation it holds
-    // is JSON the host already understands, unlike the protobuf turns `Agent.messages.list()`
-    // returns, whose field names the SDK does not publish.
+    // The SDK's own local store, opened per read, from the `@cursor/sdk/sqlite` subpath it is
+    // published on. This is not reaching into private state — the conversation it holds is JSON
+    // the host already understands, unlike the protobuf turns `Agent.messages.list()` returns,
+    // whose field names the SDK does not publish.
+    //
+    // Resolved lazily rather than at startup: a machine whose SDK has no store should still run
+    // turns, and fail only the history read that actually needs it.
     openStore: async (workspaceRef) => {
-      const open = (sdk as unknown as {
-        openDefaultLocalAgentStore?: (options: { workspaceRef: string }) => Promise<unknown>;
-      }).openDefaultLocalAgentStore;
-      if (!open) throw new AppError("UNSUPPORTED_CAPABILITY", "this @cursor/sdk exposes no local agent store");
-      return await open({ workspaceRef }) as never;
+      const factory = await loadCursorLocalStore(() => importCursorModule(sqlitePath));
+      return await factory.open({ workspaceRef }) as never;
     },
   });
 

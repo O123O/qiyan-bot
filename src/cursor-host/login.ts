@@ -56,3 +56,21 @@ export async function runCursorLogin(options: CursorLoginOptions): Promise<{ api
   }
   return result;
 }
+
+// Where `auth` actually lives on the installed SDK. Verified against @cursor/sdk 1.5.3, whose
+// module exports `Cursor` (a class carrying `auth` as a static) and NO top-level `auth` — an
+// earlier reading of the surface put it at the top level, so `cursor-login` refused every
+// machine with "exposes no auth.login" no matter how the SDK was installed.
+//
+// Both shapes are accepted rather than only the observed one: this host does not pin the SDK
+// version, so narrowing to whichever happens to be installed today only moves the same failure.
+export function resolveCursorAuth(module: unknown): CursorLoginSdk["auth"] | undefined {
+  const candidate = module as {
+    auth?: Partial<CursorLoginSdk["auth"]>;
+    Cursor?: { auth?: Partial<CursorLoginSdk["auth"]> };
+  };
+  for (const auth of [candidate.Cursor?.auth, candidate.auth]) {
+    if (auth && typeof auth.login === "function") return auth as CursorLoginSdk["auth"];
+  }
+  return undefined;
+}

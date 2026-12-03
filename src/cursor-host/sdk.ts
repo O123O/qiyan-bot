@@ -75,7 +75,4 @@ export interface CursorAgentFactory {
 export interface CursorSdk {
   readonly Agent: CursorAgentFactory;
   readonly version?: string;
-  // The SDK's published local store. Present on builds that have it; the host reports its
-  // absence by name rather than answering a history read with an empty conversation.
-  readonly openDefaultLocalAgentStore?: (options: { workspaceRef: string }) => Promise<unknown>;
 }

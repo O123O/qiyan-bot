@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { AppError } from "../../src/core/errors.ts";
-import { runCursorLogin } from "../../src/cursor-host/login.ts";
-import { cursorKeyExpiryWarning, loadCursorSdk, readCursorApiKey } from "../../src/cursor-host/requirements.ts";
+import { runCursorLogin, resolveCursorAuth } from "../../src/cursor-host/login.ts";
+import {
+  cursorKeyExpiryWarning, cursorSqliteSpecifier, loadCursorLocalStore, loadCursorSdk, readCursorApiKey,
+} from "../../src/cursor-host/requirements.ts";
 
 async function authStore(contents: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "qiyan-cursor-auth-"));
@@ -101,4 +103,41 @@ test("a failed login is reported with its reason", async () => {
     print: () => undefined,
     sdk: { auth: { async login() { throw new Error("device flow timed out"); } } },
   }), /cursor login failed: device flow timed out/u);
+});
+
+// Everything below was established by probing the installed @cursor/sdk 1.5.3 rather than from
+// its documentation, and each case is one QiYan got wrong first: the login refused a machine
+// where login works, and the history read refused a store that is right there on disk.
+
+// `auth` is a static on the exported `Cursor` class, NOT a top-level export. Reading only the
+// top level made `cursor-login` answer "exposes no auth.login" on every machine.
+test("auth is found where the SDK actually puts it", () => {
+  const login = async () => ({ apiKey: "k" });
+  assert.ok(resolveCursorAuth({ Cursor: { auth: { login } } }), "Cursor.auth is the shipped location");
+  assert.ok(resolveCursorAuth({ auth: { login } }), "a top-level auth is still accepted");
+  assert.equal(resolveCursorAuth({ Cursor: {} }), undefined);
+  // An `auth` that is present but carries no callable login is not auth. Accepting it would
+  // trade a clear refusal for a TypeError mid-login.
+  assert.equal(resolveCursorAuth({ auth: { login: "soon" } }), undefined);
+});
+
+// The store ships on the `@cursor/sdk/sqlite` subpath. A bare specifier must stay bare so the
+// package's own exports map resolves it; a file path has a sibling of the same extension.
+test("the local store is addressed as the sibling of the SDK entry", () => {
+  assert.equal(cursorSqliteSpecifier("@cursor/sdk"), "@cursor/sdk/sqlite");
+  assert.equal(cursorSqliteSpecifier("/opt/@cursor/sdk/dist/esm/index.js"), "/opt/@cursor/sdk/dist/esm/sqlite.js");
+  assert.equal(cursorSqliteSpecifier("/opt/sdk/dist/cjs/index.cjs"), "/opt/sdk/dist/cjs/sqlite.cjs");
+});
+
+test("an SDK whose store cannot be loaded is named, not read as an empty conversation", async () => {
+  await assert.rejects(
+    () => loadCursorLocalStore(() => Promise.reject(new Error("ERR_MODULE_NOT_FOUND"))),
+    (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY" && /ERR_MODULE_NOT_FOUND/u.test(error.message),
+  );
+  await assert.rejects(
+    () => loadCursorLocalStore(() => Promise.resolve({})),
+    (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY" && /SqliteLocalAgentStore\.open/u.test(error.message),
+  );
+  const store = { open: async () => ({ runs: {}, runEvents: {} }) };
+  assert.equal(await loadCursorLocalStore(() => Promise.resolve({ SqliteLocalAgentStore: store })), store);
 });

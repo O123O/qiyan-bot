@@ -83,7 +83,7 @@ export function cursorKeyExpiryWarning(expiresAtMs: number | undefined, now = Da
 // it works when QiYan runs from source, which is how it is developed.
 export async function importCursorSdk(env: NodeJS.ProcessEnv = process.env): Promise<unknown> {
   const explicit = env.CURSOR_SDK_PATH;
-  if (explicit) return await import(pathToFileURL(explicit).href);
+  if (explicit) return await importCursorModule(explicit);
   try {
     // A dynamic specifier, so TypeScript does not demand a package this project deliberately
     // does not depend on. The SDK is the machine's, not QiYan's — exactly as the Claude Agent
@@ -95,4 +95,54 @@ export async function importCursorSdk(env: NodeJS.ProcessEnv = process.env): Pro
       "@cursor/sdk could not be resolved: install it and set CURSOR_SDK_PATH to its entry file "
       + `(${error instanceof Error ? error.message : String(error)})`);
   }
+}
+
+// The SDK's local agent store, which is where a Cursor worker's past actually lives.
+//
+// It is NOT on the main entry. Verified against @cursor/sdk 1.5.3: the store ships on the
+// `@cursor/sdk/sqlite` subpath as `SqliteLocalAgentStore`, and the main entry exports no
+// `openDefaultLocalAgentStore` at all — so the first wiring of this would have refused every
+// history read with "this @cursor/sdk exposes no local agent store".
+//
+// `open({ workspaceRef })` with no `stateRoot` resolves the SAME directory the SDK's own runs
+// write to — `~/.cursor/projects/<slug>/sdk-agent-store/<sha256(workspaceRef)>` — which is the
+// only reason reading it returns a worker's real conversation rather than an empty one.
+export interface CursorLocalStoreFactory {
+  open(options: { workspaceRef: string; stateRoot?: string }): Promise<unknown>;
+}
+
+// The entry path points at the SDK's main module; the store is its sibling. A bare specifier is
+// extended rather than rewritten, so a from-source run resolves `@cursor/sdk/sqlite` through the
+// package's own exports map instead of guessing at a file layout.
+export function cursorSqliteSpecifier(sdkPath: string): string {
+  // A scoped package name contains a slash too ("@cursor/sdk"), so "looks like a path" is the
+  // same test the importer uses, not "contains a separator".
+  if (!isModulePath(sdkPath)) return `${sdkPath}/sqlite`;
+  return sdkPath.replace(/(^|[\\/])index(\.[^\\/.]+)$/u, "$1sqlite$2");
+}
+
+function isModulePath(specifier: string): boolean {
+  return specifier.startsWith(".") || specifier.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(specifier);
+}
+
+export async function loadCursorLocalStore(importer: () => Promise<unknown>): Promise<CursorLocalStoreFactory> {
+  let module: unknown;
+  try {
+    module = await importer();
+  } catch (error) {
+    throw new AppError("UNSUPPORTED_CAPABILITY",
+      `@cursor/sdk exposes no local agent store on this machine: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const factory = (module as { SqliteLocalAgentStore?: Partial<CursorLocalStoreFactory> }).SqliteLocalAgentStore;
+  if (!factory || typeof factory.open !== "function") {
+    throw new AppError("UNSUPPORTED_CAPABILITY", "@cursor/sdk/sqlite exposes no SqliteLocalAgentStore.open");
+  }
+  return factory as CursorLocalStoreFactory;
+}
+
+// A path is made a file URL; a bare specifier is left alone so the package's own exports map
+// resolves it. `pathToFileURL` applied to `@cursor/sdk` yields a file under the CWD, which is
+// nowhere, and the import fails with "not installed" on a machine where it IS installed.
+export async function importCursorModule(specifier: string): Promise<unknown> {
+  return await import(isModulePath(specifier) ? pathToFileURL(specifier).href : specifier);
 }
