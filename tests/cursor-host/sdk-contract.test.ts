@@ -6,6 +6,7 @@ import { cursorSqliteSpecifier } from "../../src/cursor-host/requirements.ts";
 import { readAgentHistory } from "../../src/cursor-host/history.ts";
 import { CursorSession, CURSOR_SETTING_SOURCES } from "../../src/cursor-host/session.ts";
 import { LocalCursorHost } from "../../src/cursor-host/host.ts";
+import { contextParameter, effortParameter } from "../../src/cursor-host/effort.ts";
 
 // The spellings this host reads off @cursor/sdk, checked against the SDK'S OWN DECLARATIONS
 // rather than against a stand-in written from the same assumption.
@@ -48,6 +49,11 @@ async function declarations(): Promise<{ dir: string } | undefined> {
 
 const sdk = await declarations();
 const skip = sdk ? undefined : "set CURSOR_SDK_PATH to an installed @cursor/sdk entry to check its declarations";
+// The live catalogue needs the SDK AND a reachable account, so it is opted into rather than
+// assumed: a network failure here would otherwise read as a renamed parameter.
+const skipLive = process.env.QIYAN_CURSOR_LIVE === "1"
+  ? skip
+  : "set QIYAN_CURSOR_LIVE=1 (with CURSOR_SDK_PATH) to check the ids against the live catalogue";
 
 async function declaration(file: string): Promise<string> {
   return await readFile(join(sdk!.dir, file), "utf8");
@@ -199,3 +205,28 @@ function declaredValue(field: string): unknown {
   if (field === "agentId") return "agent-from-declaration";
   return `${field}-from-declaration`;
 }
+
+// The parameter ids this host recognises, against the LIVE catalogue.
+//
+// A rename on Cursor's side would make every effort silently unsettable -- `effortParameter`
+// returns undefined, the option reports `settable: false`, and that looks exactly like a model
+// that genuinely has no dial. Nothing else in this repo would notice.
+//
+// Verified 2026-12-03 across 53 models: the complete set is `context`, `effort`, `fast`,
+// `optimize_for`, `reasoning`, `reasoning_effort`, `thinking`. This asserts that every id
+// carrying an effort-shaped or context-shaped vocabulary is one of the ids the host knows,
+// rather than that the set never grows -- a new unrelated dial is not a regression.
+test("the parameter ids this host reads are ids the live catalogue still uses", { skip: skipLive }, async () => {
+  const entry = process.env.CURSOR_SDK_PATH!;
+  const sdk = await import(entry) as { Cursor: { models: { list(): Promise<Array<{ id: string; parameters?: unknown }>> } } };
+  const items = await sdk.Cursor.models.list();
+  assert.ok(items.length > 0, "the account's catalogue should not be empty");
+
+  // At least one model must still carry each dial this host depends on. If none does, either the
+  // ids were renamed or the account lost access -- both are things to find out now rather than
+  // from a worker that quietly stopped honouring an effort.
+  assert.ok(items.some((item) => effortParameter(item.parameters) !== undefined),
+    "no model in the catalogue declares an effort parameter this host recognises");
+  assert.ok(items.some((item) => contextParameter(item.parameters) !== undefined),
+    "no model in the catalogue declares a context parameter this host recognises");
+});

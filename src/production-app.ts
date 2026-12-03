@@ -102,7 +102,7 @@ import { BackgroundFailureStore } from "./storage/background-failure-store.ts";
 import { ConversationStore, type ChatAcceptanceEffects } from "./storage/conversation-store.ts";
 import { conversationCutoverNeedsAssistantHistory, finalizeConversationCutover, preflightConversationCutover, runConversationRoutingBackfill } from "./storage/conversation-cutover.ts";
 import { OperationStore, type RecoverableOperation } from "./storage/operation-store.ts";
-import { SessionControlStore } from "./storage/session-control-store.ts";
+import { optionSlot, SessionControlStore } from "./storage/session-control-store.ts";
 import { ManagedEpochStore } from "./storage/managed-epoch-store.ts";
 import { SessionDeliveryProgressStore } from "./storage/session-delivery-progress-store.ts";
 import { SessionDashboardStore } from "./storage/session-dashboard-store.ts";
@@ -743,6 +743,63 @@ function stringField(value: unknown, key: string): string | undefined {
   return typeof field === "string" && field.length > 0 ? field : undefined;
 }
 
+// Did the pending setting this operation wrote actually commit?
+//
+// `set_reasoning_effort` takes QiYan's ladder and stores what the PROVIDER declares: `medium` on
+// a model offering only low|high|max commits as `low`. Comparing the store against `args.effort`
+// -- the word the caller used -- would then be false for a write that HAPPENED, and the branch
+// would report `failRecoveredNoEffect`: a false claim of no effect about a setting the next turn
+// will run at. So the proof reads what the operation recorded that it resolved to.
+//
+// The `args` fallback is not cosmetic. An operation WRITTEN by the previous binary and RECOVERED
+// by this one has no `resolved` in its receipt and a canonical value in the store.
+//
+// A model is never resolved, so that branch reads its argument.
+export function provenPendingSetting(
+  kind: string,
+  settings: { model?: string; effort?: string },
+  args: { model?: unknown; effort?: unknown },
+  receipt?: unknown,
+): boolean {
+  if (kind === "set_session_model") return settings.model === args.model;
+  const resolved = (receipt as { resolved?: unknown } | undefined)?.resolved;
+  const expected = typeof resolved === "string" ? resolved : args.effort;
+  return settings.effort === expected;
+}
+
+// Built from the operation's RECEIPT on both paths -- live and recovered -- so the two cannot
+// name different things. A shared builder over different inputs would not have been enough: the
+// drop is destructive, so the post-crash store has nothing to rebuild the list from.
+export function modelChangeNotice(nickname: string, model: string, dropped: readonly string[]): string {
+  const base = `${nickname} will use model ${model} on its next turn`;
+  return dropped.length === 0 ? base : `${base}; cleared ${dropped.join(", ")}, which ${model} does not offer`;
+}
+
+// Read through `optionSlot`, the one place that knows column-versus-JSON, so the proof can
+// never look in a different slot from the one the write used.
+export function provenPendingOption(
+  settings: { model?: string; effort?: string; options?: Record<string, string> },
+  option: string,
+  value: string,
+): boolean {
+  if (optionSlot(option) === "column") return (option === "model" ? settings.model : settings.effort) === value;
+  return settings.options?.[option] === value;
+}
+
+// `set_option` is a front door: `model` and `effort` are delegated to the tools that own them,
+// so the write that happened was theirs, and recovery must settle it as theirs. Returning the
+// kind AND the arguments in that kind's spelling keeps the live path and the recovery path
+// reading one record in one vocabulary.
+export function delegatedSettingOperation(
+  kind: string,
+  args: { option?: unknown; value?: unknown; model?: unknown; effort?: unknown },
+): { kind: string; args: { model?: unknown; effort?: unknown } } {
+  if (kind !== "set_option") return { kind, args };
+  if (args.option === "model") return { kind: "set_session_model", args: { model: args.value } };
+  if (args.option === "effort") return { kind: "set_reasoning_effort", args: { effort: args.value } };
+  return { kind, args };
+}
+
 export function recoverableOperationTarget(
   operation: Pick<RecoverableOperation, "kind" | "args" | "receipt">
     & Partial<Pick<RecoverableOperation, "state" | "recoveryProtocol">>,
@@ -765,6 +822,7 @@ export function recoverableOperationTarget(
     case "collect_messages":
     case "set_session_model":
     case "set_reasoning_effort":
+    case "set_option":
     case "rename_session":
       return { policy: "local" };
     case "compact_session": {
@@ -3350,7 +3408,10 @@ export async function buildProductionApp(
     {
       name: "dashboard",
       start: async () => {
-        dashboard = new SessionDashboard(dashboardStore, registry, sessionControls, { root: assistantDir, path: dashboardPath });
+        dashboard = new SessionDashboard(dashboardStore, registry, sessionControls, {
+          root: assistantDir, path: dashboardPath,
+          sessionOptions: (endpointId, threadId, mappingId) => sessions?.sessionOptions(endpointId, threadId, mappingId),
+        });
         try { await dashboard.initializeAndRender(); }
         catch (error) { queueDashboardWarning(); throw error; }
       },
@@ -4137,6 +4198,7 @@ export async function buildProductionApp(
             ? assistantCurrentSettings
             : dashboardStore.facts({ endpointId, threadId }).currentSettings,
           (id: string) => providerRegistry.require(id).capabilities.supportsGoals,
+          (id: string) => providerRegistry.require(id).capabilities.settableOptions,
         );
         // An upstream failure that produced nothing is worth trying again; the worker used to be
         // finished for the day instead. Bounded, because a provider at capacity is not helped by
@@ -4640,7 +4702,11 @@ export async function buildProductionApp(
   }
 
   function buildActions(): Partial<Record<AssistantToolName, (args: any, context: any) => Promise<any>>> {
-    return {
+    // Named rather than returned directly so `set_option` can delegate `model` and `effort` to
+    // the tools that already own them, instead of giving one setting a second write path and a
+    // second proof branch.
+    const actionOf = (name: AssistantToolName) => built[name]!;
+    const built: Partial<Record<AssistantToolName, (args: any, context: any) => Promise<any>>> = {
       list_managed_sessions: async () => {
         const snapshot = registry.managedSnapshot();
         // Annotate each session with its provider (codex/claude) so the assistant can
@@ -5067,30 +5133,87 @@ export async function buildProductionApp(
       },
       set_session_model: async (args, context) => {
         assertSettingsSettable(args.nickname, "model");
-        if (args.nickname === "assistant") {
-          const identity = registry.snapshot().assistant;
-          await sessions.setModelForIdentity(identity.endpoint, identity.thread_id, assistantMappingId, args.model);
-        } else {
-          await sessions.setModel(args.nickname, args.model);
+        // Plan, CHECKPOINT, then write. The drop is destructive, so after a crash the store
+        // cannot say what was removed: a recovered notice built from the store would name
+        // nothing while the live one named `effort`. The receipt is the durable record both are
+        // built from.
+        const identity = args.nickname === "assistant"
+          ? (() => { const it = registry.snapshot().assistant; return { endpoint: it.endpoint, thread_id: it.thread_id, mapping_id: assistantMappingId }; })()
+          : undefined;
+        const dropped = identity
+          ? await sessions.planModelChange(identity.endpoint, identity.thread_id, identity.mapping_id, args.model)
+          : await sessions.planModelChangeFor(args.nickname, args.model);
+        context.checkpoint({ dropped });
+        if (identity) sessions.commitModelChange(identity.endpoint, identity.thread_id, identity.mapping_id, args.model, dropped);
+        else {
+          sessions.commitModelChangeFor(args.nickname, args.model, dropped);
           dashboardStore.markDirty();
           await renderDashboardSafely();
         }
-        const body = `${args.nickname} will use model ${args.model} on its next turn`;
+        const body = modelChangeNotice(args.nickname, args.model, dropped);
         prepareToolSystemNotice(context.operationId, context.attemptId, body);
-        return { pending: true };
+        // A display concern, backgrounded AFTER the notice. Awaiting it here would put a
+        // catalogue fetch inside the durable-operation wrapper, where a throw becomes
+        // OPERATION_UNCERTAIN for a write that definitely committed.
+        refreshOptionProjectionFor(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
+        return { pending: true, dropped };
       },
       set_reasoning_effort: async (args, context) => {
         assertReasoningEffortSupported(args.nickname);
-        if (args.nickname === "assistant") {
-          const identity = registry.snapshot().assistant;
-          await sessions.setEffortForIdentity(identity.endpoint, identity.thread_id, assistantMappingId, args.effort);
-        } else {
-          await sessions.setEffort(args.nickname, args.effort);
+        // Resolve, CHECKPOINT, then write. The checkpoint has to precede the write: it is what
+        // the recovery proof compares the store against, and a crash between a write of `low`
+        // and a receipt still saying `medium` would make a setting that committed read as
+        // having had no effect.
+        const identity = args.nickname === "assistant"
+          ? (() => { const it = registry.snapshot().assistant; return { endpoint: it.endpoint, thread_id: it.thread_id, mapping_id: assistantMappingId }; })()
+          : undefined;
+        const resolved = identity
+          ? await sessions.resolveEffortForIdentity(identity.endpoint, identity.thread_id, identity.mapping_id, args.effort)
+          : await sessions.resolveEffort(args.nickname, args.effort);
+        context.checkpoint({ resolved });
+        if (identity) sessions.commitEffortForIdentity(identity.endpoint, identity.thread_id, identity.mapping_id, resolved);
+        else {
+          sessions.commitEffort(args.nickname, resolved);
           dashboardStore.markDirty();
           await renderDashboardSafely();
         }
-        const body = `${args.nickname} will use reasoning effort ${args.effort} on its next turn`;
+        // The notice names what will actually run. Reporting `medium` while running `low` -- the
+        // case on a model that offers neither -- is the kind of confident wrong answer this
+        // codebase refuses elsewhere.
+        const body = resolved === args.effort
+          ? `${args.nickname} will use reasoning effort ${args.effort} on its next turn`
+          : `${args.nickname} will use reasoning effort ${resolved} on its next turn (${args.effort} is not offered by its model)`;
         prepareToolSystemNotice(context.operationId, context.attemptId, body);
+        refreshOptionProjectionFor(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
+        return { pending: true, resolved };
+      },
+      get_options: async (args) => {
+        const identity = args.nickname === "assistant"
+          ? (() => { const it = registry.snapshot().assistant; return { endpoint: it.endpoint, thread_id: it.thread_id, mapping_id: assistantMappingId }; })()
+          : undefined;
+        const options = identity
+          ? await sessions.optionsForIdentity(identity.endpoint, identity.thread_id, identity.mapping_id, args.option)
+          : await sessions.options(args.nickname, args.option);
+        return { options };
+      },
+      set_option: async (args, context) => {
+        // `model` and `effort` keep their own tools and their own proofs. Routing them through
+        // here would give one setting two write paths and two proof branches.
+        if (args.option === "model") return await actionOf("set_session_model")({ nickname: args.nickname, model: args.value }, context);
+        if (args.option === "effort") return await actionOf("set_reasoning_effort")({ nickname: args.nickname, effort: args.value }, context);
+        assertSettingsSettable(args.nickname, args.option);
+        const identity = args.nickname === "assistant"
+          ? (() => { const it = registry.snapshot().assistant; return { endpoint: it.endpoint, thread_id: it.thread_id, mapping_id: assistantMappingId }; })()
+          : undefined;
+        if (identity) await sessions.setOptionForIdentity(identity.endpoint, identity.thread_id, identity.mapping_id, args.option, args.value);
+        else {
+          await sessions.setOption(args.nickname, args.option, args.value);
+          dashboardStore.markDirty();
+          await renderDashboardSafely();
+        }
+        const body = `${args.nickname} will use ${args.option} ${args.value} on its next turn`;
+        prepareToolSystemNotice(context.operationId, context.attemptId, body);
+        refreshOptionProjectionFor(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
         return { pending: true };
       },
       get_goal: async (args) => {
@@ -5182,6 +5305,7 @@ export async function buildProductionApp(
       ),
       get_slack_mentions: async (args) => requireSlackContext().mentions(args.date_from),
     };
+    return built;
   }
 
   function queueStartupWarnings(): void {
@@ -5446,7 +5570,7 @@ export async function buildProductionApp(
     const session = registry.get(nickname);
     if (!session) return;
     const capabilities = providerRegistry.describe(session.endpoint)?.capabilities;
-    if (capabilities && !capabilities.supportsReasoningEffort) {
+    if (capabilities && !capabilities.settableOptions.includes("effort")) {
       throw new AppError("UNSUPPORTED_CAPABILITY",
         `${nickname} runs on a ${providerRegistry.providerId(session.endpoint)} endpoint, which has no separate reasoning effort: it is part of the model id`);
     }
@@ -6239,18 +6363,49 @@ export async function buildProductionApp(
               else throw new OperationRecoveryPendingError("worker compaction completion is not yet visible");
             }
           }
-        } else if (operation.kind === "set_session_model" || operation.kind === "set_reasoning_effort") {
+        } else if (operation.kind === "set_session_model" || operation.kind === "set_reasoning_effort" || operation.kind === "set_option") {
           const session = args.nickname === "assistant"
             ? { endpoint: assistantEndpoint.id, thread_id: registry.snapshot().assistant.thread_id, mapping_id: assistantMappingId }
             : registry.get(args.nickname);
           const settings = session ? sessionControls.settings(session.endpoint, session.thread_id, session.mapping_id) : {};
-          const proven = operation.kind === "set_session_model" ? settings.model === args.model : settings.effort === args.effort;
-          if (proven) await succeedRecovered(operation, { pending: true }, () => {
+          // `set_option` DELEGATES `model` and `effort` to the two tools that own them, so
+          // recovery has to settle it as the kind that actually ran. Proving a delegated effort
+          // against `args.value` would compare the store's RESOLVED value against the caller's
+          // unresolved word and report a committed setting as having had no effect -- the same
+          // false proof the receipt comparison exists to prevent, arriving by another door.
+          const { kind: settingKind, args: settingArgs } = delegatedSettingOperation(operation.kind, args);
+          const proven = settingKind === "set_option"
+            // Only an option with its own slot reaches here. `optionSlot` is what decides which
+            // slot that is, on both the write and this read.
+            ? provenPendingOption(settings, String(args.option), String(args.value))
+            : provenPendingSetting(settingKind, settings, settingArgs, operation.receipt);
+          // The receipt carries what the live call returned (`dropped`, `resolved`), so a
+          // replayed call answers with the same record. Spread only when it IS a record: these
+          // three kinds only ever checkpoint an object, and a non-object would otherwise spread
+          // its index keys rather than fail.
+          const settingReceipt = operation.receipt;
+          const replayed = settingReceipt !== null && typeof settingReceipt === "object" && !Array.isArray(settingReceipt)
+            ? settingReceipt as Record<string, unknown>
+            : {};
+          if (proven) await succeedRecovered(operation, { pending: true, ...replayed }, () => {
             if (args.nickname !== "assistant") dashboardStore.markDirty();
-            const body = operation.kind === "set_session_model"
-              ? `${args.nickname} will use model ${args.model} on its next turn`
-              : `${args.nickname} will use reasoning effort ${args.effort} on its next turn`;
-            prepareToolSystemNotice(operation.id, operation.attemptId, body);
+            const receipt = operation.receipt as { resolved?: unknown; dropped?: unknown } | undefined;
+            const recoveredDrops = Array.isArray(receipt?.dropped) ? receipt.dropped.map(String) : [];
+            if (settingKind === "set_session_model") {
+              prepareToolSystemNotice(operation.id, operation.attemptId,
+                modelChangeNotice(args.nickname, String(settingArgs.model), recoveredDrops));
+              return;
+            }
+            if (settingKind === "set_reasoning_effort") {
+              const resolved = receipt?.resolved;
+              prepareToolSystemNotice(operation.id, operation.attemptId,
+                typeof resolved === "string" && resolved !== settingArgs.effort
+                  ? `${args.nickname} will use reasoning effort ${resolved} on its next turn (${settingArgs.effort} is not offered by its model)`
+                  : `${args.nickname} will use reasoning effort ${settingArgs.effort} on its next turn`);
+              return;
+            }
+            prepareToolSystemNotice(operation.id, operation.attemptId,
+              `${args.nickname} will use ${args.option} ${args.value} on its next turn`);
           });
           else failRecoveredNoEffect(operation.id, "pending session setting was not committed");
         } else if (["create_session", "adopt_session"].includes(operation.kind)) {
@@ -6654,6 +6809,37 @@ export async function buildProductionApp(
     }, RUNTIME_RESTART_RESUME_MESSAGE);
   }
 
+  // After a set, for ONE endpoint. The resume-loop caller passes no filter deliberately; a tool
+  // that cannot name its session's endpoint must refresh nothing rather than every endpoint on
+  // the machine. Not reachable today -- the set would already have thrown on an unknown
+  // nickname -- and an explicit guard is cheaper than that reasoning.
+  function refreshOptionProjectionFor(endpointId: string | undefined): void {
+    if (endpointId === undefined) return;
+    refreshOptionProjection(endpointId);
+  }
+
+  function refreshOptionProjection(endpointFilter?: string): void {
+    const service = sessions;
+    if (!service) return;
+    const byEndpoint = new Map<string, Array<{ thread_id: string; mapping_id: string }>>();
+    for (const session of Object.values(registry.managedSnapshot().sessions)) {
+      if (endpointFilter && session.endpoint !== endpointFilter) continue;
+      const list = byEndpoint.get(session.endpoint) ?? [];
+      list.push({ thread_id: session.thread_id, mapping_id: session.mapping_id });
+      byEndpoint.set(session.endpoint, list);
+    }
+    for (const [endpointId, group] of byEndpoint) {
+      runBackground(
+        async () => {
+          await service.refreshSessionOptions(endpointId, group);
+          dashboardStore.markDirty();
+          await renderDashboardSafely();
+        },
+        () => recordBackgroundFailure("session option projection"),
+      );
+    }
+  }
+
   async function resumeManagedSessions(endpointFilter?: string, options: {
     unavailableOnly?: boolean;
     keys?: readonly ManagedRetryKey[];
@@ -6718,6 +6904,15 @@ export async function buildProductionApp(
       }
     }
     if (exactKeys) for (const key of exactKeys) if (!seenKeys.has(key)) settledKeys.push(key);
+    // The panel's option projection, refreshed ONCE PER ENDPOINT and in the background.
+    //
+    // This loop IS startup recovery, and `listModels` is an uncached paginated request, so a
+    // per-session fetch would mean N fetches of one catalogue inside a startup with a <15s
+    // budget. Backgrounded for the same reason the Claude goal resume above is: a slow or
+    // unreachable catalogue must not delay or fail a resume. Nothing downstream waits on it --
+    // until it lands the panel renders the session's options as unknown, which is a state it
+    // displays rather than an empty list pretending the model has no options.
+    refreshOptionProjection(endpointFilter);
     return { restored: restoredKeys.length > 0, restoredKeys, settledKeys, failures };
   }
 

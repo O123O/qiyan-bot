@@ -63,6 +63,18 @@ export const AutoSessionInfoSchema = z.object({
   reasoning_effort: z.object({ current: z.string().nullable(), pending: z.string().nullable() }).strict(),
   token_usage: DashboardTokenUsageSchema.nullable(),
   goal: DashboardGoalSchema.nullable(),
+  // Every settable option, including the two above. `values` is DELIBERATELY excluded: this
+  // file is rendered on every dirty render and read by the assistant, and writing every declared
+  // value of every option of every session into it is bloat for a list only `get_options` needs.
+  //
+  // Absent means NOT REFRESHED YET, which the panel shows as unknown -- not as "this model has
+  // no options", which an empty array would claim.
+  options: z.array(z.object({
+    name: z.string().min(1),
+    settable: z.boolean(),
+    requested: z.string().nullable(),
+    applied: z.string().nullable(),
+  }).strict()).optional(),
   observed_at: timestamp.nullable(),
 }).strict();
 

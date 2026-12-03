@@ -80,9 +80,36 @@ function resolveEffort(parameter, requested) {
     const rank = RANKS.get(value);
     return rank === void 0 ? [] : [{ value, rank }];
   }).sort((left, right) => left.rank - right.rank);
-  if (ranked.length === 0) return parameter.values[0];
+  if (ranked.length === 0) {
+    throw new AppError(
+      "UNSUPPORTED_CAPABILITY",
+      `none of this model's reasoning efforts are ones QiYan can rank: ${parameter.values.join(", ")}`
+    );
+  }
   const atOrBelow = ranked.filter((entry) => entry.rank <= wanted);
   return (atOrBelow.at(-1) ?? ranked[0]).value;
+}
+function resolveStoredEffort(parameter, stored) {
+  if (parameter.values.includes(stored)) return stored;
+  if (!isCanonicalEffort(stored)) {
+    throw new AppError(
+      "UNSUPPORTED_CAPABILITY",
+      `unknown reasoning effort ${stored}; this model offers ${parameter.values.join(", ")}`
+    );
+  }
+  return resolveEffort(parameter, stored);
+}
+var CONTEXT_PARAMETER_IDS = /* @__PURE__ */ new Set(["context"]);
+function contextParameter(parameters) {
+  if (!Array.isArray(parameters)) return void 0;
+  for (const raw of parameters) {
+    const id = typeof raw?.id === "string" ? raw.id : void 0;
+    if (id === void 0 || !CONTEXT_PARAMETER_IDS.has(id)) continue;
+    const values = Array.isArray(raw.values) ? raw.values.flatMap((entry) => typeof entry?.value === "string" && entry.value.length > 0 ? [entry.value] : []) : [];
+    if (values.length === 0) return void 0;
+    return { id, values };
+  }
+  return void 0;
 }
 
 // src/cursor-host/history.ts
@@ -486,7 +513,9 @@ var LocalCursorHost = class {
         // would make `medium` unsettable on a model that jumps low -> high, which is the case
         // this mapping exists to handle. A model with no dial advertises none, so the tool layer
         // refuses by name instead of accepting a setting with nowhere to go.
-        supportedReasoningEfforts: parameter === void 0 ? [] : CANONICAL_EFFORTS.map((reasoningEffort) => ({ reasoningEffort }))
+        supportedReasoningEfforts: parameter === void 0 ? [] : CANONICAL_EFFORTS.map((reasoningEffort) => ({ reasoningEffort })),
+        ...parameter === void 0 ? {} : { effortParameter: parameter },
+        ...contextParameter(item.parameters) === void 0 ? {} : { contextLengths: contextParameter(item.parameters).values }
       };
     });
   }
@@ -510,19 +539,45 @@ var LocalCursorHost = class {
   // The model this turn runs on, as the SDK wants it: an id plus the parameters that carry the
   // owner's reasoning effort ON THAT MODEL. A plain string is NOT accepted by the SDK -- it
   // reads `.id` off this value and throws `Cannot use this model: undefined` otherwise.
-  async selection(model, effort, sessionModel) {
-    if (model === void 0 && effort === void 0) return void 0;
+  // Resolve what STORAGE holds against what the model DECLARES.
+  //
+  // Storage holds one vocabulary -- the provider's own -- because resolution happens at set
+  // time. So a declared value passes through untouched, and that is the ordinary path.
+  //
+  // The ladder fallback is PERMANENT, not transitional. A row written by an earlier binary holds
+  // a canonical word (`medium`), and Cursor is `settingsPersistNatively: false`, so
+  // `consumeSettingsIfNative` never clears a pending setting: a stale value lives for the life of
+  // the SESSION, not of a release. Refusing it here would fail every turn of that session until
+  // someone happened to set the effort again. `refreshSessionOptions` rewrites such rows in the
+  // background, so this becomes removable on EVIDENCE -- no stale rows left -- rather than on a
+  // calendar.
+  async selection(model, effort, sessionModel, contextLen) {
+    if (model === void 0 && effort === void 0 && contextLen === void 0) return void 0;
     const id = model ?? sessionModel;
-    if (effort === void 0) return { id };
-    if (!isCanonicalEffort(effort)) {
-      throw new AppError("UNSUPPORTED_CAPABILITY", `unknown reasoning effort: ${effort}`);
-    }
+    if (effort === void 0 && contextLen === void 0) return { id };
     const entry = (await this.catalogue()).find((candidate) => candidate.id === id);
-    const parameter = entry === void 0 ? void 0 : effortParameter(entry.parameters);
-    if (parameter === void 0) {
-      throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
+    const params = [];
+    if (effort !== void 0) {
+      const parameter = entry === void 0 ? void 0 : effortParameter(entry.parameters);
+      if (parameter === void 0) {
+        throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
+      }
+      params.push({ id: parameter.id, value: resolveStoredEffort(parameter, effort) });
     }
-    return { id, params: [{ id: parameter.id, value: resolveEffort(parameter, effort) }] };
+    if (contextLen !== void 0) {
+      const parameter = entry === void 0 ? void 0 : contextParameter(entry.parameters);
+      if (parameter === void 0) {
+        throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no context length to set`);
+      }
+      if (!parameter.values.includes(contextLen)) {
+        throw new AppError(
+          "UNSUPPORTED_CAPABILITY",
+          `unknown context length ${contextLen}; ${id} offers ${parameter.values.join(", ")}`
+        );
+      }
+      params.push({ id: parameter.id, value: contextLen });
+    }
+    return { id, params };
   }
   // The agents the SDK's own local store holds for a workspace. This answers "what Cursor
   // sessions exist here", which is what adoption needs; it does NOT answer "which agent did
@@ -575,7 +630,7 @@ var LocalCursorHost = class {
   }
   async send(sessionId, uuid, text, options) {
     const session = this.require(sessionId);
-    const model = await this.selection(options?.model, options?.effort, session.model);
+    const model = await this.selection(options?.model, options?.effort, session.model, options?.contextLen);
     return await session.send(uuid, text, {
       ...options?.images ? { images: options.images } : {},
       ...model === void 0 ? {} : { model }

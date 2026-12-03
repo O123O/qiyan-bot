@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { READ_ONLY_TOOLS } from "../src/assistant/tools.ts";
 import {
   assistantEventIsActionable,
   createOperationReconciliationLoop,
@@ -42,6 +43,10 @@ import {
   parseEndpointLifecycleCheckpoint,
   recoverablePhase,
   prepareAssistantWebCommentary,
+  provenPendingSetting,
+  provenPendingOption,
+  delegatedSettingOperation,
+  modelChangeNotice,
   routeLifecycleNotification,
   processWorkerTerminalNotification,
   stopOperationRecoveryBeforeTools,
@@ -4046,4 +4051,95 @@ test("an intact verdict without a pid still says the runtime is up", () => {
     new AppError("ENDPOINT_UNAVAILABLE", "adapter refused"));
   assert.match(settled.message, /was not stopped \(it is still serving\): adapter refused/u);
   assert.equal(observedOutcome(settled), "no_effect");
+});
+
+// The legacy effort tool's recovery proof, as a named predicate rather than a comparison buried
+// in the recovery switch.
+//
+// WHY THIS EXISTS. `set_reasoning_effort` takes QiYan's ladder and now stores the value the
+// PROVIDER declares: `medium` on a model offering only low|high|max is stored as `low`. The
+// proof used to compare the store against `args.effort` -- the UNRESOLVED word -- so the moment
+// resolution moved to set time, a setting that committed and that the next turn will run at
+// would have read as `failRecoveredNoEffect`: a false claim of NO EFFECT about a write that
+// happened. That is the same class of false proof this codebase refuses elsewhere.
+//
+// The fallback is not cosmetic. An operation WRITTEN by the previous binary and RECOVERED by
+// this one has no `resolved` in its receipt and a canonical value in the store, so the proof
+// must still pass for it.
+test("the legacy effort proof reads what was stored, not the word the caller used", () => {
+  const proven = (settings: { model?: string; effort?: string }, args: Record<string, unknown>, receipt?: unknown) =>
+    provenPendingSetting("set_reasoning_effort", settings, args, receipt);
+
+  // Resolved at set time: the store holds `low`, the caller said `medium`. Proven.
+  assert.equal(proven({ effort: "low" }, { effort: "medium" }, { resolved: "low" }), true,
+    "a resolved effort that committed must not be reported as having had no effect");
+
+  // Written by the previous binary: no `resolved`, canonical value in the store. Still proven.
+  assert.equal(proven({ effort: "medium" }, { effort: "medium" }), true,
+    "an operation recovered across the upgrade has no receipt to read");
+
+  // Nothing committed. Not proven -- the branch that reports no effect must still be reachable.
+  assert.equal(proven({}, { effort: "medium" }, { resolved: "low" }), false);
+  assert.equal(proven({ effort: "high" }, { effort: "medium" }, { resolved: "low" }), false,
+    "a DIFFERENT value in the store is not this operation's effect");
+
+  // A model is never resolved, so the model branch reads its argument and ignores any receipt.
+  assert.equal(provenPendingSetting("set_session_model", { model: "opus" }, { model: "opus" }), true);
+  assert.equal(provenPendingSetting("set_session_model", { model: "opus" }, { model: "sonnet" }), false);
+});
+
+// A read must be classified as a read. Missing READ_ONLY_TOOLS would make `get_options`
+// side_effecting, and a crash would then leave an operation row no branch can settle --
+// uncertain forever, for a question that changed nothing.
+test("get_options is a read, and set_option is not", () => {
+  assert.equal(READ_ONLY_TOOLS.has("get_options"), true);
+  assert.equal(READ_ONLY_TOOLS.has("set_option"), false);
+});
+
+// The notice a model change produces, live and after recovery, built from ONE record.
+//
+// The drop is destructive: once `effort` is cleared, the store cannot say it was ever there. A
+// recovered notice rebuilt from the store would name nothing while the live one named `effort`.
+// So both are built from the receipt, and this asserts the text they share.
+test("a model change names what it dropped, in the live notice and the recovered one", () => {
+  assert.equal(modelChangeNotice("payments", "gemini-3.1-pro", []),
+    "payments will use model gemini-3.1-pro on its next turn");
+  const dropped = modelChangeNotice("payments", "gemini-3.1-pro", ["effort", "context_len"]);
+  assert.match(dropped, /cleared effort, context_len, which gemini-3\.1-pro does not offer/u);
+});
+
+// `set_option` carries the option's NAME, so its proof has to look in the slot the write used.
+// Only options with their OWN slot reach this: `model` and `effort` are delegated, and settle
+// through the kind that actually performed the write (see the test below).
+test("the set_option proof reads the slot its write used", () => {
+  assert.equal(provenPendingOption({ options: { context_len: "1m" } }, "context_len", "1m"), true);
+  assert.equal(provenPendingOption({ options: { context_len: "300k" } }, "context_len", "1m"), false);
+  assert.equal(provenPendingOption({}, "context_len", "1m"), false);
+});
+
+// `set_option` is a front door: `model` and `effort` are performed by the tools that own them,
+// so recovery has to settle them as THOSE kinds.
+//
+// The defect this closes: `set_option('effort','medium')` on a model offering only low|high|max
+// stores `low` and checkpoints `{resolved:'low'}`. Settling it as `set_option` would compare the
+// store against the caller's unresolved `medium`, find them different, and report
+// `failRecoveredNoEffect` -- a false claim of no effect about a setting that committed and that
+// the next turn runs at. The same door dropped the dropped-option list from a model change's
+// recovered notice, which reaches Claude and Codex too.
+test("a delegated set_option settles as the kind that performed the write", () => {
+  assert.deepEqual(delegatedSettingOperation("set_option", { option: "effort", value: "medium" }),
+    { kind: "set_reasoning_effort", args: { effort: "medium" } });
+  assert.deepEqual(delegatedSettingOperation("set_option", { option: "model", value: "opus" }),
+    { kind: "set_session_model", args: { model: "opus" } });
+  // An option with its own slot is nobody else's write.
+  assert.deepEqual(delegatedSettingOperation("set_option", { option: "context_len", value: "1m" }),
+    { kind: "set_option", args: { option: "context_len", value: "1m" } });
+  // The two tools called directly are untouched.
+  assert.deepEqual(delegatedSettingOperation("set_reasoning_effort", { effort: "high" }),
+    { kind: "set_reasoning_effort", args: { effort: "high" } });
+
+  // And the proof that then runs is the receipt-reading one, so the resolved value proves it.
+  const { kind, args } = delegatedSettingOperation("set_option", { option: "effort", value: "medium" });
+  assert.equal(provenPendingSetting(kind, { effort: "low" }, args, { resolved: "low" }), true,
+    "a delegated effort that resolved and committed must not be reported as having had no effect");
 });

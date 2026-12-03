@@ -1,7 +1,7 @@
 import { AppError } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorModelSelection, CursorSdk } from "./sdk.ts";
-import { CANONICAL_EFFORTS, effortParameter, isCanonicalEffort, resolveEffort } from "./effort.ts";
+import { CANONICAL_EFFORTS, contextParameter, effortParameter, resolveStoredEffort } from "./effort.ts";
 import { readAgentHistory, type CursorHistoryTurn, type LocalAgentStoreLike } from "./history.ts";
 import {
   CursorSession, type CursorSessionEvent, type CursorSessionStatus, type CursorSteerResult,
@@ -37,12 +37,19 @@ export interface CursorSendRequest {
   readonly images?: ReadonlyArray<Record<string, unknown>>;
   readonly model?: string;
   readonly effort?: string;
+  readonly contextLen?: string;
 }
 
 export interface CursorModelView {
   readonly id: string;
   readonly displayName?: string;
   readonly supportedReasoningEfforts: ReadonlyArray<{ reasoningEffort: string }>;
+  // What the model ITSELF declares, carried on the row so the option surface and the set-time
+  // resolver can read it without a second catalogue fetch. `supportedReasoningEfforts` beside it
+  // is QiYan's ladder, which the legacy tool validates against; two vocabularies on one row is a
+  // real cost, and it buys that tool's unchanged behaviour.
+  readonly effortParameter?: { readonly id: string; readonly values: readonly string[] };
+  readonly contextLengths?: readonly string[];
 }
 
 interface CursorCatalogueEntry {
@@ -135,6 +142,10 @@ export class LocalCursorHost {
         supportedReasoningEfforts: parameter === undefined
           ? []
           : CANONICAL_EFFORTS.map((reasoningEffort) => ({ reasoningEffort })),
+        ...(parameter === undefined ? {} : { effortParameter: parameter }),
+        ...(contextParameter(item.parameters) === undefined
+          ? {}
+          : { contextLengths: contextParameter(item.parameters)!.values }),
       };
     });
   }
@@ -162,20 +173,47 @@ export class LocalCursorHost {
   // The model this turn runs on, as the SDK wants it: an id plus the parameters that carry the
   // owner's reasoning effort ON THAT MODEL. A plain string is NOT accepted by the SDK -- it
   // reads `.id` off this value and throws `Cannot use this model: undefined` otherwise.
-  private async selection(model: string | undefined, effort: string | undefined, sessionModel: string):
+  // Resolve what STORAGE holds against what the model DECLARES.
+  //
+  // Storage holds one vocabulary -- the provider's own -- because resolution happens at set
+  // time. So a declared value passes through untouched, and that is the ordinary path.
+  //
+  // The ladder fallback is PERMANENT, not transitional. A row written by an earlier binary holds
+  // a canonical word (`medium`), and Cursor is `settingsPersistNatively: false`, so
+  // `consumeSettingsIfNative` never clears a pending setting: a stale value lives for the life of
+  // the SESSION, not of a release. Refusing it here would fail every turn of that session until
+  // someone happened to set the effort again. `refreshSessionOptions` rewrites such rows in the
+  // background, so this becomes removable on EVIDENCE -- no stale rows left -- rather than on a
+  // calendar.
+  private async selection(model: string | undefined, effort: string | undefined, sessionModel: string, contextLen?: string):
   Promise<CursorModelSelection | undefined> {
-    if (model === undefined && effort === undefined) return undefined;
+    if (model === undefined && effort === undefined && contextLen === undefined) return undefined;
     const id = model ?? sessionModel;
-    if (effort === undefined) return { id };
-    if (!isCanonicalEffort(effort)) {
-      throw new AppError("UNSUPPORTED_CAPABILITY", `unknown reasoning effort: ${effort}`);
-    }
+    if (effort === undefined && contextLen === undefined) return { id };
     const entry = (await this.catalogue()).find((candidate) => candidate.id === id);
-    const parameter = entry === undefined ? undefined : effortParameter(entry.parameters);
-    if (parameter === undefined) {
-      throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
+    const params: Array<{ id: string; value: string }> = [];
+    if (effort !== undefined) {
+      const parameter = entry === undefined ? undefined : effortParameter(entry.parameters);
+      if (parameter === undefined) {
+        throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
+      }
+      params.push({ id: parameter.id, value: resolveStoredEffort(parameter, effort) });
     }
-    return { id, params: [{ id: parameter.id, value: resolveEffort(parameter, effort) }] };
+    if (contextLen !== undefined) {
+      const parameter = entry === undefined ? undefined : contextParameter(entry.parameters);
+      if (parameter === undefined) {
+        throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no context length to set`);
+      }
+      // No ladder here, and no rounding. Context lengths are not ranked -- `set_option` stores
+      // one of the model's declared values, and a value this model does not declare is a
+      // refusal rather than a guess at the nearest one.
+      if (!parameter.values.includes(contextLen)) {
+        throw new AppError("UNSUPPORTED_CAPABILITY",
+          `unknown context length ${contextLen}; ${id} offers ${parameter.values.join(", ")}`);
+      }
+      params.push({ id: parameter.id, value: contextLen });
+    }
+    return { id, params };
   }
 
   // The agents the SDK's own local store holds for a workspace. This answers "what Cursor
@@ -230,7 +268,7 @@ export class LocalCursorHost {
 
   async send(sessionId: string, uuid: string, text: string, options?: CursorSendRequest): Promise<boolean> {
     const session = this.require(sessionId);
-    const model = await this.selection(options?.model, options?.effort, session.model);
+    const model = await this.selection(options?.model, options?.effort, session.model, options?.contextLen);
     return await session.send(uuid, text, {
       ...(options?.images ? { images: options.images } : {}),
       ...(model === undefined ? {} : { model }),

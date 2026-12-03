@@ -9,6 +9,8 @@
 // alternative is refusing an effort the owner set on a previous model, which would make the
 // setting unusable the moment they switch.
 
+import { AppError } from "../core/errors.ts";
+
 /** QiYan's ladder, lowest first. The owner always speaks in these terms. */
 export const CANONICAL_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type CanonicalEffort = (typeof CANONICAL_EFFORTS)[number];
@@ -37,6 +39,23 @@ export interface EffortParameter {
 
 export function isCanonicalEffort(value: string): value is CanonicalEffort {
   return (CANONICAL_EFFORTS as readonly string[]).includes(value);
+}
+
+// The ONE place that knows how a provider spells a declared effort.
+//
+// Cursor's catalogue carries plain strings; Claude and Codex carry objects --
+// `supportedReasoningEfforts: Array<{ reasoningEffort: string }>` (`endpoints/claude-models.ts`),
+// and Codex's `ReasoningEffortOption` adds a `description`. Handing the object shape to the
+// string ranker below makes every rank `undefined`, which -- now that the silent fallback is
+// gone -- would REFUSE EVERY EFFORT on both of those providers. One extractor, used by the
+// resolver and by the option projection, so the two can never disagree about the shape.
+export function declaredEffortValues(declared: unknown): string[] {
+  if (!Array.isArray(declared)) return [];
+  return declared.flatMap((entry) => {
+    if (typeof entry === "string" && entry.length > 0) return [entry];
+    const named = (entry as { reasoningEffort?: unknown } | null)?.reasoningEffort;
+    return typeof named === "string" && named.length > 0 ? [named] : [];
+  });
 }
 
 /** The model's effort dial, or undefined when it has none and no effort can be set on it. */
@@ -74,9 +93,57 @@ export function resolveEffort(parameter: EffortParameter, requested: CanonicalEf
       return rank === undefined ? [] : [{ value, rank }];
     })
     .sort((left, right) => left.rank - right.rank);
-  // An entirely unrecognized vocabulary is reported, not guessed at. Picking the first value
-  // would set an effort nobody chose and report success for it.
-  if (ranked.length === 0) return parameter.values[0]!;
+  // An entirely unrecognized vocabulary is REFUSED, not guessed at. Returning the first declared
+  // value would set an effort nobody chose and report success for it. The rank table is a closed
+  // vocabulary over an open provider enum -- Codex's `ReasoningEffort` is `string`, so a
+  // provider-side addition lands here -- and QiYan must not rank a level it has never heard of.
+  if (ranked.length === 0) {
+    throw new AppError("UNSUPPORTED_CAPABILITY",
+      `none of this model's reasoning efforts are ones QiYan can rank: ${parameter.values.join(", ")}`);
+  }
   const atOrBelow = ranked.filter((entry) => entry.rank <= wanted);
   return (atOrBelow.at(-1) ?? ranked[0]!).value;
+}
+
+// What the SEND path does with a stored effort: a declared value passes through, anything else
+// is resolved through the ladder, and anything that is neither is refused by name.
+//
+// Storage holds declared values because resolution happens at set time. This function exists for
+// the values that predate that rule -- see `LocalCursorHost.selection` for why tolerating them
+// is permanent rather than transitional.
+export function resolveStoredEffort(parameter: EffortParameter, stored: string): string {
+  if (parameter.values.includes(stored)) return stored;
+  if (!isCanonicalEffort(stored)) {
+    throw new AppError("UNSUPPORTED_CAPABILITY",
+      `unknown reasoning effort ${stored}; this model offers ${parameter.values.join(", ")}`);
+  }
+  return resolveEffort(parameter, stored);
+}
+
+// Cursor's other settable dial. Separate from effort because it is a different question with a
+// different vocabulary (`300k`, `1m`) and no cross-provider ladder: QiYan reports the declared
+// values and sets one of them, and never ranks them.
+//
+// Values differ per model -- `300k|1m` on one, `256k|500k` on grok-4.7 -- so nothing here may
+// assume a pair. NOTE for the owner, not for the code: every `1m` variant the catalogue declares
+// is `isMaxMode: true`, which is a PRICING change, not only a size one.
+// One id, because one id is what the catalogue declares. Verified against the live catalogue on
+// 2026-12-03: the complete parameter set across 53 models is `context`, `effort`, `fast`,
+// `optimize_for`, `reasoning`, `reasoning_effort`, `thinking`. Listing spellings Cursor does not
+// use would be inventing a contract rather than reading one.
+const CONTEXT_PARAMETER_IDS = new Set(["context"]);
+
+export function contextParameter(parameters: unknown): EffortParameter | undefined {
+  if (!Array.isArray(parameters)) return undefined;
+  for (const raw of parameters as CursorModelParameter[]) {
+    const id = typeof raw?.id === "string" ? raw.id : undefined;
+    if (id === undefined || !CONTEXT_PARAMETER_IDS.has(id)) continue;
+    const values = Array.isArray(raw.values)
+      ? (raw.values as Array<{ value?: unknown }>).flatMap((entry) =>
+        typeof entry?.value === "string" && entry.value.length > 0 ? [entry.value] : [])
+      : [];
+    if (values.length === 0) return undefined;
+    return { id, values };
+  }
+  return undefined;
 }

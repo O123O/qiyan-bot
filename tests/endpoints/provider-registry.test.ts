@@ -24,7 +24,7 @@ test("the built-in providers answer every capability question", () => {
     supportsGoals: true,
     settingsPersistNatively: true,
     settingsSettablePerSession: true,
-    supportsReasoningEffort: true,
+    settableOptions: ["model", "effort"] as const,
     threadsDiscoverableBySource: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
@@ -37,7 +37,7 @@ test("the built-in providers answer every capability question", () => {
     supportsGoals: true,
     settingsPersistNatively: false,
     settingsSettablePerSession: true,
-    supportsReasoningEffort: true,
+    settableOptions: ["model", "effort"] as const,
     threadsDiscoverableBySource: true,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
@@ -52,9 +52,11 @@ test("the built-in providers answer every capability question", () => {
     settingsPersistNatively: false,
     // True: `send({ model })` applies a model to the next turn and the agent keeps it.
     settingsSettablePerSession: true,
-    // False, and NOT implied by the line above — the two were once conflated, and Cursor then
-    // accepted a reasoning effort it had nowhere to put and failed the turn that used it.
-    supportsReasoningEffort: true,
+    // NOT implied by the line above — the two were once conflated, and Cursor then accepted a
+    // reasoning effort it had nowhere to put and failed the turn that used it. Whether a given
+    // MODEL offers effort or a context length is a separate, later question, answered from the
+    // catalogue rather than from this list.
+    settableOptions: ["model", "effort", "context_len"] as const,
     // False: Cursor cannot persist a creation source, so an empty thread list from it means
     // "cannot answer", never "no such thread". Recovery must not read it as proof.
     threadsDiscoverableBySource: false,

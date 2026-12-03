@@ -185,3 +185,29 @@ test("assistant pending settings apply only after a successful native turn start
   assert.deepEqual(result.request, { ...params, model: "gpt-5.4", effort: "xhigh" });
   assert.deepEqual(applied, [{ model: "gpt-5.4", effort: "xhigh" }]);
 });
+
+// The assistant's own turn is the SECOND place a pending-settings object is spread into
+// `turn/start` parameters, and it was the one the first fix missed.
+//
+// Why it matters even though it is currently unreachable: the assistant runs on Codex or Claude,
+// whose turn parameters are generated and CLOSED, and `SessionControlStore.settings` can now
+// return an `options` object. It typechecks either way -- an excess property on a non-literal
+// argument is not checked -- so nothing but this test stands between a future option and a
+// protocol error on the assistant's own session.
+test("the assistant's turn never carries an options object into turn/start", async () => {
+  let seen: Record<string, unknown> | undefined;
+  const applied: unknown[] = [];
+
+  const result = await startAssistantTurnWithPendingSettings(
+    { threadId: "assistant" },
+    { model: "gpt-5.4", effort: "xhigh", options: { context_len: "1m" } },
+    async (params) => { seen = params as Record<string, unknown>; return "started"; },
+    (settings) => applied.push(settings),
+  );
+
+  assert.equal(result, "started");
+  assert.deepEqual(seen, { threadId: "assistant", model: "gpt-5.4", effort: "xhigh" });
+  assert.ok(seen && !("options" in seen), "a closed TurnStartParams must not receive an options key");
+  assert.deepEqual(applied, [{ model: "gpt-5.4", effort: "xhigh" }],
+    "what was applied is what was sent, so the observation cannot claim an option the turn never carried");
+});

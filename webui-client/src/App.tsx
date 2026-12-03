@@ -114,7 +114,34 @@ const MAX_NUMBERED_LINES = 5_000;
 const TOP_PX = 120, BOTTOM_PX = 80;
 const RECOVERY_RETRY_MS = [500, 1_500, 3_000] as const;
 
-interface Session { nickname: string; mappingId: string; endpoint: string; provider: string; projectDir: string; lifecycleState: string; nativeStatus: string | null; activeTurnId: string | null; model: string | null; effort: string | null; host: string; goal: WorkerGoal | null; }
+interface SessionOption { name: string; settable: boolean; requested: string | null; applied: string | null }
+interface Session { nickname: string; mappingId: string; endpoint: string; provider: string; projectDir: string; lifecycleState: string; nativeStatus: string | null; activeTurnId: string | null; model: string | null; effort: string | null; options?: SessionOption[]; host: string; goal: WorkerGoal | null; }
+
+// A fixed order, so the strip does not reshuffle between providers, and only the options the
+// model actually declares.
+const OPTION_ORDER = ["model", "effort", "context_len"] as const;
+const OPTION_LABELS: Record<string, string> = { model: "model", effort: "effort", context_len: "context" };
+
+function optionCells(session: Session): Array<{ name: string; label: string; value: string }> {
+  // Not refreshed yet. "unknown" is a state, and is NOT the same claim as "this model has no
+  // options" -- which is what rendering nothing would say.
+  if (session.options === undefined) {
+    return [
+      { name: "model", label: "model", value: session.model ?? "not set" },
+      { name: "effort", label: "effort", value: session.effort ?? "unknown" },
+    ];
+  }
+  return OPTION_ORDER.flatMap((name) => {
+    const option = session.options!.find((candidate) => candidate.name === name);
+    if (!option?.settable) return [];
+    // `applied` is what the last turn was SENT with; `requested` is recorded and not yet sent.
+    // "not set" rather than "default": QiYan cannot read a provider's default, and printing one
+    // would assert a value nobody can see.
+    const value = option.applied ?? option.requested ?? "not set";
+    const pending = option.requested !== null && option.requested !== option.applied;
+    return [{ name, label: OPTION_LABELS[name] ?? name, value: pending ? `${value} → ${option.requested}` : value }];
+  });
+}
 interface Msg { id?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; turnOrder?: number; itemOrder?: number; }
 type FileResult = { kind: "dir"; path: string; entries: Array<{ name: string; type: "dir" | "file" | "other" }> } | { kind: "file"; path: string; content: string; truncated: boolean; encoding: string } | { error: string };
 interface GitStatus { branch: string; ahead: number; behind: number; staged: string[]; changes: string[]; untracked: string[] }
@@ -1349,8 +1376,9 @@ export function App() {
           </div>
           {selectedSession && <div className="worker-context" aria-label={`${selectedSession.nickname} session context`}>
             <span>{selectedSession.provider}</span>
-            <span>model <strong>{selectedSession.model ?? "default"}</strong></span>
-            <span>effort <strong>{selectedSession.effort ?? "default"}</strong></span>
+            {optionCells(selectedSession).map((cell) => (
+              <span key={cell.name}>{cell.label} <strong>{cell.value}</strong></span>
+            ))}
             <span>cwd <strong>{selectedSession.projectDir}</strong></span>
             <span>host <strong>{selectedSession.host}</strong></span>
           </div>}
