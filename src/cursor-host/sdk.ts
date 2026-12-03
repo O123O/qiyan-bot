@@ -86,4 +86,9 @@ export interface CursorAgentFactory {
 export interface CursorSdk {
   readonly Agent: CursorAgentFactory;
   readonly version?: string;
+  // The account's real model catalogue. The SDK says so itself when a bad id is sent: "Use
+  // Cursor.models.list() to discover valid selections." Present on builds that have it.
+  readonly Cursor?: {
+    readonly models?: { list(): Promise<ReadonlyArray<{ id?: unknown; displayName?: unknown }>> };
+  };
 }

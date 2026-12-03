@@ -114,6 +114,7 @@ async function invoke(host: LocalCursorHost, method: string, params: readonly un
       params[3] as Parameters<typeof host.send>[3],
     );
     case "history": return await host.history(params[0] as string, params[1] as string);
+    case "models": return await host.models();
     case "steer": return await host.steer(params[0] as string, params[1] as string);
     case "interrupt": return await host.interrupt(params[0] as string);
     case "compact": return await host.compact(params[0] as string);

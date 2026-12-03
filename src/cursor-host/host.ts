@@ -80,6 +80,21 @@ export class LocalCursorHost {
     }
   }
 
+  // The account's model catalogue, asked of Cursor rather than assumed. Reporting only the
+  // configured model as if it were the whole catalogue is what let an invented id ("composer-1")
+  // sit in configuration until a real turn refused it -- and refused it at a layer that reported
+  // the failure as something else entirely.
+  async models(): Promise<Array<{ id: string; displayName?: string }>> {
+    const list = this.sdk.Cursor?.models?.list;
+    if (!list) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "this @cursor/sdk exposes no model catalogue");
+    }
+    const items = await list.call(this.sdk.Cursor!.models);
+    return items.flatMap((item) => (typeof item.id === "string" && item.id.length > 0
+      ? [{ id: item.id, ...(typeof item.displayName === "string" ? { displayName: item.displayName } : {}) }]
+      : []));
+  }
+
   async send(sessionId: string, uuid: string, text: string, options?: CursorSendOptions): Promise<boolean> {
     return await this.require(sessionId).send(uuid, text, options ?? {});
   }

@@ -10,6 +10,7 @@ const DIGEST = `sha256:${"d".repeat(64)}`;
 class FakePlugin implements CursorPluginClient {
   readonly calls: Array<{ method: string; params: readonly unknown[] }> = [];
   running = false;
+  models: Array<{ id: string; displayName?: string }> = [{ id: "composer-2.5" }];
   steerOutcome: { outcome: "delivered" | "queued" | "resend"; followUpTurnId?: string } = { outcome: "delivered" };
   acceptSend = true;
   sendError: Error | undefined;
@@ -40,6 +41,7 @@ class FakePlugin implements CursorPluginClient {
         }
         return this.historyTurns as T;
       }
+      case "models": return this.models as unknown as T;
       case "steer": return this.steerOutcome as unknown as T;
       case "interrupt": return undefined as T;
       case "close": return undefined as T;
@@ -286,10 +288,18 @@ test("the capabilities this provider lacks are refused by name", async () => {
   }
 });
 
-test("the endpoint reports the model it was configured with, and no agent list it cannot read", async () => {
-  const { endpoint } = await runtime();
+// The ACCOUNT's catalogue, asked of Cursor. Answering with the endpoint's own configured model
+// made every configuration self-consistent: an invented id read back as "the one model this
+// endpoint has", and was refused only later, by a real turn, at a layer that reported the
+// failure as a thread that was never created.
+test("the endpoint reports the account's model catalogue, not its own configuration", async () => {
+  const { endpoint, plugin } = await runtime();
+  plugin.models = [{ id: "composer-2.5" }, { id: "grok-4.7", displayName: "Grok" }];
 
-  assert.deepEqual(await endpoint.request("model/list", {}), { data: [{ id: "composer-1" }], nextCursor: null });
+  assert.deepEqual(await endpoint.request("model/list", {}), {
+    data: [{ id: "composer-2.5" }, { id: "grok-4.7", displayName: "Grok" }],
+    nextCursor: null,
+  });
   assert.deepEqual(await endpoint.request("thread/list", {}), { data: [], nextCursor: null });
 });
 

@@ -66,6 +66,9 @@ async function skipReason(): Promise<string | undefined> {
 
 const skip = await skipReason();
 
+// A REAL Cursor model id, shared by the endpoint under test and the catalogue assertion.
+const cursorModel = process.env.QIYAN_CURSOR_ACCEPTANCE_MODEL ?? "composer-2.5";
+
 class AcceptanceAdapter implements ChatAdapter {
   readonly primaryBinding: ConversationBinding = {
     adapterId: "slack",
@@ -142,7 +145,11 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     endpoints: {
       "cursor-local": {
         provider: "cursor", transport: "local", projects_root: projectsRoot,
-        model: process.env.QIYAN_CURSOR_ACCEPTANCE_MODEL ?? "composer-1",
+        // "composer-1" does not exist -- it was invented for the stand-in tests and reached
+        // this file, where it failed a real turn with "Cannot use this model", surfaced three
+        // layers up as "worker discovery proved the requested thread was not created". Ask
+        // `Cursor.models.list()` before changing it.
+        model: cursorModel,
       },
     },
   }, null, 2)}\n`, { mode: 0o600 });
@@ -333,7 +340,12 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   // ---- 5. the endpoint reports a model catalogue
   const models = await call("list_models", { endpoint: "cursor-local" });
   const available = (models.models ?? models.data ?? []) as Array<{ id?: string; modelId?: string }>;
-  assert.ok(available.length > 0, "the cursor endpoint should report the account's models");
+  // The ACCOUNT's catalogue, not an echo of what this endpoint was configured with. The weaker
+  // assertion passed while the endpoint answered with its own configured model, which is what
+  // let an invented model id look valid right up until a real turn refused it.
+  assert.ok(available.length > 1, "the cursor endpoint should report the account's real catalogue");
+  const ids = available.map((model) => model.id ?? model.modelId);
+  assert.ok(ids.includes(cursorModel), `the configured model ${cursorModel} must be one Cursor offers`);
 
   // ---- 6. the WEB surface, over plain HTTP with a token: what a browser (or curl) does
   assert.match(webUrl, /^http:\/\/127\.0\.0\.1:\d+\/\?token=.+/u);

@@ -158,9 +158,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       case "turn/interrupt": return await this.turnInterrupt(args) as T;
       case "thread/unsubscribe": return this.threadUnsubscribe(args) as T;
       case "thread/compact/start": return await this.compactStart(args) as T;
-      // Cursor exposes no model catalogue to QiYan, and the endpoint's model is fixed at
-      // configuration time, so the one it was configured with is the honest whole answer.
-      case "model/list": return { data: [{ id: this.options.model }], nextCursor: null } as T;
+      case "model/list": return await this.modelList() as T;
       // A Cursor agent list is not reachable from the SDK surface this host uses. Empty, not an
       // error: discovery asks every endpoint, and a throw would degrade the endpoint for a
       // question it merely cannot answer.
@@ -364,6 +362,15 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // cursor names the last TURN of the page, never its index: an index is stable under append
   // only in ascending order, and the reader always asks descending, where appending PREPENDS to
   // the view and shifts every index by one.
+  // The account's real catalogue, from Cursor. This used to answer with the endpoint's own
+  // configured model, which made every configuration self-consistent: an invented model id read
+  // back as "the one model this endpoint has" and was only refused later, by a real turn, at a
+  // layer that reported the failure as a thread that was never created.
+  private async modelList(): Promise<Record<string, unknown>> {
+    const models = await this.pluginRequest<Array<{ id: string; displayName?: string }>>("models");
+    return { data: models, nextCursor: null };
+  }
+
   private async turnsList(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);

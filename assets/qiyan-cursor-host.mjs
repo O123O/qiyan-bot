@@ -425,6 +425,18 @@ var LocalCursorHost = class {
       await store.dispose?.().catch(() => void 0);
     }
   }
+  // The account's model catalogue, asked of Cursor rather than assumed. Reporting only the
+  // configured model as if it were the whole catalogue is what let an invented id ("composer-1")
+  // sit in configuration until a real turn refused it -- and refused it at a layer that reported
+  // the failure as something else entirely.
+  async models() {
+    const list = this.sdk.Cursor?.models?.list;
+    if (!list) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "this @cursor/sdk exposes no model catalogue");
+    }
+    const items = await list.call(this.sdk.Cursor.models);
+    return items.flatMap((item) => typeof item.id === "string" && item.id.length > 0 ? [{ id: item.id, ...typeof item.displayName === "string" ? { displayName: item.displayName } : {} }] : []);
+  }
   async send(sessionId, uuid, text, options) {
     return await this.require(sessionId).send(uuid, text, options ?? {});
   }
@@ -629,6 +641,8 @@ async function invoke(host, method, params) {
       );
     case "history":
       return await host.history(params[0], params[1]);
+    case "models":
+      return await host.models();
     case "steer":
       return await host.steer(params[0], params[1]);
     case "interrupt":
