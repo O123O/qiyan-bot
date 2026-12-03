@@ -45,6 +45,7 @@ import {
   prepareAssistantWebCommentary,
   provenPendingSetting,
   provenPendingOption,
+  delegatedSettingOperation,
   modelChangeNotice,
   routeLifecycleNotification,
   processWorkerTerminalNotification,
@@ -4108,13 +4109,37 @@ test("a model change names what it dropped, in the live notice and the recovered
 });
 
 // `set_option` carries the option's NAME, so its proof has to look in the slot the write used.
+// Only options with their OWN slot reach this: `model` and `effort` are delegated, and settle
+// through the kind that actually performed the write (see the test below).
 test("the set_option proof reads the slot its write used", () => {
-  // Column-backed.
-  assert.equal(provenPendingOption({ effort: "high" }, "effort", "high"), true);
-  assert.equal(provenPendingOption({ effort: "low" }, "effort", "high"), false);
-  assert.equal(provenPendingOption({ model: "opus" }, "model", "opus"), true);
-  // JSON-backed.
   assert.equal(provenPendingOption({ options: { context_len: "1m" } }, "context_len", "1m"), true);
   assert.equal(provenPendingOption({ options: { context_len: "300k" } }, "context_len", "1m"), false);
   assert.equal(provenPendingOption({}, "context_len", "1m"), false);
+});
+
+// `set_option` is a front door: `model` and `effort` are performed by the tools that own them,
+// so recovery has to settle them as THOSE kinds.
+//
+// The defect this closes: `set_option('effort','medium')` on a model offering only low|high|max
+// stores `low` and checkpoints `{resolved:'low'}`. Settling it as `set_option` would compare the
+// store against the caller's unresolved `medium`, find them different, and report
+// `failRecoveredNoEffect` -- a false claim of no effect about a setting that committed and that
+// the next turn runs at. The same door dropped the dropped-option list from a model change's
+// recovered notice, which reaches Claude and Codex too.
+test("a delegated set_option settles as the kind that performed the write", () => {
+  assert.deepEqual(delegatedSettingOperation("set_option", { option: "effort", value: "medium" }),
+    { kind: "set_reasoning_effort", args: { effort: "medium" } });
+  assert.deepEqual(delegatedSettingOperation("set_option", { option: "model", value: "opus" }),
+    { kind: "set_session_model", args: { model: "opus" } });
+  // An option with its own slot is nobody else's write.
+  assert.deepEqual(delegatedSettingOperation("set_option", { option: "context_len", value: "1m" }),
+    { kind: "set_option", args: { option: "context_len", value: "1m" } });
+  // The two tools called directly are untouched.
+  assert.deepEqual(delegatedSettingOperation("set_reasoning_effort", { effort: "high" }),
+    { kind: "set_reasoning_effort", args: { effort: "high" } });
+
+  // And the proof that then runs is the receipt-reading one, so the resolved value proves it.
+  const { kind, args } = delegatedSettingOperation("set_option", { option: "effort", value: "medium" });
+  assert.equal(provenPendingSetting(kind, { effort: "low" }, args, { resolved: "low" }), true,
+    "a delegated effort that resolved and committed must not be reported as having had no effect");
 });

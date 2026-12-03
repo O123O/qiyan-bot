@@ -30,12 +30,20 @@ export async function startAssistantTurnWithPendingSettings<
   start: (params: Params & PendingSettings) => Promise<Result>,
   onApplied: (settings: PendingSettings) => void,
 ): Promise<Result> {
-  const result = await start({ ...params, ...pending });
-  onApplied(pending);
+  // Destructured, not spread wholesale. `pending` comes from `SessionControlStore.settings`,
+  // which can now carry an `options` object, and this spread reaches the assistant's own
+  // `turn/start` -- a Codex or Claude endpoint, whose parameters are generated and closed. The
+  // send path in SessionService makes the same split; this is the SECOND spread of the same
+  // shape, and it typechecks either way because an excess property on a non-literal argument is
+  // not checked. Unreachable today only because the assistant runs on a provider with no such
+  // option -- which is a fact about configuration, not about this code.
+  const { options: _options, ...settings } = pending;
+  const result = await start({ ...params, ...settings });
+  onApplied(settings);
   return result;
 }
 
-type PendingSettings = { model?: string; effort?: string };
+type PendingSettings = { model?: string; effort?: string; options?: Record<string, string> };
 
 export async function runAssistantCompaction(
   action: AssistantPostTurnAction,

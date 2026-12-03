@@ -251,3 +251,54 @@ test("model and effort never land in the options blob", () => {
   assert.equal(row.effort, "high");
   assert.equal(row.options, null, "neither may be written as a JSON key");
 });
+
+// The self-heal must not touch the two providers this change is meant to leave alone.
+//
+// Claude's live overlay can narrow a model's effort set, so a stored effort can stop being
+// declared without any upgrade. Rewriting it would be a silent downgrade of an owner's setting,
+// in the background, with no notice.
+test("a stored effort is never rewritten on a provider with no per-model effort parameter", async () => {
+  const narrowed = [{ id: "opus", model: "opus", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] }];
+  const { service: sessions, controls } = service({ models: { "claude-local": narrowed }, observed: { model: "opus" } });
+  controls.setEffort("claude-local", "t", "m", "medium");
+
+  await sessions.refreshSessionOptions("claude-local", [{ thread_id: "t", mapping_id: "m" }]);
+
+  assert.equal(controls.settings("claude-local", "t", "m").effort, "medium",
+    "the owner's setting stands; only Cursor's own vocabulary is re-resolved");
+});
+
+// One catalogue fetch per endpoint, not one per session. `model/list` is uncached and paginated,
+// and this runs right after startup recovery on every managed session.
+test("refreshing several sessions on one endpoint fetches the catalogue once", async () => {
+  let fetches = 0;
+  const db = createTestDatabase();
+  const controls = new SessionControlStore(db);
+  const pool = { request: async () => { fetches += 1; return { data: CURSOR, nextCursor: null }; } };
+  const sessions = new SessionService(
+    pool as never, {} as never, {} as never, controls, {} as never, {} as never,
+    {} as never, {} as never, undefined, () => true, () => undefined,
+    () => ({ model: "kimi-k3" }), () => true, () => ["model", "effort", "context_len"],
+  );
+
+  await sessions.refreshSessionOptions("cursor", [
+    { thread_id: "t1", mapping_id: "m" }, { thread_id: "t2", mapping_id: "m" }, { thread_id: "t3", mapping_id: "m" },
+  ]);
+
+  assert.equal(fetches, 1);
+  assert.ok(sessions.sessionOptions("cursor", "t3", "m"));
+});
+
+// A session whose model is not known yet is left UNPROJECTED, so the panel keeps rendering it as
+// unknown. Projecting it would mark every option but `model` unsettable, and the panel renders
+// what is settable -- so the effort row would vanish, saying "this model has no effort" when the
+// truth is "we do not know this session's model".
+test("a session with no known model gets no projection rather than a projection of nothing", async () => {
+  const { service: sessions } = service({
+    models: { cursor: CURSOR }, settable: { cursor: ["model", "effort", "context_len"] },
+  });
+
+  await sessions.refreshSessionOptions("cursor", [{ thread_id: "t", mapping_id: "m" }]);
+
+  assert.equal(sessions.sessionOptions("cursor", "t", "m"), undefined);
+});

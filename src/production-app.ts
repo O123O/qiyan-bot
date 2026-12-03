@@ -786,6 +786,20 @@ export function provenPendingOption(
   return settings.options?.[option] === value;
 }
 
+// `set_option` is a front door: `model` and `effort` are delegated to the tools that own them,
+// so the write that happened was theirs, and recovery must settle it as theirs. Returning the
+// kind AND the arguments in that kind's spelling keeps the live path and the recovery path
+// reading one record in one vocabulary.
+export function delegatedSettingOperation(
+  kind: string,
+  args: { option?: unknown; value?: unknown; model?: unknown; effort?: unknown },
+): { kind: string; args: { model?: unknown; effort?: unknown } } {
+  if (kind !== "set_option") return { kind, args };
+  if (args.option === "model") return { kind: "set_session_model", args: { model: args.value } };
+  if (args.option === "effort") return { kind: "set_reasoning_effort", args: { effort: args.value } };
+  return { kind, args };
+}
+
 export function recoverableOperationTarget(
   operation: Pick<RecoverableOperation, "kind" | "args" | "receipt">
     & Partial<Pick<RecoverableOperation, "state" | "recoveryProtocol">>,
@@ -5141,7 +5155,7 @@ export async function buildProductionApp(
         // A display concern, backgrounded AFTER the notice. Awaiting it here would put a
         // catalogue fetch inside the durable-operation wrapper, where a throw becomes
         // OPERATION_UNCERTAIN for a write that definitely committed.
-        refreshOptionProjection(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
+        refreshOptionProjectionFor(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
         return { pending: true, dropped };
       },
       set_reasoning_effort: async (args, context) => {
@@ -5170,7 +5184,7 @@ export async function buildProductionApp(
           ? `${args.nickname} will use reasoning effort ${args.effort} on its next turn`
           : `${args.nickname} will use reasoning effort ${resolved} on its next turn (${args.effort} is not offered by its model)`;
         prepareToolSystemNotice(context.operationId, context.attemptId, body);
-        refreshOptionProjection(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
+        refreshOptionProjectionFor(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
         return { pending: true, resolved };
       },
       get_options: async (args) => {
@@ -5199,7 +5213,7 @@ export async function buildProductionApp(
         }
         const body = `${args.nickname} will use ${args.option} ${args.value} on its next turn`;
         prepareToolSystemNotice(context.operationId, context.attemptId, body);
-        refreshOptionProjection(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
+        refreshOptionProjectionFor(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
         return { pending: true };
       },
       get_goal: async (args) => {
@@ -6354,27 +6368,36 @@ export async function buildProductionApp(
             ? { endpoint: assistantEndpoint.id, thread_id: registry.snapshot().assistant.thread_id, mapping_id: assistantMappingId }
             : registry.get(args.nickname);
           const settings = session ? sessionControls.settings(session.endpoint, session.thread_id, session.mapping_id) : {};
-          // `set_option` carries the option's NAME in its arguments, so the proof reads through
-          // the same `optionSlot` the write did rather than guessing which slot to look in.
-          const proven = operation.kind === "set_option"
+          // `set_option` DELEGATES `model` and `effort` to the two tools that own them, so
+          // recovery has to settle it as the kind that actually ran. Proving a delegated effort
+          // against `args.value` would compare the store's RESOLVED value against the caller's
+          // unresolved word and report a committed setting as having had no effect -- the same
+          // false proof the receipt comparison exists to prevent, arriving by another door.
+          const { kind: settingKind, args: settingArgs } = delegatedSettingOperation(operation.kind, args);
+          const proven = settingKind === "set_option"
+            // Only an option with its own slot reaches here. `optionSlot` is what decides which
+            // slot that is, on both the write and this read.
             ? provenPendingOption(settings, String(args.option), String(args.value))
-            : provenPendingSetting(operation.kind, settings, args, operation.receipt);
-          if (proven) await succeedRecovered(operation, { pending: true }, () => {
+            : provenPendingSetting(settingKind, settings, settingArgs, operation.receipt);
+          if (proven) await succeedRecovered(operation, { pending: true, ...(operation.receipt as Record<string, unknown> ?? {}) }, () => {
             if (args.nickname !== "assistant") dashboardStore.markDirty();
-            const recoveredEffort = (operation.receipt as { resolved?: unknown } | undefined)?.resolved;
-            const effortBody = typeof recoveredEffort === "string" && recoveredEffort !== args.effort
-              ? `${args.nickname} will use reasoning effort ${recoveredEffort} on its next turn (${args.effort} is not offered by its model)`
-              : `${args.nickname} will use reasoning effort ${args.effort} on its next turn`;
-            const recoveredDrops = (operation.receipt as { dropped?: unknown } | undefined)?.dropped;
-            if (operation.kind === "set_option") {
+            const receipt = operation.receipt as { resolved?: unknown; dropped?: unknown } | undefined;
+            const recoveredDrops = Array.isArray(receipt?.dropped) ? receipt.dropped.map(String) : [];
+            if (settingKind === "set_session_model") {
               prepareToolSystemNotice(operation.id, operation.attemptId,
-                `${args.nickname} will use ${args.option} ${args.value} on its next turn`);
+                modelChangeNotice(args.nickname, String(settingArgs.model), recoveredDrops));
               return;
             }
-            const body = operation.kind === "set_session_model"
-              ? modelChangeNotice(args.nickname, String(args.model), Array.isArray(recoveredDrops) ? recoveredDrops.map(String) : [])
-              : effortBody;
-            prepareToolSystemNotice(operation.id, operation.attemptId, body);
+            if (settingKind === "set_reasoning_effort") {
+              const resolved = receipt?.resolved;
+              prepareToolSystemNotice(operation.id, operation.attemptId,
+                typeof resolved === "string" && resolved !== settingArgs.effort
+                  ? `${args.nickname} will use reasoning effort ${resolved} on its next turn (${settingArgs.effort} is not offered by its model)`
+                  : `${args.nickname} will use reasoning effort ${settingArgs.effort} on its next turn`);
+              return;
+            }
+            prepareToolSystemNotice(operation.id, operation.attemptId,
+              `${args.nickname} will use ${args.option} ${args.value} on its next turn`);
           });
           else failRecoveredNoEffect(operation.id, "pending session setting was not committed");
         } else if (["create_session", "adopt_session"].includes(operation.kind)) {
@@ -6776,6 +6799,15 @@ export async function buildProductionApp(
       threadId: session.thread_id,
       mappingId: session.mapping_id,
     }, RUNTIME_RESTART_RESUME_MESSAGE);
+  }
+
+  // After a set, for ONE endpoint. The resume-loop caller passes no filter deliberately; a tool
+  // that cannot name its session's endpoint must refresh nothing rather than every endpoint on
+  // the machine. Not reachable today -- the set would already have thrown on an unknown
+  // nickname -- and an explicit guard is cheaper than that reasoning.
+  function refreshOptionProjectionFor(endpointId: string | undefined): void {
+    if (endpointId === undefined) return;
+    refreshOptionProjection(endpointId);
   }
 
   function refreshOptionProjection(endpointFilter?: string): void {

@@ -469,7 +469,7 @@ export class SessionService {
   async planModelChange(endpointId: string, threadId: string, mappingId: string, model: string): Promise<string[]> {
     const available = await this.listModels(endpointId);
     if (!available.some((candidate) => candidate.id === model || candidate.model === model)) throw new AppError("UNSUPPORTED_CAPABILITY", `unknown model for ${endpointId}: ${model}`);
-    return await this.staleOptions(endpointId, threadId, mappingId, model);
+    return this.staleOptions(endpointId, threadId, mappingId, model, available);
   }
 
   commitModelChange(endpointId: string, threadId: string, mappingId: string, model: string, dropped: readonly string[]): void {
@@ -548,17 +548,35 @@ export class SessionService {
   // committed. A catalogue refresh is a display concern; it is best-effort.
   async refreshSessionOptions(endpointId: string, sessions: ReadonlyArray<{ thread_id: string; mapping_id: string }>): Promise<void> {
     if (sessions.length === 0) return;
+    const available = await this.listModels(endpointId);
     for (const session of sessions) {
-      const views = await this.optionsForIdentity(endpointId, session.thread_id, session.mapping_id);
-      this.projection.set(`${endpointId}\u0000${session.thread_id}\u0000${session.mapping_id}`, views);
+      const views = this.projectOptions(endpointId, session.thread_id, session.mapping_id, available);
       // Self-heal: an effort stored by an earlier binary is a canonical word the model does not
       // declare. The send path tolerates it permanently, and this rewrites it, so that tolerance
       // becomes removable on EVIDENCE -- no stale rows left -- rather than on a calendar.
-      await this.healStoredEffort(endpointId, session.thread_id, session.mapping_id, views);
+      const pending = this.controls.settings(endpointId, session.thread_id, session.mapping_id);
+      const configured = pending.model ?? this.observedSettings(endpointId, session.thread_id, session.mapping_id).model ?? undefined;
+      const row = configured === undefined
+        ? undefined
+        : available.find((candidate) => candidate.id === configured || candidate.model === configured);
+      // A session whose model is not known yet gets NO projection. Every option but `model`
+      // would read `settable: false` there, and the panel -- which renders what is settable --
+      // would then drop the effort row entirely, saying "this model has no effort" when the
+      // truth is "we do not know this session's model yet". Leaving the projection unset keeps
+      // it in the state both the panel and `session-status.json` already render as unknown.
+      if (row !== undefined) {
+        this.projection.set(`${endpointId}\u0000${session.thread_id}\u0000${session.mapping_id}`, views);
+      }
+      this.healStoredEffort(endpointId, session.thread_id, session.mapping_id, views, row);
     }
   }
 
-  private async healStoredEffort(endpointId: string, threadId: string, mappingId: string, views: readonly SessionOptionView[]): Promise<void> {
+  private healStoredEffort(endpointId: string, threadId: string, mappingId: string, views: readonly SessionOptionView[], row: any): void {
+    // ONLY where the model declares its own effort parameter -- which is to say, only Cursor.
+    // On Claude and Codex a stored effort the current model no longer declares must stay as the
+    // owner set it: rewriting it would be a silent downgrade of an owner's setting, in the
+    // background, with no notice, on providers this change is meant to leave alone.
+    if (row?.effortParameter === undefined) return;
     const effort = views.find((view) => view.name === "effort");
     const stored = effort?.requested;
     if (!effort?.settable || !stored || effort.values.includes(stored)) return;
@@ -585,11 +603,17 @@ export class SessionService {
   }
 
   async optionsForIdentity(endpointId: string, threadId: string, mappingId: string, option?: string): Promise<SessionOptionView[]> {
+    return this.projectOptions(endpointId, threadId, mappingId, await this.listModels(endpointId), option);
+  }
+
+  // The projection over an ALREADY-FETCHED catalogue. Separate so a caller with several sessions
+  // on one endpoint fetches `model/list` once rather than once per session: it is uncached and
+  // paginated, and the refresh runs right after startup recovery.
+  private projectOptions(endpointId: string, threadId: string, mappingId: string, available: any[], option?: string): SessionOptionView[] {
     const provider = this.settableOptions(endpointId);
     if (option !== undefined && !provider.includes(option)) {
       throw new AppError("UNSUPPORTED_CAPABILITY", `${endpointId} has no option ${option}`);
     }
-    const available = await this.listModels(endpointId);
     const pending = this.controls.settings(endpointId, threadId, mappingId);
     const observed = this.observedSettings(endpointId, threadId, mappingId);
     const configured = pending.model ?? observed.model ?? undefined;
@@ -676,8 +700,7 @@ export class SessionService {
   }
 
   /** Options recorded for a model that no longer declares them. Read BEFORE a model change. */
-  async staleOptions(endpointId: string, threadId: string, mappingId: string, nextModel: string): Promise<string[]> {
-    const available = await this.listModels(endpointId);
+  staleOptions(endpointId: string, threadId: string, mappingId: string, nextModel: string, available: any[]): string[] {
     const row = available.find((candidate) => candidate.id === nextModel || candidate.model === nextModel);
     if (!row) return [];
     const pending = this.controls.settings(endpointId, threadId, mappingId);
