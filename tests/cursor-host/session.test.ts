@@ -15,7 +15,10 @@ class FakeRun implements CursorRun {
   private ended = false;
   private waiting: Promise<CursorRunResult>;
 
-  constructor(private readonly outcome: CursorRunResult = { status: "completed" }) {
+  // "finished" is the SDK's own success spelling (`RunResultStatus` at run.d.ts:6-7). The
+  // default was "completed", a word the SDK never sends, so every stand-in turn succeeded while
+  // every real one settled as FAILED.
+  constructor(private readonly outcome: CursorRunResult = { status: "finished" }) {
     this.waiting = new Promise<CursorRunResult>((resolve) => { this.finish = resolve; });
   }
 
@@ -66,7 +69,9 @@ class FakeAgent implements CursorAgent {
   readonly sent: string[] = [];
   runs: FakeRun[] = [];
   summarizeRuns: FakeRun[] = [];
-  constructor(readonly id: string) {}
+  // `agentId`, as the SDK spells it. Named `id` here once, which is how the host came to read
+  // an undefined agent id from a real agent and never notice.
+  constructor(readonly agentId: string) {}
   async send(input: string | { text: string }): Promise<CursorRun> {
     this.sent.push(typeof input === "string" ? input : input.text);
     const run = new FakeRun();
@@ -372,4 +377,30 @@ test("tasks cannot outlive the turn that spawned them", async () => {
 
   assert.deepEqual((await cursor.status("s1")).backgroundTasks, []);
   assert.equal((await cursor.quiesce()).empty, true, "so the session can still be swapped");
+});
+
+// Two spellings this host read wrong against the real SDK, both pinned here in the SDK's own
+// vocabulary. Each was invisible behind a stand-in that used QiYan's words instead of Cursor's.
+test("a finished run settles the turn as completed, not as a failure", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+
+  const run = fake.agents[0]!.runs[0]!;
+  run.push({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "hi" }] } });
+  run.settle({ status: "finished" });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const settled = events.filter((event) => event.type === "turn/completed");
+  assert.equal(settled.length, 1);
+  assert.equal((settled[0] as { status: string }).status, "completed",
+    "a run the SDK calls finished must not be reported to the owner as failed");
+});
+
+test("the agent id Cursor assigns is the one the session reports", async () => {
+  const { host: cursor } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  // Not undefined: QiYan checkpoints this as the thread's durable identity, and an undefined
+  // one meant every create_session fell through to a recovery that blamed discovery.
+  assert.equal(await cursor.agentId("s1"), "agent-1");
 });

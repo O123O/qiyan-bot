@@ -33,10 +33,12 @@ class Run {
     return "complete_delivered";
   }
   async cancel() { this.done = true; }
-  async wait() { return { status: "completed" }; }
+  // finished, the SDK's own success spelling on RunResultStatus -- not completed.
+  async wait() { return { status: "finished" }; }
 }
 class Agent {
-  constructor(id) { this.id = id; }
+  // agentId, as @cursor/sdk spells it on SDKAgent -- not id.
+  constructor(agentId) { this.agentId = agentId; }
   async send(input) { return new Run(typeof input === "string" ? input : input.text); }
   async summarize() {
     const run = new Run("summarize");

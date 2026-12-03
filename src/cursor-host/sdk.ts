@@ -60,7 +60,13 @@ export interface CursorRun {
 }
 
 export interface CursorAgent {
-  readonly id: string;
+  // `agentId`, NOT `id`. Declared as `readonly agentId: string` on the SDK's own `SDKAgent`
+  // (`@cursor/sdk/dist/esm/agent.d.ts:9`). This interface said `id`, so every read was
+  // `undefined`: QiYan never learned the agent it had just created, could not checkpoint a
+  // thread id, and every `create_session` fell through to recovery, which reported it as
+  // "worker discovery proved the requested thread was not created" -- a message about the wrong
+  // thing entirely. The stand-in agreed because the stand-in was written from the same mistake.
+  readonly agentId: string;
   // Mirrors `SDKAgent.send(message, options?)`: the message carries text and optional images,
   // and the options carry a model that applies to this turn and is kept afterwards.
   send(

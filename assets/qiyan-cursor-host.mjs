@@ -187,11 +187,11 @@ var CursorSession = class {
       // own repository, which is not QiYan's file to create.
       ...this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {}
     }) : await this.sdk.Agent.resume(this.options.agentId, { apiKey: this.options.apiKey });
-    this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { agentId: this.agent.id, cwd: this.options.cwd, model: this.options.model } });
+    this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { agentId: this.agent.agentId, cwd: this.options.cwd, model: this.options.model } });
     return this.status();
   }
   get agentId() {
-    return this.agent?.id;
+    return this.agent?.agentId;
   }
   // False when this uuid was already accepted, so a retry after an ambiguous transport failure
   // reports "already accepted" instead of queueing a second turn.
@@ -368,8 +368,9 @@ var CursorSession = class {
   }
 };
 function terminalStatus(value) {
-  if (value === "completed" || value === "success") return "completed";
-  if (value === "cancelled" || value === "canceled" || value === "interrupted") return "interrupted";
+  const status = typeof value === "string" ? value.toLowerCase() : "";
+  if (status === "finished" || status === "completed" || status === "success") return "completed";
+  if (status === "cancelled" || status === "canceled" || status === "interrupted") return "interrupted";
   return "failed";
 }
 

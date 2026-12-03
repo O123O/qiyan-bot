@@ -86,11 +86,11 @@ export class CursorSession {
         ...(this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {}),
       })
       : await this.sdk.Agent.resume(this.options.agentId, { apiKey: this.options.apiKey });
-    this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { agentId: this.agent.id, cwd: this.options.cwd, model: this.options.model } });
+    this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { agentId: this.agent.agentId, cwd: this.options.cwd, model: this.options.model } });
     return this.status();
   }
 
-  get agentId(): string | undefined { return this.agent?.id; }
+  get agentId(): string | undefined { return this.agent?.agentId; }
 
   // False when this uuid was already accepted, so a retry after an ambiguous transport failure
   // reports "already accepted" instead of queueing a second turn.
@@ -280,8 +280,14 @@ export class CursorSession {
   }
 }
 
+// The SDK's own vocabulary: `RunResultStatus = "finished" | "error" | "cancelled"`
+// (`@cursor/sdk/dist/esm/run.d.ts:6-7`). "finished" was missing, so a turn that answered
+// correctly settled as FAILED -- observed against a real run that streamed its answer and was
+// then reported as a failure to the owner. The other spellings stay accepted because this host
+// pins no SDK version.
 function terminalStatus(value: unknown): "completed" | "failed" | "interrupted" {
-  if (value === "completed" || value === "success") return "completed";
-  if (value === "cancelled" || value === "canceled" || value === "interrupted") return "interrupted";
+  const status = typeof value === "string" ? value.toLowerCase() : "";
+  if (status === "finished" || status === "completed" || status === "success") return "completed";
+  if (status === "cancelled" || status === "canceled" || status === "interrupted") return "interrupted";
   return "failed";
 }
