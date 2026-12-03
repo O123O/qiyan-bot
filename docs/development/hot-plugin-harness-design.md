@@ -503,6 +503,19 @@ lifecycle. Registering it through the registry is enough.
   `drain_deferred(goal_driven)` rule all stay, because "not in use at present" is a fact about today's
   usage, not about the code. Entry condition for the spike: a Claude worker is run under `/goal`.
 
+- **`last_sent` echoes the PROMPT, and the web input path does not update it at all.** Two
+  separate chat-surface defects found while writing the Cursor deployment test, recorded here
+  rather than fixed in a transport branch.
+  - A probe — or a human scanning the dashboard — that reads `last_sent` to see whether a worker
+    answered gets the question back. "Reply with exactly the word ACCEPTED" contains ACCEPTED, so
+    a check for the answer passes while the worker has said nothing. The deployment test made
+    exactly this mistake and reported success for several runs before it was caught; anyone
+    reading the dashboard can make it too. A label change or a separate field would end it.
+  - A message sent through `POST /api/input` never updates `last_sent`, so the field is maintained
+    by the tool path and not the web one, and is simply wrong for every web-originated message.
+    That is an inconsistency between two input paths rather than a labelling choice, and it will
+    be debugged from scratch by whoever meets it.
+
 ## 11. What is built, and what is not
 
 Written after P1–P6 were implemented, because a design that does not say which of it exists is a
@@ -559,6 +572,22 @@ document someone will act on as though all of it does.
   possible — but whether Slack echoes that field back on a bot's own message has not been
   watched happening, and this project does not ship on "looks possible". It stays available as a
   strict improvement once someone can confirm it against a live workspace.
+
+- **An acceptance test proves the wiring EXISTS; a seam test proves the shapes AGREE. Using the
+  first to discover the second is expensive.** The Cursor provider passed 2221 unit tests, five
+  live tests against the real `cursor-agent`, and two full review rounds, and could not create a
+  single session in a real deployment. Five defects sat in the joins between components that were
+  each internally consistent: the runtime against the tool layer's `requireFreshThread`
+  preconditions, the runtime's history shape against the conversation reader's expectations, a
+  capability against the router that was still refusing it. Finding them through
+  `tests/integration/cursor-acceptance.test.ts` took sixteen runs at roughly a minute each,
+  because an acceptance failure says "this does not work" and leaves the layer to be found.
+  `tests/endpoints/cursor-history-read.test.ts` reproduces the same class in 7ms by driving the
+  REAL reader against the REAL runtime — two modules this repo owns, with nothing faked between
+  them. The rule for the next provider: write the acceptance test to prove the path is connected,
+  and a seam test for every pair of modules that exchange a shape. Neither replaces the other,
+  and checking a new runtime against the contract its CALLER enforces is the step that was missed
+  here, twice, by two readers.
 
 ### Not built
 
