@@ -32,10 +32,18 @@ export interface ProviderCapabilities {
   // A turn's id IS the clientUserMessageId we handed the runtime, so a send can be correlated
   // exactly even when the recovered user item carries no clientId.
   readonly turnIdIsClientMessageId: boolean;
-  // Model and reasoning effort can be changed for a session that already exists. False when the
-  // runtime fixes them when the session is created, as the Cursor SDK does: the alternative to
-  // refusing is accepting a change that silently never happens.
+  // A model can be changed for a session that already exists. False when the runtime fixes it
+  // when the session is created: the alternative to refusing is accepting a change that silently
+  // never happens.
   readonly settingsSettablePerSession: boolean;
+  // Whether reasoning effort is a setting of its own. False for Cursor, which encodes it inside
+  // the model id (`grok-4.7[reasoning_effort=xhigh]`) and so has nowhere to put a separate one.
+  //
+  // Separate from `settingsSettablePerSession` because the two were conflated, and the bug that
+  // came of it is the one that gate exists to prevent: Cursor accepted a reasoning effort, told
+  // the owner it "will use" it on the next turn, and then failed that turn. A refusal the owner
+  // reads at the moment they ask is the whole point.
+  readonly supportsReasoningEffort: boolean;
   // A goal is advanced by the runtime's own end-of-turn hook inside a live session, so a
   // restart leaves the worker idle with an active goal and nothing to advance it. A goal that
   // lives in a backend which drives its own continuations does not need this.
@@ -71,6 +79,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
     recoveryNeedsBaselineTurn: false,
     turnIdIsClientMessageId: false,
     settingsSettablePerSession: true,
+    supportsReasoningEffort: true,
     goalNeedsRestartResume: false,
   },
 };
@@ -85,6 +94,7 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
     resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,
+    supportsReasoningEffort: true,
     settingsSettablePerSession: true,
     goalNeedsRestartResume: true,
   },
@@ -96,20 +106,20 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
 export const CURSOR_PROVIDER: ProviderDescriptor = {
   id: "cursor",
   capabilities: {
-    // Served by the endpoint itself, from the conversation `session/load` replays into it when
-    // a thread is resumed.
+    // Served by the endpoint itself, which reads the SDK's own local store (`runs` +
+    // `runEvents`) rather than holding a conversation in memory -- so a worker's past survives
+    // QiYan restarting.
     historySource: "plugin",
-    // No goal method exists on the ACP surface, and underneath, goals are created and cleared by
-    // TOOLS THE MODEL CALLS with no client entry point. QiYan can neither read nor set one, so
+    // Goals are created and cleared by TOOLS THE MODEL CALLS, with no client entry point on any
+    // transport (SDK, ACP, or the Cloud Agents REST API). QiYan can neither read nor set one, so
     // it must not ask -- and must not report "no goal", which would be a claim it cannot make:
     // a Cursor session may well carry a goal the model set and QiYan cannot see.
     supportsGoals: false,
-    // ACP applies a model to a live session, but nothing on the far side remembers a setting
-    // QiYan asked for and has not yet applied; the runtime applies it or reports that it could
-    // not.
+    // Nothing on the far side remembers a setting QiYan asked for and has not yet applied; the
+    // runtime applies it on the next send or reports that it could not.
     settingsPersistNatively: false,
-    // A session is durable from the moment `session/new` returns its id; there is no
-    // unmaterialized window to close by naming it, and ACP has no name-set method anyway.
+    // An agent is durable from the moment `Agent.create` returns its id; there is no
+    // unmaterialized window to close by naming it, and the SDK has no name-set method anyway.
     requiresThreadMaterialization: false,
     // The server does not need it — a loaded session knows its own cwd — but QiYan's resume
     // does: the runtime holds no durable thread state across a restart, so a resumed thread has
@@ -121,15 +131,15 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // recovery that cannot see past turns has nothing else to bound its search with.
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,
-    // ACP has `session/set_model` and `session/set_mode`, and both apply to a session that
-    // already exists — so a change is applied rather than refused. (The SDK transport this
-    // replaced could not do this: a model was fixed when the agent was created.)
+    // The model is settable per turn: `send({ model })` applies it and the agent keeps it
+    // afterwards. An earlier reading had it fixed at agent creation, which was a limitation of
+    // QiYan's first implementation rather than of the SDK.
     settingsSettablePerSession: true,
-    // False, and over this transport simply because ACP has no goal method at all: the CLI's
-    // own method table has `session/{new,load,list,fork,resume,prompt,cancel,set_model,
-    // set_mode,set_config_option,status}` and nothing for goals. The goal machinery exists
-    // inside Cursor — `CreateGoalToolCall` / `UpdateGoalToolCall` are tools the MODEL calls —
-    // but no client, over any transport QiYan uses, can set, read or clear one.
+    // Cursor has no separate reasoning effort; it is part of the model id.
+    supportsReasoningEffort: false,
+    // Moot: `supportsGoals` is false, so no goal of Cursor's ever needs resuming. The goal
+    // machinery exists inside Cursor — `CreateGoalToolCall` / `UpdateGoalToolCall` are tools the
+    // MODEL calls — but no client, over any transport QiYan uses, can set, read or clear one.
     goalNeedsRestartResume: false,
   },
 };

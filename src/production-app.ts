@@ -5070,7 +5070,7 @@ export async function buildProductionApp(
         return { pending: true };
       },
       set_reasoning_effort: async (args, context) => {
-        assertSettingsSettable(args.nickname, "reasoning effort");
+        assertReasoningEffortSupported(args.nickname);
         if (args.nickname === "assistant") {
           const identity = registry.snapshot().assistant;
           await sessions.setEffortForIdentity(identity.endpoint, identity.thread_id, assistantMappingId, args.effort);
@@ -5424,6 +5424,21 @@ export async function buildProductionApp(
     if (capabilities && !capabilities.settingsSettablePerSession) {
       throw new AppError("UNSUPPORTED_CAPABILITY",
         `${nickname} runs on a ${providerRegistry.providerId(session.endpoint)} endpoint, whose ${what} is fixed when the session is created`);
+    }
+  }
+
+  // Refused HERE for the same reason, and separately: a provider can accept a new model for a
+  // live session and still have nowhere to put a reasoning effort. Cursor encodes effort inside
+  // the model id, so accepting one told the owner it "will use" an effort on its next turn — and
+  // that turn then failed.
+  function assertReasoningEffortSupported(nickname: string): void {
+    assertSettingsSettable(nickname, "reasoning effort");
+    const session = registry.get(nickname);
+    if (!session) return;
+    const capabilities = providerRegistry.describe(session.endpoint)?.capabilities;
+    if (capabilities && !capabilities.supportsReasoningEffort) {
+      throw new AppError("UNSUPPORTED_CAPABILITY",
+        `${nickname} runs on a ${providerRegistry.providerId(session.endpoint)} endpoint, which has no separate reasoning effort: it is part of the model id`);
     }
   }
 

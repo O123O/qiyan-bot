@@ -24,6 +24,7 @@ test("the built-in providers answer every capability question", () => {
     supportsGoals: true,
     settingsPersistNatively: true,
     settingsSettablePerSession: true,
+    supportsReasoningEffort: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
     recoveryNeedsBaselineTurn: false,
@@ -35,6 +36,7 @@ test("the built-in providers answer every capability question", () => {
     supportsGoals: true,
     settingsPersistNatively: false,
     settingsSettablePerSession: true,
+    supportsReasoningEffort: true,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,
@@ -43,12 +45,14 @@ test("the built-in providers answer every capability question", () => {
   });
   assert.deepEqual(CURSOR_PROVIDER.capabilities, {
     historySource: "plugin",
-    // Cursor has no goal surface over ACP, and underneath, goals are tools the MODEL calls.
+    // Cursor has no goal surface on any transport; underneath, goals are tools the MODEL calls.
     supportsGoals: false,
     settingsPersistNatively: false,
-    // True over ACP: `session/set_model` and `session/set_mode` apply to a session that already
-    // exists. The `@cursor/sdk` transport this replaced fixed the model at agent creation.
+    // True: `send({ model })` applies a model to the next turn and the agent keeps it.
     settingsSettablePerSession: true,
+    // False, and NOT implied by the line above — the two were once conflated, and Cursor then
+    // accepted a reasoning effort it had nowhere to put and failed the turn that used it.
+    supportsReasoningEffort: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,
