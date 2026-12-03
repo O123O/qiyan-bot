@@ -1,0 +1,253 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { SessionService } from "../../src/sessions/service.ts";
+import { SessionControlStore } from "../../src/storage/session-control-store.ts";
+import { createTestDatabase } from "../../src/storage/database.ts";
+
+// The option surface, driven through the identity variants so the test needs no registry.
+//
+// MOST OF THIS FILE IS ABOUT CLAUDE AND CODEX, not Cursor. The risk this change carries is not
+// that Cursor's new dials misbehave -- those are new, and nothing depended on them -- but that
+// unifying the surface quietly changes what the other two providers already do.
+
+function service(options: {
+  models: Record<string, any[]>;
+  settable?: Record<string, readonly string[]>;
+  observed?: { model?: string | null; effort?: string | null };
+}): { service: SessionService; controls: SessionControlStore } {
+  const db = createTestDatabase();
+  const controls = new SessionControlStore(db);
+  const pool = {
+    request: async (endpointId: string, method: string) => {
+      assert.equal(method, "model/list");
+      return { data: options.models[endpointId] ?? [], nextCursor: null };
+    },
+  };
+  const created = new SessionService(
+    pool as never, {} as never, {} as never, controls, {} as never, {} as never,
+    {} as never, {} as never, undefined,
+    () => true, () => undefined,
+    () => options.observed ?? {},
+    () => true,
+    (endpointId) => options.settable?.[endpointId] ?? ["model", "effort"],
+  );
+  return { service: created, controls };
+}
+
+// Claude's real catalogue shape: the full ladder, as objects, and NO per-model effort parameter.
+const CLAUDE = [{
+  id: "opus", model: "opus",
+  supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"].map((reasoningEffort) => ({ reasoningEffort })),
+}];
+
+// Cursor's: the model's own parameter, with a gap in the middle and no `medium`.
+const CURSOR = [{
+  id: "kimi-k3",
+  supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"].map((reasoningEffort) => ({ reasoningEffort })),
+  effortParameter: { id: "effort", values: ["low", "high", "max"] },
+  contextLengths: ["300k", "1m"],
+}];
+
+test("a Claude session reports its declared efforts and stores the word it was given", async () => {
+  const { service: sessions, controls } = service({ models: { "claude-local": CLAUDE }, observed: { model: "opus" } });
+
+  const [effort] = await sessions.optionsForIdentity("claude-local", "t", "m", "effort");
+  assert.equal(effort!.settable, true);
+  assert.deepEqual(effort!.values, ["low", "medium", "high", "xhigh", "max"]);
+
+  // Resolution is IDENTITY here. Claude declares no per-model effort parameter, so nothing is
+  // ranked and nothing is rounded: the stored value is the word the owner used, exactly as it
+  // was before this change.
+  const resolved = await sessions.resolveEffortForIdentity("claude-local", "t", "m", "medium");
+  assert.equal(resolved, "medium");
+  sessions.commitEffortForIdentity("claude-local", "t", "m", resolved);
+  assert.equal(controls.settings("claude-local", "t", "m").effort, "medium");
+});
+
+test("a Claude session refuses an effort its model does not declare, by name", async () => {
+  const narrow = [{ id: "opus", model: "opus", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] }];
+  const { service: sessions } = service({ models: { "claude-local": narrow }, observed: { model: "opus" } });
+
+  // UNCHANGED BEHAVIOUR, and deliberately so. Rounding `medium` down to `low` here would be a
+  // silent downgrade on a provider that has always refused instead, which is a different
+  // contract from the one Cursor needs.
+  await assert.rejects(sessions.resolveEffortForIdentity("claude-local", "t", "m", "medium"),
+    /reasoning effort medium is not supported/u);
+});
+
+test("context_len refuses by name on a provider that has no such option", async () => {
+  const { service: sessions } = service({
+    models: { "codex-local": [{ id: "gpt-5", model: "gpt-5" }] },
+    settable: { "codex-local": ["model", "effort"] },
+    observed: { model: "gpt-5" },
+  });
+
+  await assert.rejects(sessions.optionsForIdentity("codex-local", "t", "m", "context_len"),
+    /has no option context_len/u);
+  await assert.rejects(sessions.setOptionForIdentity("codex-local", "t", "m", "context_len", "1m"),
+    /has no option context_len/u);
+});
+
+test("a Cursor session reports the values its model declares, not QiYan's ladder", async () => {
+  const { service: sessions } = service({
+    models: { cursor: CURSOR },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  // `medium` is in `supportedReasoningEfforts` -- the ladder the legacy tool validates against --
+  // and reporting it here would offer the owner a level `set_option` then refuses.
+  assert.deepEqual(effort!.values, ["low", "high", "max"]);
+
+  const [context] = await sessions.optionsForIdentity("cursor", "t", "m", "context_len");
+  assert.deepEqual(context!.values, ["300k", "1m"]);
+  assert.equal(context!.applied, null, "Cursor applies its default server-side and reports nothing back");
+});
+
+test("a model with no effort dial reports settable:false with a reason, not an empty list", async () => {
+  const gemini = [{ id: "gemini-3.1-pro", supportedReasoningEfforts: [] }];
+  const { service: sessions } = service({
+    models: { cursor: gemini }, settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "gemini-3.1-pro" },
+  });
+
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  assert.equal(effort!.settable, false);
+  assert.match(effort!.note ?? "", /no reasoning effort/u);
+});
+
+test("a session whose model is not known yet says so rather than reporting no options", async () => {
+  const { service: sessions } = service({ models: { cursor: CURSOR }, settable: { cursor: ["model", "effort"] } });
+
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  assert.equal(effort!.settable, false);
+  assert.match(effort!.note ?? "", /not known yet/u);
+});
+
+test("setting an option stores exactly the declared value, and refuses anything else", async () => {
+  const { service: sessions, controls } = service({
+    models: { cursor: CURSOR }, settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+
+  await sessions.setOptionForIdentity("cursor", "t", "m", "context_len", "1m");
+  assert.deepEqual(controls.settings("cursor", "t", "m").options, { context_len: "1m" });
+
+  await assert.rejects(sessions.setOptionForIdentity("cursor", "t", "m", "context_len", "2m"),
+    /must be one of 300k, 1m/u);
+});
+
+// Invalidation. The model change and the drop are ONE write, and what was dropped is reported.
+test("changing the model drops an option the new model does not offer", async () => {
+  const models = [
+    ...CURSOR,
+    { id: "gemini-3.1-pro", supportedReasoningEfforts: [] },
+  ];
+  const { service: sessions, controls } = service({
+    models: { cursor: models }, settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+
+  await sessions.setOptionForIdentity("cursor", "t", "m", "context_len", "1m");
+  sessions.commitEffortForIdentity("cursor", "t", "m", "high");
+
+  const dropped = await sessions.planModelChange("cursor", "t", "m", "gemini-3.1-pro");
+  assert.deepEqual(dropped.sort(), ["context_len", "effort"]);
+
+  sessions.commitModelChange("cursor", "t", "m", "gemini-3.1-pro", dropped);
+  const after = controls.settings("cursor", "t", "m");
+  assert.equal(after.model, "gemini-3.1-pro");
+  assert.equal(after.effort, undefined, "a stale effort must not ship on the next turn");
+  assert.equal(after.options, undefined);
+});
+
+test("a model that still offers the recorded value drops nothing", async () => {
+  const models = [...CURSOR, { id: "kimi-k3-mini", effortParameter: { id: "effort", values: ["low", "high", "max"] }, contextLengths: ["300k", "1m"] }];
+  const { service: sessions } = service({
+    models: { cursor: models }, settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+
+  await sessions.setOptionForIdentity("cursor", "t", "m", "context_len", "1m");
+  sessions.commitEffortForIdentity("cursor", "t", "m", "high");
+
+  assert.deepEqual(await sessions.planModelChange("cursor", "t", "m", "kimi-k3-mini"), []);
+});
+
+// The self-heal that makes the send path's permanent tolerance removable on evidence.
+test("refreshing the projection rewrites an effort stored by an earlier binary", async () => {
+  const { service: sessions, controls } = service({
+    models: { cursor: CURSOR }, settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+  // The shape an upgrade leaves behind: a canonical word this model does not declare.
+  controls.setEffort("cursor", "t", "m", "medium");
+
+  await sessions.refreshSessionOptions("cursor", [{ thread_id: "t", mapping_id: "m" }]);
+
+  assert.equal(controls.settings("cursor", "t", "m").effort, "low", "rounded down to the nearest declared level");
+  const views = sessions.sessionOptions("cursor", "t", "m");
+  assert.ok(views, "the panel's projection is populated after a refresh");
+  assert.equal(views!.find((view) => view.name === "context_len")?.settable, true);
+});
+
+test("a session that was never refreshed has no projection, which the panel shows as unknown", () => {
+  const { service: sessions } = service({ models: { cursor: CURSOR } });
+  assert.equal(sessions.sessionOptions("cursor", "t", "m"), undefined);
+});
+
+// Atomicity, asserted by DRIVING THE STORE rather than by reasoning about the transaction.
+//
+// Why it matters: `setModel` is one UPDATE and the drop is another. A crash between them leaves
+// `settings.model === args.model` true -- exactly what the recovery proof reads -- while a stale
+// option is still recorded and would ship on the next turn. The operation would be declared
+// proven and the turn would then fail.
+test("a failed drop takes the model change down with it", () => {
+  const db = createTestDatabase();
+  const controls = new SessionControlStore(db);
+  controls.setModel("cursor", "t", "m", "kimi-k3");
+  controls.setEffort("cursor", "t", "m", "high");
+
+  const broken = controls as unknown as { clearOptions(): void };
+  const original = broken.clearOptions;
+  broken.clearOptions = () => { throw new Error("drop failed"); };
+  try {
+    assert.throws(() => controls.applyModelChange("cursor", "t", "m", "gemini-3.1-pro", ["effort"]), /drop failed/u);
+  } finally {
+    broken.clearOptions = original;
+  }
+
+  const after = controls.settings("cursor", "t", "m");
+  assert.equal(after.model, "kimi-k3", "the model must not be left changed with the stale option still recorded");
+  assert.equal(after.effort, "high");
+});
+
+// A malformed `options` blob must not break the panel. `settings()` is on the SYNCHRONOUS
+// dashboard path, so a parse throw there would stop rendering for every session, not for the
+// one row that is bad.
+test("a malformed options column reads as no options, not as a crash", () => {
+  const db = createTestDatabase();
+  const controls = new SessionControlStore(db);
+  controls.setModel("cursor", "t", "m", "kimi-k3");
+  db.prepare("UPDATE session_controls SET options = ? WHERE endpoint_id = ?").run("{not json", "cursor");
+
+  const settings = controls.settings("cursor", "t", "m");
+  assert.equal(settings.model, "kimi-k3");
+  assert.equal(settings.options, undefined);
+});
+
+// `model` and `effort` keep their own columns. A JSON key with either name would give one
+// setting two homes, and the readers would disagree about which is authoritative.
+test("model and effort never land in the options blob", () => {
+  const db = createTestDatabase();
+  const controls = new SessionControlStore(db);
+  controls.setOption("cursor", "t", "m", "model", "kimi-k3");
+  controls.setOption("cursor", "t", "m", "effort", "high");
+
+  const row = db.prepare("SELECT model, effort, options FROM session_controls WHERE endpoint_id = ?").get("cursor") as
+    { model: string; effort: string; options: string | null };
+  assert.equal(row.model, "kimi-k3");
+  assert.equal(row.effort, "high");
+  assert.equal(row.options, null, "neither may be written as a JSON key");
+});

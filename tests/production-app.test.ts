@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { READ_ONLY_TOOLS } from "../src/assistant/tools.ts";
 import {
   assistantEventIsActionable,
   createOperationReconciliationLoop,
@@ -43,6 +44,8 @@ import {
   recoverablePhase,
   prepareAssistantWebCommentary,
   provenPendingSetting,
+  provenPendingOption,
+  modelChangeNotice,
   routeLifecycleNotification,
   processWorkerTerminalNotification,
   stopOperationRecoveryBeforeTools,
@@ -4082,4 +4085,36 @@ test("the legacy effort proof reads what was stored, not the word the caller use
   // A model is never resolved, so the model branch reads its argument and ignores any receipt.
   assert.equal(provenPendingSetting("set_session_model", { model: "opus" }, { model: "opus" }), true);
   assert.equal(provenPendingSetting("set_session_model", { model: "opus" }, { model: "sonnet" }), false);
+});
+
+// A read must be classified as a read. Missing READ_ONLY_TOOLS would make `get_options`
+// side_effecting, and a crash would then leave an operation row no branch can settle --
+// uncertain forever, for a question that changed nothing.
+test("get_options is a read, and set_option is not", () => {
+  assert.equal(READ_ONLY_TOOLS.has("get_options"), true);
+  assert.equal(READ_ONLY_TOOLS.has("set_option"), false);
+});
+
+// The notice a model change produces, live and after recovery, built from ONE record.
+//
+// The drop is destructive: once `effort` is cleared, the store cannot say it was ever there. A
+// recovered notice rebuilt from the store would name nothing while the live one named `effort`.
+// So both are built from the receipt, and this asserts the text they share.
+test("a model change names what it dropped, in the live notice and the recovered one", () => {
+  assert.equal(modelChangeNotice("payments", "gemini-3.1-pro", []),
+    "payments will use model gemini-3.1-pro on its next turn");
+  const dropped = modelChangeNotice("payments", "gemini-3.1-pro", ["effort", "context_len"]);
+  assert.match(dropped, /cleared effort, context_len, which gemini-3\.1-pro does not offer/u);
+});
+
+// `set_option` carries the option's NAME, so its proof has to look in the slot the write used.
+test("the set_option proof reads the slot its write used", () => {
+  // Column-backed.
+  assert.equal(provenPendingOption({ effort: "high" }, "effort", "high"), true);
+  assert.equal(provenPendingOption({ effort: "low" }, "effort", "high"), false);
+  assert.equal(provenPendingOption({ model: "opus" }, "model", "opus"), true);
+  // JSON-backed.
+  assert.equal(provenPendingOption({ options: { context_len: "1m" } }, "context_len", "1m"), true);
+  assert.equal(provenPendingOption({ options: { context_len: "300k" } }, "context_len", "1m"), false);
+  assert.equal(provenPendingOption({}, "context_len", "1m"), false);
 });
