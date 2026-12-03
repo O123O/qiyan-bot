@@ -400,7 +400,12 @@ test("an unreadable history store is reported, not replaced with the in-memory r
   );
 });
 
-test("a turn that runs here joins the thread's own history, question included", async () => {
+// The store is the ONLY source of a thread's transcript. A host without one refuses by name
+// rather than serving whatever this process happens to remember: a second, in-process source
+// existed here once, keyed turns by the clientUserMessageId while the store keys them by run id,
+// and a page walk that crossed between the two produced an unresolvable cursor reported as an
+// unknown cursor -- naming the wrong cause entirely.
+test("a thread with no readable store refuses, rather than answering from memory", async () => {
   const { endpoint, plugin } = await runtime();
   const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
   await endpoint.request("turn/start", {
@@ -411,11 +416,37 @@ test("a turn that runs here joins the thread's own history, question included", 
   plugin.finish(sessionId, "t1");
   await new Promise((resolve) => setImmediate(resolve));
 
-  const page = await endpoint.request<{ data: Array<{ status: string; items: Array<{ text: string; phase: string }> }> }>(
-    "thread/turns/list", { threadId: started.thread.id },
+  plugin.historyError = new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
+  await assert.rejects(
+    () => endpoint.request("thread/turns/list", { threadId: started.thread.id }),
+    (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY",
+    "a missing store must surface, not fall back to an in-process transcript",
   );
-  assert.equal(page.data[0]!.status, "completed");
-  assert.deepEqual(page.data[0]!.items.map((item) => `${item.phase}:${item.text}`), [
-    "request:what is it", "final_answer:forty-two",
-  ]);
+});
+
+// One store read serves a whole page walk: the reader pages with an RPC between pages, and
+// re-reading cost (pages x runs) sqlite round trips on storage this project has already had the
+// web UI stalled by. A turn starting or settling bumps the generation the cache is keyed on, so
+// a stale page is impossible by construction rather than by expiry.
+test("a page walk reads the store once, and a new turn invalidates it", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  plugin.historyTurns = Array.from({ length: 20 }, (_value, index) => ({
+    id: `run-${index}`, status: "completed",
+    items: [{ type: "agentMessage", id: `run-${index}:0`, text: `answer ${index}`, phase: "final_answer" }],
+  }));
+  const reads = () => plugin.calls.filter((call) => call.method === "history").length;
+
+  const first = await endpoint.request<{ nextCursor: string | null }>(
+    "thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 1);
+  await endpoint.request("thread/turns/list", { threadId, limit: 12, sortDirection: "desc", cursor: first.nextCursor });
+  assert.equal(reads(), 1, "the second page of one walk must not re-read the store");
+
+  await endpoint.request("turn/start", {
+    threadId, clientUserMessageId: "t1", input: [{ type: "text", text: "and now" }],
+  });
+  await endpoint.request("thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 2, "a turn starting must invalidate the cached transcript");
 });

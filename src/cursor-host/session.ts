@@ -113,14 +113,23 @@ export class CursorSession {
   // Normalised to the three things the CALLER has to do, because that is what the outcome is
   // for: "delivered" (the turn has it, or the server queued it — either way ownership has
   // transferred and nothing more is sent) or "resend" (the SDK did not take it).
-  async steer(text: string): Promise<"delivered" | "resend"> {
+  // Three outcomes, kept distinct all the way out. "delivered" means the RUNNING turn has the
+  // text; "queued" means the server took ownership but will run it as a SEPARATE follow-up, so
+  // nothing may attribute it to the turn in flight; "resend" leaves ownership with the caller.
+  async steer(text: string): Promise<"delivered" | "queued" | "resend"> {
     const run = this.run;
     if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
+    // `Run.steer` is OPTIONAL on the SDK's own interface (`run.d.ts:71`), with `supports()` to
+    // ask. A run that cannot be steered is refused by name rather than by TypeError.
+    if (typeof run.steer !== "function") {
+      throw new AppError("UNSUPPORTED_CAPABILITY",
+        `this cursor run cannot be steered: ${this.options.sessionId}`);
+    }
     const outcome = await run.steer(text);
     if (outcome === "complete_delivered") return "delivered";
     if (outcome === "revert_to_followup") return "resend";
     // The object form. Checking it as a string would take the wrong branch silently.
-    if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") return "delivered";
+    if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") return "queued";
     throw new AppError("OPERATION_UNCERTAIN",
       `cursor returned an unrecognised steer outcome: ${JSON.stringify(outcome)}`);
   }

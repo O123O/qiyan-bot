@@ -167,7 +167,10 @@ test("a send is accepted once, and a retry of the same uuid is reported as alrea
 // Normalised to what the CALLER must do, which is what the SDK's own outcome documents.
 // `revert_to_followup` leaves ownership with the caller, so it must be re-sent; `queued` means
 // the server took it, so it must not be.
-test("a steer is normalised to delivered or resend, including the queued object form", async () => {
+// Three outcomes, three answers. `queued` must NOT collapse into `delivered`: ownership
+// transfers either way, but a queued steer runs as a SEPARATE follow-up, and attributing it to
+// the running turn writes a durable claim about a turn that never contained the text.
+test("a steer keeps the SDK's three outcomes distinct, including the queued object form", async () => {
   const { host: cursor, fake } = host();
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
   await cursor.send("s1", "turn-1", "hello");
@@ -175,7 +178,7 @@ test("a steer is normalised to delivered or resend, including the queued object 
   assert.equal(await cursor.steer("s1", "also check the tests"), "delivered");
   assert.equal(await cursor.steer("s1", "late thought"), "resend");
   // The object form would take the wrong branch under a string comparison.
-  assert.equal(await cursor.steer("s1", "queue this one"), "delivered");
+  assert.equal(await cursor.steer("s1", "queue this one"), "queued");
   assert.deepEqual(fake.agents[0]?.runs[0]?.steers, ["also check the tests", "late thought", "queue this one"]);
 });
 

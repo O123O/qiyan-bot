@@ -124,11 +124,12 @@ test("the built plugin normalises every steer outcome across the wire", async ()
     await cursor.request("open", [{ sessionId: "s1", cwd: "/w", model: "composer-1" }]);
     await cursor.request("send", ["s1", "turn-1", "hold for steering"]);
 
-    // Normalised to what the caller must do, across the real wire: the SDK's three outcomes
-    // collapse to "delivered" (ownership transferred) or "resend" (it stayed with us).
+    // What the caller must do, across the real wire. The SDK's three outcomes stay three:
+    // "delivered" (the running turn has it), "queued" (a separate follow-up will), and "resend"
+    // (ownership stayed with us).
     assert.equal(await cursor.request("steer", ["s1", "also check tests"]), "delivered");
     assert.equal(await cursor.request("steer", ["s1", "late thought"]), "resend");
-    assert.equal(await cursor.request("steer", ["s1", "queue this"]), "delivered");
+    assert.equal(await cursor.request("steer", ["s1", "queue this"]), "queued");
     await cursor.request("interrupt", ["s1"]);
   } finally {
     await cursor.stop();

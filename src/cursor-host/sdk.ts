@@ -23,6 +23,15 @@ export interface CursorStreamEvent {
 
 // The SDK's own shape: two bare strings, or an object for the queued case. Modelled exactly,
 // because a `!== "complete_delivered"` check against an OBJECT silently takes the wrong branch.
+//
+// Quoted from `@cursor/sdk/dist/esm/run.d.ts:9-28`, so the next reader can re-check it in ten
+// seconds instead of re-deriving it, and so an SDK bump that changes it is visible:
+//
+//   "What the caller must do with a steered message: drop it because the turn has it
+//    ("complete_delivered"), send it as an ordinary follow-up ("revert_to_followup"), or drop it
+//    because the server queued it as a follow-up ({ outcome: "queued" }). `run` is the run that
+//    follow-up starts, absent when the server does not name it. Ownership transfers on
+//    "complete_delivered" and "queued"."
 export type SteerAckOutcome =
   | "complete_delivered"
   | "revert_to_followup"
@@ -43,7 +52,9 @@ export interface CursorRun {
   // reading of this as "the SDK will deliver it" would have dropped the owner's steer entirely.
   // "confirm_steering" is documented as never observable here, because `steer` stays pending
   // through it and settles on whichever terminal outcome follows.
-  steer(text: string): Promise<SteerAckOutcome>;
+  // OPTIONAL on the SDK's own `Run` (`@cursor/sdk/dist/esm/run.d.ts:71`): a run that does
+  // not support steering simply has no method, so callers must check before calling.
+  steer?(text: string): Promise<SteerAckOutcome>;
   cancel(): Promise<void>;
   wait(): Promise<CursorRunResult>;
 }

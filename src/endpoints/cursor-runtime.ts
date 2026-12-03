@@ -39,10 +39,6 @@ interface HistoryTurn {
 
 interface ThreadState {
   cwd: string;
-  // This thread's conversation, in order, serving `thread/turns/list`. Recorded here because
-  // the turns that happen in this process are the ones the owner just had: a worker that had
-  // only its native transcript to offer reported nothing until something else read it.
-  history: HistoryTurn[];
   // The caller's creation nonce, echoed on every view. `thread/start` always carries one and
   // `requireFreshThread` rejects a thread that does not return it, so a runtime that ignored it
   // could not create a session at all. Held in memory: the SDK has nowhere to persist caller
@@ -56,6 +52,16 @@ interface ThreadState {
   sessionId: string;
   running: string[];
   items: Map<string, Array<{ type: string; id: string; text: string; phase: string }>>;
+  // Bumped whenever anything that could change this thread's transcript happens. The cache
+  // below is keyed on it, so a stale page is impossible by construction rather than by TTL.
+  generation: number;
+  // One store read serves a whole page WALK. The reader walks up to its page budget with an RPC
+  // between pages, and reading the store costs one query for the run list plus one per run --
+  // so re-reading per page meant (pages x runs) sqlite round trips to show one transcript.
+  // `node:sqlite` is synchronous on the main thread and this project has already had the web UI
+  // stalled by lock latency on NFS-backed storage, so a hundred-turn worker opening its
+  // transcript is a shape worth not repeating.
+  historyCache?: { generation: number; turns: HistoryTurn[] };
 }
 
 export interface CursorRuntimeOptions {
@@ -201,7 +207,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("ENDPOINT_UNAVAILABLE", "cursor agent was created without an id to resume it by");
     }
     this.threads.set(agentId, {
-      cwd, sessionId, running: [], items: new Map(), history: [],
+      cwd, sessionId, running: [], items: new Map(), generation: 0,
       ...(threadSource === undefined ? {} : { threadSource }),
     });
     return this.threadView(agentId, cwd);
@@ -214,7 +220,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (existing) return this.threadView(threadId, existing.cwd);
     const sessionId = randomUUID();
     await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
-    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), history: [] });
+    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), generation: 0 });
     return this.threadView(threadId, cwd);
   }
 
@@ -248,24 +254,14 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // QiYan's own invention — and one the dispatcher would have no way to observe.
       throw new AppError("SESSION_BUSY", `${threadId} already has a turn in flight`);
     }
-    // The owner's words enter the history now, not when the turn settles: an interrupted or
-    // failed turn still happened, and a transcript that omits the question but keeps the answer
-    // is worse than one that shows both.
-    //
-    // A userMessage carries `content` as typed parts, NOT a bare `text` field. The conversation
-    // reader reads `item.content` for a user message and `item.text` for an agent one, and an
-    // item in the wrong shape is dropped without a word.
-    state.history.push({
-      id: turnId,
-      status: "inProgress",
-      items: input.text.length > 0
-        ? [{
-          type: "userMessage", id: `${turnId}:request`, text: input.text, phase: "request",
-          content: [{ type: "text", text: input.text }],
-        }]
-        : [],
-    });
+    // No in-process copy of the transcript is kept. The SDK's local store records the run and
+    // the owner's words as the turn is sent, and that is the single source `thread/turns/list`
+    // serves -- so an interrupted turn keeps its question because the STORE has it, not because
+    // this process remembered. A second source was kept here once; it keyed turns by the
+    // clientUserMessageId while the store keys them by run id, so a page walk that crossed
+    // between the two produced an unresolvable cursor.
     state.running.push(turnId);
+    state.generation += 1;
     try {
       const accepted = await this.pluginRequest<boolean>("send", [
         state.sessionId, turnId, input.text,
@@ -278,7 +274,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       }
     } catch (error) {
       state.running = state.running.filter((id) => id !== turnId);
-      state.history = state.history.filter((turn) => turn.id !== turnId);
+      state.generation += 1;
       throw error;
     }
     this.emitter.emit("notification", "turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
@@ -286,10 +282,17 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   }
 
   // The SDK says what the caller must do and QiYan does exactly that (see cursor-host/sdk.ts).
-  // "resend" becomes OPERATION_CONFLICT, which `turnNoLongerSteerable` reads as "no longer
-  // steerable" and answers by sending the text as its own turn — which is what the SDK is
-  // asking for, since ownership stayed with the caller. "delivered" covers both the turn
-  // taking it and the server queueing it: ownership transferred, so nothing more is sent.
+  //
+  // "resend" becomes OPERATION_CONFLICT whose message says the text was NOT sent. Nothing in
+  // QiYan resends it automatically: `turnNoLongerSteerable` serves the ASSISTANT's own
+  // conversation, whose endpoint is the built-in assistant-local, so a worker steer never
+  // reaches it. The owner's words reach the assistant as a failure and the assistant decides.
+  // That is a real gap, recorded in §11 of the harness design — not a deliberate conservatism,
+  // because the SDK states ownership stays with the caller here.
+  //
+  // "queued" is NOT folded into "delivered". Ownership transferred either way, so nothing is
+  // resent — but a queued steer runs as a SEPARATE follow-up, and reporting it as the running
+  // turn's id would durably attribute the owner's text to a turn that never contained it.
   private async turnSteer(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
@@ -302,11 +305,15 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("OPERATION_CONFLICT",
         `turn ${expected} is no longer running (${running} is); send it as a new turn instead`);
     }
-    const outcome = await this.pluginRequest<"delivered" | "resend">("steer", [state.sessionId, text]);
+    const outcome = await this.pluginRequest<"delivered" | "queued" | "resend">(
+      "steer", [state.sessionId, text]);
     if (outcome === "resend") {
       throw new AppError("OPERATION_CONFLICT",
         `turn ${running} did not take the steer; send it as a new turn instead`);
     }
+    // No turn id for a queued steer: it belongs to a follow-up that has not started, and a
+    // checkpoint naming `running` would survive a restart as a claim about the wrong turn.
+    if (outcome === "queued") return { turnId: null, queued: true };
     return { turnId: running };
   }
 
@@ -345,13 +352,17 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   private async turnsList(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
-    let history: HistoryTurn[];
-    try {
-      history = await this.pluginRequest<HistoryTurn[]>("history", [threadId, state.cwd]);
-    } catch (error) {
-      if (!(error instanceof AppError) || error.code !== "UNSUPPORTED_CAPABILITY") throw error;
-      history = state.history;
-    }
+    // No fallback to `state.history`. There is no skew path — the plugin is built from an asset
+    // in this same release, so a build whose `history` is unimplemented cannot happen — and the
+    // two sources key turns differently (`run.runId` versus the clientUserMessageId), so a
+    // source switch between page one and page two would make the cursor unresolvable and report
+    // it as an unknown cursor, naming the wrong cause. A store that cannot be read surfaces as
+    // the OPERATION_FAILED it is.
+    const cached = state.historyCache;
+    const history = cached !== undefined && cached.generation === state.generation
+      ? cached.turns
+      : await this.pluginRequest<HistoryTurn[]>("history", [threadId, state.cwd]);
+    state.historyCache = { generation: state.generation, turns: history };
     const ordered = params.sortDirection === "desc" ? [...history].reverse() : [...history];
     const limit = typeof params.limit === "number" && params.limit > 0 ? Math.trunc(params.limit) : ordered.length;
     const offset = decodeHistoryCursor(params.cursor, ordered);
@@ -451,18 +462,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const state = this.threads.get(threadId);
     if (!state || !state.running.includes(turnId)) return;
     state.running = state.running.filter((id) => id !== turnId);
+    state.generation += 1;
     state.lastTurnId = turnId;
     const items = state.items.get(turnId) ?? [];
     state.items.delete(turnId);
-    // What the worker said joins its own history, so `thread/turns/list` answers for a turn
-    // that ran here.
-    const recorded = state.history.find((turn) => turn.id === turnId);
-    if (recorded) {
-      recorded.status = status;
-      for (const item of finalAnswer(items, status)) {
-        recorded.items.push({ ...item, id: `${turnId}:history:${recorded.items.length}` });
-      }
-    }
     // The terminal carries the turn's text when this endpoint streamed it, so the relay reads
     // what Cursor actually said rather than going looking for a transcript it cannot read.
     this.emitter.emit("notification", "turn/completed", {

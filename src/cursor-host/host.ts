@@ -81,7 +81,7 @@ export class LocalCursorHost {
     return await this.require(sessionId).send(uuid, text, options ?? {});
   }
 
-  async steer(sessionId: string, text: string): Promise<"delivered" | "resend"> {
+  async steer(sessionId: string, text: string): Promise<"delivered" | "queued" | "resend"> {
     return await this.require(sessionId).steer(text);
   }
 

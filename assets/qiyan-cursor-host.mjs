@@ -50,11 +50,23 @@ var PLUGIN_PROTOCOL_VERSION = 1;
 
 // src/cursor-host/history.ts
 function turnStatus(status) {
-  if (status === "CANCELLED") return "interrupted";
-  if (status === "CREATING" || status === "RUNNING" || status === "QUEUED" || status === "WAITING_FOR_BACKGROUND_WORK") {
+  const value = status.toLowerCase();
+  if (value === "cancelled" || value === "canceled") return "interrupted";
+  if (value === "running" || value === "queued" || value === "creating" || value === "waiting_for_background_work") {
     return "inProgress";
   }
   return "completed";
+}
+function endedBadly(status) {
+  const value = status.toLowerCase();
+  return value === "error" || value === "expired";
+}
+function failureText(run) {
+  const reason = typeof run.error === "string" && run.error.length > 0 ? run.error : void 0;
+  if (run.status.toLowerCase() === "expired") {
+    return `This turn expired before it finished${reason === void 0 ? "" : `: ${reason}`}.`;
+  }
+  return `This turn failed${reason === void 0 ? " without a reported reason" : `: ${reason}`}.`;
 }
 function requestText(events) {
   for (const event of events) {
@@ -120,6 +132,7 @@ async function readAgentHistory(store, agentId, options = {}) {
       });
     }
     const answers = answerTexts(run.result, events);
+    if (answers.length === 0 && endedBadly(run.status)) answers.push(failureText(run));
     answers.forEach((text, index) => {
       items.push({
         type: "agentMessage",
@@ -204,13 +217,22 @@ var CursorSession = class {
   // Normalised to the three things the CALLER has to do, because that is what the outcome is
   // for: "delivered" (the turn has it, or the server queued it — either way ownership has
   // transferred and nothing more is sent) or "resend" (the SDK did not take it).
+  // Three outcomes, kept distinct all the way out. "delivered" means the RUNNING turn has the
+  // text; "queued" means the server took ownership but will run it as a SEPARATE follow-up, so
+  // nothing may attribute it to the turn in flight; "resend" leaves ownership with the caller.
   async steer(text) {
     const run = this.run;
     if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
+    if (typeof run.steer !== "function") {
+      throw new AppError(
+        "UNSUPPORTED_CAPABILITY",
+        `this cursor run cannot be steered: ${this.options.sessionId}`
+      );
+    }
     const outcome = await run.steer(text);
     if (outcome === "complete_delivered") return "delivered";
     if (outcome === "revert_to_followup") return "resend";
-    if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") return "delivered";
+    if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") return "queued";
     throw new AppError(
       "OPERATION_UNCERTAIN",
       `cursor returned an unrecognised steer outcome: ${JSON.stringify(outcome)}`
