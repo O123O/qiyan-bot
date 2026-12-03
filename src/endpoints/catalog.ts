@@ -23,17 +23,20 @@ const entry = z.discriminatedUnion("provider", [
     host: sshAlias.optional(), projects_root: projectRoot.optional(),
     command: z.string().min(1).optional(), model: z.string().min(1).optional(), effort: z.string().min(1).optional(),
   }).strict(),
-  // Cursor runs in a plugin process driven by @cursor/sdk. `model` is per-endpoint and
-  // REQUIRED, unlike the others: the SDK refuses to pick a model for a local agent, so an
-  // endpoint without one could be configured and would then fail at its first turn.
+  // Cursor runs as a `cursor-agent acp` child process. `model` is OPTIONAL here, unlike the
+  // transport this replaced: ACP reports the account's catalogue per session and picks a
+  // default, so an endpoint that names none is configured correctly rather than broken. When one
+  // IS named it is applied with `session/set_model` to every session this endpoint opens.
+  // `mode` is Cursor's own agent/plan/ask.
   z.object({
-    // Local only, and refused here rather than at activation: the Cursor plugin runs beside
-    // QiYan and dies with it. A remote Cursor endpoint needs the tmux-supervised, identity-proven
-    // runtime that remote Claude has, which does not exist for this provider — so an ssh entry
-    // would configure cleanly and then fail at its first turn.
+    // Local only, and refused here rather than at activation: the CLI runs beside QiYan and dies
+    // with it. A remote Cursor endpoint needs the tmux-supervised, identity-proven runtime that
+    // remote Claude has, which does not exist for this provider — so an ssh entry would
+    // configure cleanly and then fail at its first turn.
     provider: z.literal("cursor"), transport: z.literal("local"),
     projects_root: projectRoot.optional(),
-    model: z.string().min(1),
+    model: z.string().min(1).optional(),
+    mode: z.enum(["agent", "plan", "ask"]).optional(),
   }).strict(),
 ]).superRefine((value, ctx) => {
   // `cursor` has no `host` field at all (it is local only), so this reads it off the union
@@ -67,6 +70,8 @@ export interface EndpointDefinition {
   command?: string;
   model?: string;
   effort?: string;
+  // Cursor only: its own agent | plan | ask.
+  mode?: string;
 }
 
 export interface EndpointCatalogDocument {
@@ -83,7 +88,11 @@ function resolve(id: string, value: RawEntry): EndpointDefinition {
     };
   }
   if (value.provider === "cursor") {
-    return { id, provider: "cursor", transport: value.transport, projectsRoot, model: value.model };
+    return {
+      id, provider: "cursor", transport: value.transport, projectsRoot,
+      ...(value.model === undefined ? {} : { model: value.model }),
+      ...(value.mode === undefined ? {} : { mode: value.mode }),
+    };
   }
   return {
     id, provider: "claude", transport: value.transport, projectsRoot,

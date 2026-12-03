@@ -60,7 +60,6 @@ jobs:
           package/assets/brand/qiyan-logo.png
           package/assets/brand/qiyan-overview.svg
           package/assets/endpoints.example.jsonc
-          package/assets/qiyan-cursor-host.mjs
           package/assets/remote/qiyan-app-server-launcher.sh
           package/assets/remote/qiyan-claude-host-launcher.sh
           package/assets/remote/qiyan-claude-host.mjs

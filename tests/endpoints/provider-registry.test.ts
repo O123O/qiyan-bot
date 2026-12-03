@@ -42,7 +42,9 @@ test("the built-in providers answer every capability question", () => {
   assert.deepEqual(CURSOR_PROVIDER.capabilities, {
     historySource: "plugin",
     settingsPersistNatively: false,
-    settingsSettablePerSession: false,
+    // True over ACP: `session/set_model` and `session/set_mode` apply to a session that already
+    // exists. The `@cursor/sdk` transport this replaced fixed the model at agent creation.
+    settingsSettablePerSession: true,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,

@@ -1,327 +1,294 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { CursorRuntime } from "../../src/endpoints/cursor-runtime.ts";
+import type { AcpClient, AcpSession, AcpUpdate } from "../../src/cursor-acp/client.ts";
 import type { AppError } from "../../src/core/errors.ts";
-import { turnNoLongerSteerable } from "../../src/app-server/pool.ts";
-import { CursorRuntime, type CursorPluginClient } from "../../src/endpoints/cursor-runtime.ts";
-import type { CursorSessionEvent } from "../../src/cursor-host/session.ts";
 
-const DIGEST = `sha256:${"d".repeat(64)}`;
+// A stand-in for `cursor-agent acp`, driven by the test. Everything the runtime is allowed to
+// ask of the transport goes through here, so a method the runtime invents shows up as a failure
+// rather than as a silently absent call.
+class FakeAcp {
+  running = true;
+  readonly calls: Array<{ method: string; args: unknown[] }> = [];
+  readonly prompts = new Map<string, { resolve(reason: string): void; reject(error: Error): void }>();
+  sessions: Array<{ sessionId: string; cwd?: string }> = [];
+  models: AcpSession["models"] = {
+    currentModelId: "composer-1",
+    availableModels: [{ modelId: "composer-1", name: "Composer" }, { modelId: "grok-4.7", name: "Grok" }],
+  };
+  replay: Array<{ kind: string; text: string }> = [];
+  private counter = 0;
+  constructor(private readonly onUpdate: (update: AcpUpdate) => void) {}
 
-class FakePlugin implements CursorPluginClient {
-  readonly calls: Array<{ method: string; params: readonly unknown[] }> = [];
-  running = false;
-  steerOutcome: "delivered" | "resend" = "delivered";
-  acceptSend = true;
-  sendError: Error | undefined;
-  private agents = 0;
-
-  constructor(private readonly emit: (event: CursorSessionEvent) => void) {}
-
-  async start(): Promise<{ contentDigest: string }> { this.running = true; return { contentDigest: DIGEST }; }
+  async start(): Promise<{ contentDigest: string }> { return { contentDigest: "digest" }; }
   async stop(): Promise<void> { this.running = false; }
+  get contentDigest(): string { return "digest"; }
 
-  async request<T>(method: string, params: readonly unknown[] = []): Promise<T> {
-    this.calls.push({ method, params });
-    switch (method) {
-      case "open": return undefined as T;
-      case "agentId": { this.agents += 1; return `agent-${this.agents}` as unknown as T; }
-      case "send": {
-        if (this.sendError) throw this.sendError;
-        return this.acceptSend as unknown as T;
-      }
-      case "steer": return this.steerOutcome as unknown as T;
-      case "interrupt": return undefined as T;
-      case "close": return undefined as T;
-      case "quiesce": return { empty: true, sessions: [] } as T;
-      default: return undefined as T;
+  async newSession(cwd: string): Promise<AcpSession> {
+    this.calls.push({ method: "newSession", args: [cwd] });
+    const sessionId = `session-${++this.counter}`;
+    this.sessions.push({ sessionId, cwd });
+    return { sessionId, ...(this.models === undefined ? {} : { models: this.models }) };
+  }
+
+  async loadSession(sessionId: string, cwd: string): Promise<AcpSession> {
+    this.calls.push({ method: "loadSession", args: [sessionId, cwd] });
+    // The real server replays the conversation as ordinary updates BEFORE the call returns.
+    for (const entry of this.replay) {
+      this.onUpdate({ sessionId, update: { sessionUpdate: entry.kind, content: { type: "text", text: entry.text } } });
     }
+    return { sessionId, ...(this.models === undefined ? {} : { models: this.models }) };
   }
 
-  // Lets a test play the plugin's side of a turn.
-  say(sessionId: string, text: string): void {
-    this.emit({ type: "content/assistant", sessionId, at: 0, message: { content: text } });
+  async listSessions(): Promise<Array<{ sessionId: string; cwd?: string }>> { return this.sessions; }
+  async setModel(sessionId: string, modelId: string): Promise<void> { this.calls.push({ method: "setModel", args: [sessionId, modelId] }); }
+  async setMode(sessionId: string, modeId: string): Promise<void> { this.calls.push({ method: "setMode", args: [sessionId, modeId] }); }
+
+  async prompt(sessionId: string, blocks: ReadonlyArray<Record<string, unknown>>): Promise<string> {
+    this.calls.push({ method: "prompt", args: [sessionId, blocks] });
+    return await new Promise<string>((resolve, reject) => { this.prompts.set(sessionId, { resolve, reject }); });
   }
-  finish(sessionId: string, uuid: string, status: "completed" | "failed" | "interrupted" = "completed"): void {
-    this.emit({ type: "turn/completed", sessionId, at: 0, uuid, status });
+
+  cancel(sessionId: string): void {
+    this.calls.push({ method: "cancel", args: [sessionId] });
+    this.prompts.get(sessionId)?.resolve("cancelled");
+    this.prompts.delete(sessionId);
   }
-  emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
+
+  settle(sessionId: string, stopReason: string): void {
+    this.prompts.get(sessionId)?.resolve(stopReason);
+    this.prompts.delete(sessionId);
+  }
+
+  emit(sessionId: string, update: Record<string, unknown>): void { this.onUpdate({ sessionId, update }); }
+  onUpdateListener(): () => void { return () => undefined; }
 }
 
-async function runtime(): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
-  const notes: Array<{ method: string; params: any }> = [];
-  let plugin!: FakePlugin;
+async function started(options: { model?: string; mode?: string } = {}): Promise<{
+  endpoint: CursorRuntime; acp: FakeAcp; notes: Array<{ method: string; params: unknown }>;
+}> {
+  let acp!: FakeAcp;
   const endpoint = new CursorRuntime({
     id: "cursor-local",
-    model: "composer-1",
-    createPlugin: (handlers) => { plugin = new FakePlugin(handlers.onEvent); return plugin; },
+    ...options,
+    createClient: (handlers) => {
+      acp = new FakeAcp(handlers.onUpdate);
+      return acp as unknown as AcpClient;
+    },
   });
-  endpoint.onNotification((method, params) => notes.push({ method, params }));
+  const notes: Array<{ method: string; params: unknown }> = [];
+  endpoint.onNotification((method, params) => { notes.push({ method, params }); });
   await endpoint.start();
-  return { endpoint, plugin, notes };
+  return { endpoint, acp, notes };
 }
 
-function sessionIdOf(plugin: FakePlugin): string {
-  const open = plugin.calls.find((call) => call.method === "open");
-  return (open?.params[0] as { sessionId: string }).sessionId;
-}
-
-// The thread id IS the Cursor agent id, so the durable identity is Cursor's own and QiYan stores
-// no mapping that could drift from it.
-test("starting a thread creates an agent and uses its id as the thread id", async () => {
-  const { endpoint, plugin } = await runtime();
-
-  const started = await endpoint.request<{ thread: { id: string; cwd: string } }>("thread/start", { cwd: "/work/repo" });
-
-  assert.equal(started.thread.id, "agent-1");
-  assert.equal(started.thread.cwd, "/work/repo");
-  const open = plugin.calls.find((call) => call.method === "open")!;
-  assert.deepEqual(open.params[0], { sessionId: sessionIdOf(plugin), cwd: "/work/repo", model: "composer-1" });
-});
-
-test("resuming reopens the same agent rather than creating a second one", async () => {
-  const { endpoint, plugin } = await runtime();
-
-  await endpoint.request("thread/resume", { threadId: "agent-existing", cwd: "/work/repo" });
-
-  const open = plugin.calls.find((call) => call.method === "open")!;
-  assert.equal((open.params[0] as { agentId?: string }).agentId, "agent-existing");
-  assert.equal(plugin.calls.some((call) => call.method === "agentId"), false, "nothing new was created to ask the id of");
-});
-
-test("a turn is announced, streamed and settled with the caller's own id", async () => {
-  const { endpoint, plugin, notes } = await runtime();
-  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
-  const threadId = started.thread.id;
-  const session = sessionIdOf(plugin);
-
-  const turn = await endpoint.request<{ turn: { id: string } }>("turn/start", {
-    threadId, clientUserMessageId: "ctx:call", input: [{ text: "hello" }],
-  });
-  assert.equal(turn.turn.id, "ctx:call", "the caller's id, so correlation is exact rather than inferred");
-  assert.deepEqual(notes.at(-1), { method: "turn/started", params: { threadId, turn: { id: "ctx:call", status: "inProgress" } } });
-
-  plugin.say(session, "the answer is 42");
-  plugin.finish(session, "ctx:call", "completed");
-
-  const completed = notes.find((note) => note.method === "turn/completed")!;
-  assert.equal(completed.params.turn.id, "ctx:call");
-  assert.equal(completed.params.turn.status, "completed");
-  assert.deepEqual(completed.params.turn.items.map((item: any) => [item.text, item.phase]),
-    [["the answer is 42", "final_answer"]]);
-  assert.equal(notes.at(-1)?.method, "thread/status/changed");
-});
-
-// The SDK runs one turn per agent. A queue here would be QiYan's own invention, and one the
-// dispatcher could not observe.
-test("a second turn on a busy thread is refused rather than queued", async () => {
-  const { endpoint } = await runtime();
-  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
-  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
-
-  await assert.rejects(() => endpoint.request("turn/start", {
-    threadId: started.thread.id, clientUserMessageId: "t2", input: [{ text: "b" }],
-  }), (error: AppError) => {
-    assert.equal(error.code, "SESSION_BUSY");
-    return true;
-  });
-});
-
-// revert_to_followup means the text did NOT reach the running turn. OPERATION_CONFLICT is the
-// code the pool reads as "no longer steerable", which makes the caller send it as its own turn —
-// exactly what the SDK means. Reporting it as delivered would drop the user's message.
-test("a steer the run refused is reported as not steerable, not as delivered", async () => {
-  const { endpoint, plugin } = await runtime();
-  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
-  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
-
-  assert.deepEqual(
-    await endpoint.request("turn/steer", { threadId: started.thread.id, input: [{ text: "also check tests" }] }),
-    { turnId: "t1" },
+test("a thread is an acp session: start returns its id and the configured model is applied", async () => {
+  const { endpoint, acp } = await started({ model: "grok-4.7", mode: "ask" });
+  const view = await endpoint.request<{ thread: { id: string; cwd: string }; model: string }>(
+    "thread/start", { cwd: "/work/repo" },
   );
+  assert.equal(view.thread.id, "session-1");
+  assert.equal(view.thread.cwd, "/work/repo");
+  assert.equal(view.model, "grok-4.7");
+  assert.deepEqual(acp.calls.map((call) => call.method), ["newSession", "setModel", "setMode"]);
+});
 
-  // The SDK states that ownership stays with the caller here, so the text MUST be re-sent — an
-  // earlier reading of this as "the SDK will deliver it" would have dropped the steer entirely.
-  plugin.steerOutcome = "resend";
-  await assert.rejects(() => endpoint.request("turn/steer", {
-    threadId: started.thread.id, input: [{ text: "late thought" }],
-  }), (error: AppError) => {
-    assert.equal(error.code, "OPERATION_CONFLICT");
-    assert.equal(turnNoLongerSteerable(error), true, "so the dispatcher sends it as its own turn");
-    return true;
+test("an endpoint with no configured model leaves the account default alone", async () => {
+  const { endpoint, acp } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  assert.deepEqual(acp.calls.map((call) => call.method), ["newSession"]);
+  // Reported from what the session said, not from a value QiYan invented.
+  const models = await endpoint.request<{ data: Array<{ id: string }> }>("model/list", {});
+  assert.deepEqual(models.data.map((model) => model.id), ["composer-1", "grok-4.7"]);
+});
+
+test("resume replays history into thread/turns/list without republishing it as live output", async () => {
+  const { endpoint, acp, notes } = await started();
+  acp.replay = [
+    { kind: "user_message_chunk", text: "first question" },
+    { kind: "agent_message_chunk", text: "first answer" },
+    { kind: "user_message_chunk", text: "second question" },
+    { kind: "agent_message_chunk", text: "second answer" },
+  ];
+  await endpoint.request("thread/resume", { threadId: "session-old", cwd: "/work/repo" });
+
+  // The replay must NOT reach the owner as new messages: that is the whole reason the runtime
+  // tracks a replaying flag.
+  assert.deepEqual(notes.filter((note) => note.method === "item/completed"), []);
+
+  const page = await endpoint.request<{ data: Array<{ id: string; items: Array<{ text: string }> }>; nextCursor: null }>(
+    "thread/turns/list", { threadId: "session-old", limit: 10, sortDirection: "asc" },
+  );
+  assert.equal(page.nextCursor, null);
+  assert.deepEqual(page.data.map((turn) => turn.items.map((item) => item.text)), [
+    ["first question", "first answer"],
+    ["second question", "second answer"],
+  ]);
+});
+
+test("a turn streams its text and settles completed; end_turn is not a failure", async () => {
+  const { endpoint, acp, notes } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  const start = await endpoint.request<{ turn: { id: string; status: string } }>(
+    "turn/start", { threadId: "session-1", clientUserMessageId: "ctx:1", input: [{ type: "text", text: "hi" }] },
+  );
+  assert.equal(start.turn.status, "inProgress");
+  acp.emit("session-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello" } });
+  acp.settle("session-1", "end_turn");
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const completed = notes.find((note) => note.method === "turn/completed")?.params as {
+    turn: { id: string; status: string; items: Array<{ text: string; phase: string }> };
+  };
+  assert.equal(completed.turn.id, "ctx:1");
+  assert.equal(completed.turn.status, "completed");
+  assert.deepEqual(completed.turn.items, [{ type: "agentMessage", id: "ctx:1:0", text: "hello", phase: "final_answer" }]);
+});
+
+// The agent stopping itself is a turn that ended with nothing more to say. Reporting it as
+// interrupted would put a false "your work was cut short" in front of the owner.
+test("no_progress_resume_guard settles as completed, not interrupted", async () => {
+  const { endpoint, acp, notes } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await endpoint.request("turn/start", { threadId: "session-1", clientUserMessageId: "ctx:1", input: "hi" });
+  acp.settle("session-1", "no_progress_resume_guard");
+  await new Promise((resolve) => setImmediate(resolve));
+  const completed = notes.find((note) => note.method === "turn/completed")?.params as { turn: { status: string } };
+  assert.equal(completed.turn.status, "completed");
+});
+
+// The finding that decided the whole transport: a second concurrent prompt CANCELS the first.
+test("a second turn is refused rather than queued, because a concurrent prompt cancels the first", async () => {
+  const { endpoint, acp } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await endpoint.request("turn/start", { threadId: "session-1", clientUserMessageId: "ctx:1", input: "one" });
+  await assert.rejects(
+    () => endpoint.request("turn/start", { threadId: "session-1", clientUserMessageId: "ctx:2", input: "two" }),
+    (error: AppError) => error.code === "SESSION_BUSY",
+  );
+  assert.equal(acp.calls.filter((call) => call.method === "prompt").length, 1);
+});
+
+test("steer is refused with OPERATION_CONFLICT so the dispatcher sends it as its own turn", async () => {
+  const { endpoint } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await endpoint.request("turn/start", { threadId: "session-1", clientUserMessageId: "ctx:1", input: "one" });
+  await assert.rejects(
+    () => endpoint.request("turn/steer", { threadId: "session-1", input: "actually, do this" }),
+    (error: AppError) => error.code === "OPERATION_CONFLICT",
+  );
+});
+
+test("interrupt cancels, and the running prompt's own cancelled result settles the turn once", async () => {
+  const { endpoint, acp, notes } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await endpoint.request("turn/start", { threadId: "session-1", clientUserMessageId: "ctx:1", input: "one" });
+  await endpoint.request("turn/interrupt", { threadId: "session-1", turnId: "ctx:1" });
+  await new Promise((resolve) => setImmediate(resolve));
+  const terminals = notes.filter((note) => note.method === "turn/completed");
+  assert.equal(terminals.length, 1);
+  assert.equal((terminals[0]!.params as { turn: { status: string } }).turn.status, "interrupted");
+});
+
+test("subagents are counted by quiesce and cleared when the turn that spawned them settles", async () => {
+  const { endpoint, acp } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await endpoint.request("turn/start", { threadId: "session-1", clientUserMessageId: "ctx:1", input: "one" });
+  acp.emit("session-1", { sessionUpdate: "subagent_spawned", subagentSessionId: "sub-1", name: "reviewer", task: "review the diff" });
+  let report = await endpoint.quiesce();
+  assert.equal(report.empty, false);
+  assert.deepEqual(report.sessions[0]!.backgroundTasks.map((task) => task.description), ["review the diff"]);
+
+  // An unrecognised state retires the subagent rather than leaving it live forever. The
+  // session is still reported, because its TURN is still running — that is a different reason.
+  acp.emit("session-1", { sessionUpdate: "subagent_state_update", subagentSessionId: "sub-1", state: "finished" });
+  report = await endpoint.quiesce();
+  assert.deepEqual(report.sessions[0]!.backgroundTasks, []);
+
+  // And a dropped state update cannot strand the session: settling the turn clears them.
+  acp.emit("session-1", { sessionUpdate: "subagent_spawned", subagentSessionId: "sub-2", name: "other", task: "" });
+  acp.settle("session-1", "end_turn");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await endpoint.quiesce()).empty, true);
+});
+
+test("an input item with no acp block is refused, never dropped", async () => {
+  const { endpoint } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await assert.rejects(
+    () => endpoint.request("turn/start", {
+      threadId: "session-1", clientUserMessageId: "ctx:1",
+      input: [{ type: "audio", data: "..." }],
+    }),
+    (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY",
+  );
+});
+
+test("an attachment becomes a block the agent can actually read", async () => {
+  const { endpoint, acp } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await endpoint.request("turn/start", {
+    threadId: "session-1", clientUserMessageId: "ctx:1",
+    input: [{ type: "text", text: "look at this" }, { type: "localImage", path: "/tmp/shot.png" }],
   });
+  const prompt = acp.calls.find((call) => call.method === "prompt")!;
+  assert.deepEqual(prompt.args[1], [
+    { type: "text", text: "look at this" },
+    { type: "resource_link", uri: "file:///tmp/shot.png", name: "/tmp/shot.png" },
+  ]);
 });
 
-// A frame we failed to understand must not be turned into a terminal the owner acts on.
-test("an unrecognised turn status is dropped, never collapsed into interrupted", async () => {
-  const { endpoint, plugin, notes } = await runtime();
-  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
-  const session = sessionIdOf(plugin);
-  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
-
-  plugin.finish(session, "t1", "something-new" as never);
-
-  assert.equal(notes.some((note) => note.method === "turn/completed"), false);
-  plugin.finish(session, "t1", "completed");
-  assert.equal(notes.find((note) => note.method === "turn/completed")?.params.turn.status, "completed");
+test("thread/list answers from the server's own session list", async () => {
+  const { endpoint } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/a" });
+  await endpoint.request("thread/start", { cwd: "/work/b" });
+  const list = await endpoint.request<{ data: Array<{ id: string; cwd: string }> }>("thread/list", {});
+  assert.deepEqual(list.data.map((row) => row.id), ["session-1", "session-2"]);
 });
 
-test("a frame that is not a session event is ignored", async () => {
-  const { endpoint, plugin, notes } = await runtime();
-  await endpoint.request("thread/start", { cwd: "/w" });
-  const before = notes.length;
-
-  plugin.emitRaw({ type: "not-a-thing", sessionId: sessionIdOf(plugin) });
-  plugin.emitRaw({ type: "turn/completed" });
-
-  assert.equal(notes.length, before);
-});
-
-test("steering a turn that has already finished is refused by name", async () => {
-  const { endpoint } = await runtime();
-  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
-
-  await assert.rejects(() => endpoint.request("turn/steer", {
-    threadId: started.thread.id, input: [{ text: "anything" }],
-  }), (error: AppError) => {
-    assert.equal(error.code, "SESSION_IDLE");
-    return true;
-  });
-});
-
-// A caller waiting on a turn would otherwise wait out a request timeout to learn what the
-// process exit already said.
-test("a plugin that dies settles every turn it was running", async () => {
-  const notes: Array<{ method: string; params: any }> = [];
-  let plugin!: FakePlugin;
-  let exit!: (reason: string) => void;
-  const endpoint = new CursorRuntime({
-    id: "cursor-local",
-    model: "composer-1",
-    createPlugin: (handlers) => { exit = handlers.onExit; plugin = new FakePlugin(handlers.onEvent); return plugin; },
-  });
-  const losses: string[] = [];
-  endpoint.onUnavailable((kind) => losses.push(kind));
-  endpoint.onNotification((method, params) => notes.push({ method, params }));
-  await endpoint.start();
-  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
-  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
-
-  exit("exit_1");
-
-  assert.deepEqual(losses, ["runtime-lost"]);
-  assert.equal(endpoint.lossReason, "exit_1", "the reason stays answerable");
-  const completed = notes.find((note) => note.method === "turn/completed")!;
-  assert.equal(completed.params.turn.status, "interrupted");
-  assert.equal(endpoint.state, "unavailable");
-});
-
-test("closing the endpoint settles turns as interrupted rather than leaving them unanswered", async () => {
-  const { endpoint, notes } = await runtime();
-  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
-  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
-
-  await endpoint.closeConnection();
-
-  assert.equal(notes.find((note) => note.method === "turn/completed")?.params.turn.status, "interrupted");
-});
-
-// A retry of a send the plugin is still holding must not be counted as a second turn.
-test("a send the plugin already accepted is not started twice", async () => {
-  const { endpoint, plugin, notes } = await runtime();
-  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
-  plugin.acceptSend = false;
-
-  const turn = await endpoint.request<{ turn: { id: string } }>("turn/start", {
-    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }],
-  });
-
-  assert.equal(turn.turn.id, "t1");
-  assert.equal(notes.some((note) => note.method === "turn/started"), false);
-});
-
-test("a send that fails leaves the thread able to take the next one", async () => {
-  const { endpoint, plugin } = await runtime();
-  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
-  plugin.sendError = new Error("transport died");
-
-  await assert.rejects(() => endpoint.request("turn/start", {
-    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }],
-  }), /transport died/u);
-
-  plugin.sendError = undefined;
-  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t2", input: [{ text: "b" }] });
-});
-
-test("a thread this process never opened must be resumed, not silently created", async () => {
-  const { endpoint } = await runtime();
-
-  await assert.rejects(() => endpoint.request("thread/read", { threadId: "agent-unknown" }), (error: AppError) => {
-    assert.equal(error.code, "THREAD_NOT_FOUND");
-    return true;
-  });
-});
-
-// History belongs to the plugin and is not served yet. Named, so nothing reads an empty answer
-// as "this thread has no history".
-test("history and the capabilities this provider lacks are refused by name", async () => {
-  const { endpoint } = await runtime();
-
-  for (const method of ["thread/turns/list", "thread/goal/get", "thread/archive", "thread/tasks/stop"]) {
-    await assert.rejects(() => endpoint.request(method, { threadId: "agent-1" }), (error: AppError) => {
-      assert.equal(error.code, "UNSUPPORTED_CAPABILITY");
-      assert.match(error.message, new RegExp(method.replace("/", "\\/"), "u"));
-      return true;
-    });
+// Each of these is absent from the ACP surface, verified against the CLI's own method table.
+// They refuse BY NAME so nothing upstream reads a gap as a fact about the session.
+test("capabilities ACP does not have are refused by name", async () => {
+  const { endpoint } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  for (const method of [
+    "thread/compact/start", "thread/archive", "thread/name/set",
+    "thread/goal/get", "thread/goal/set", "thread/goal/clear", "thread/tasks/stop",
+  ]) {
+    await assert.rejects(
+      () => endpoint.request(method, { threadId: "session-1" }),
+      (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY" && error.message.includes(method),
+      `${method} should refuse by name`,
+    );
   }
 });
 
-test("the endpoint reports the model it was configured with, and no agent list it cannot read", async () => {
-  const { endpoint } = await runtime();
-
-  assert.deepEqual(await endpoint.request("model/list", {}), { data: [{ id: "composer-1" }], nextCursor: null });
-  assert.deepEqual(await endpoint.request("thread/list", {}), { data: [], nextCursor: null });
+test("a reasoning effort is refused: cursor encodes it in the model id", async () => {
+  const { endpoint } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await assert.rejects(
+    () => endpoint.request("turn/start", { threadId: "session-1", clientUserMessageId: "ctx:1", input: "hi", effort: "high" }),
+    (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY",
+  );
 });
 
-test("quiesce answers from the plugin, and reports empty once it is gone", async () => {
-  const { endpoint } = await runtime();
-
-  assert.deepEqual(await endpoint.quiesce(), { empty: true, sessions: [] });
-  await endpoint.closeConnection();
-  assert.deepEqual(await endpoint.quiesce(), { empty: true, sessions: [] });
-});
-
-test("requests before the endpoint is ready are refused", async () => {
+test("losing the cli settles every running turn instead of leaving a caller waiting", async () => {
+  let handlers!: { onUpdate(update: AcpUpdate): void; onExit(reason: string): void };
   const endpoint = new CursorRuntime({
-    id: "cursor-local", model: "composer-1",
-    createPlugin: (handlers) => new FakePlugin(handlers.onEvent),
+    id: "cursor-local",
+    createClient: (given) => {
+      handlers = given;
+      return new FakeAcp(given.onUpdate) as unknown as AcpClient;
+    },
   });
-
-  await assert.rejects(() => endpoint.request("thread/start", { cwd: "/w" }), (error: AppError) => {
-    assert.equal(error.code, "ENDPOINT_UNAVAILABLE");
-    return true;
-  });
-});
-
-// Accepting a setting that can never be applied is the "looks like it worked" failure this
-// project refuses: the owner is told the next turn will use a model it will not use.
-test("a model or effort change is refused, not accepted and dropped", async () => {
-  const { endpoint } = await runtime();
-  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
-
-  await assert.rejects(() => endpoint.request("turn/start", {
-    threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }], model: "composer-2",
-  }), (error: AppError) => {
-    assert.equal(error.code, "UNSUPPORTED_CAPABILITY");
-    assert.match(error.message, /fixed when the session is created/u);
-    return true;
-  });
-
-  await assert.rejects(() => endpoint.request("turn/start", {
-    threadId: started.thread.id, clientUserMessageId: "t2", input: [{ text: "a" }], effort: "high",
-  }), /reasoning effort is fixed/u);
-
-  // The model it was configured with is not a change, so it passes through.
-  await endpoint.request("turn/start", {
-    threadId: started.thread.id, clientUserMessageId: "t3", input: [{ text: "a" }], model: "composer-1",
-  });
+  const notes: Array<{ method: string; params: unknown }> = [];
+  endpoint.onNotification((method, params) => { notes.push({ method, params }); });
+  await endpoint.start();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await endpoint.request("turn/start", { threadId: "session-1", clientUserMessageId: "ctx:1", input: "one" });
+  handlers.onExit("exit_1");
+  assert.equal(endpoint.state, "unavailable");
+  assert.equal(endpoint.lossReason, "exit_1");
+  const completed = notes.find((note) => note.method === "turn/completed")?.params as { turn: { status: string } };
+  assert.equal(completed.turn.status, "interrupted");
 });

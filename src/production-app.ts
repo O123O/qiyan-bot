@@ -121,7 +121,7 @@ import { WeixinIncidentRouter } from "./chat-apps/weixin/incident-router.ts";
 import { EndpointCatalog } from "./endpoints/catalog.ts";
 import { ProviderRegistry } from "./endpoints/provider-registry.ts";
 import { CursorRuntime } from "./endpoints/cursor-runtime.ts";
-import type { CursorSessionEvent } from "./cursor-host/session.ts";
+import { AcpClient } from "./cursor-acp/client.ts";
 import { PluginProcess } from "./plugins/process-host.ts";
 import { EndpointBindingStore } from "./endpoints/binding-store.ts";
 import { EndpointManager, type EndpointLifecycleObservation, type EndpointLifecycleOutcome, type EndpointRecoveryPause } from "./endpoints/manager.ts";
@@ -176,32 +176,15 @@ function runMonitorCheck(command: string, timeoutMs = 20_000): Promise<boolean> 
 const assistantAssetRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/assistant");
 const remoteAssetRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/remote");
 const webuiStaticRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/webui");
-// Local, not under assets/remote/: the Cursor plugin runs beside QiYan and is never installed
-// over ssh.
-const cursorHostAsset = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/qiyan-cursor-host.mjs");
-
-// Where the plugin finds @cursor/sdk. The bundle lives outside any node_modules tree, so a bare
-// specifier cannot resolve there and NODE_PATH does not apply to ESM — the path is resolved here
-// and passed down, exactly as the ssh helper does for the Claude SDK.
-function cursorSdkPath(env: NodeJS.ProcessEnv): string {
-  const explicit = env.CURSOR_SDK_PATH;
-  if (explicit) return explicit;
-  // The bare specifier, which resolves ONLY when QiYan runs from source with the SDK installed
-  // in this tree — it cannot reach a global install from the bundle, for the reason above. It is
-  // tried anyway because running from source is how this is developed; from the bundle it fails
-  // closed inside the plugin with a message naming CURSOR_SDK_PATH.
-  return "@cursor/sdk";
-}
-
-// What the Cursor plugin inherits. An allowlist rather than a few hard-coded keys, because the
+// What `cursor-agent acp` inherits. An allowlist rather than a few hard-coded keys, because the
 // absences that hurt are the ones that turn a configured machine into a confusing failure:
 // without the proxy and CA variables, a corporate network produces hangs and
 // UNABLE_TO_VERIFY_LEAF_SIGNATURE from a process the operator never configured, while every
 // other tool on the machine works — and reads as "Cursor is down".
 const CURSOR_PLUGIN_ENV_PASSTHROUGH = [
-  // The minted API key lives under HOME; PATH is what any spawned node process needs.
+  // The CLI's own login credential lives under HOME; PATH is how `cursor-agent` is found.
   "HOME", "PATH",
-  // Set by `qiyan-bot cursor-login` callers who keep the key in the environment instead.
+  // Honoured by the CLI for callers who supply a key instead of using `cursor-agent login`.
   "CURSOR_API_KEY",
   // Outbound HTTPS to Cursor, on networks that require a proxy to reach it at all.
   "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
@@ -215,14 +198,14 @@ const CURSOR_PLUGIN_ENV_PASSTHROUGH = [
   "XDG_CONFIG_HOME", "XDG_DATA_HOME",
 ] as const;
 
-function cursorPluginEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+function cursorAgentEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const passed: Record<string, string> = {};
   for (const name of CURSOR_PLUGIN_ENV_PASSTHROUGH) {
     const value = env[name];
     if (value !== undefined) passed[name] = value;
   }
-  // Always present, even when the parent has none: a node process with no HOME behaves in ways
-  // that are hard to attribute to a missing variable.
+  // Always present, even when the parent has none: a CLI with no HOME cannot find the login,
+  // and the failure is hard to attribute to a missing variable.
   passed.HOME ??= "";
   passed.PATH ??= "";
   return passed;
@@ -3808,26 +3791,27 @@ export async function buildProductionApp(
           },
           ...claudeRuntimeOptions(localClaudeDef.id),
         });
-        // The Cursor endpoint, if one is configured. Its turns run in a plugin process that is a
-        // child of this one, so it is a builtin like the local Claude endpoint rather than
+        // The Cursor endpoint, if one is configured. Its turns run in a `cursor-agent acp` child
+        // of this process, so it is a builtin like the local Claude endpoint rather than
         // something `createRemote` builds.
         cursorEndpoint = localCursorDef === undefined ? undefined : new CursorRuntime({
           id: localCursorDef.id,
-          model: localCursorDef.model!,
-          createPlugin: (handlers) => new PluginProcess({
-            id: "cursor",
-            command: process.execPath,
-            args: [cursorHostAsset, "--sdk", cursorSdkPath(process.env), "--self", cursorHostAsset],
-            // The plugin inherits an explicit allowlist, not this process's whole environment.
-            env: cursorPluginEnv(process.env),
-            // Frames are forwarded, not vetted: `CursorRuntime.project` owns the event type and
-            // narrows on it. The sessionId check is belt and braces for the cast alone.
-            onEvent: (event) => {
-              if (typeof event.sessionId === "string") handlers.onEvent(event as unknown as CursorSessionEvent);
-            },
+          ...(localCursorDef.model === undefined ? {} : { model: localCursorDef.model }),
+          createClient: (handlers) => new AcpClient({
+            // The ACP process is started in the projects root. A session names its own cwd,
+            // so this is only where the CLI itself runs, not where a thread works.
+            cwd: localCursorDef.projectsRoot.startsWith("~/")
+              ? resolve(localWorkspacePolicyOptions.userHome, localCursorDef.projectsRoot.slice(2))
+              : localCursorDef.projectsRoot,
+            // The CLI inherits an explicit allowlist, not this process's whole environment.
+            env: cursorAgentEnv(process.env),
+            onUpdate: (update) => { handlers.onUpdate(update); },
             onExit: (reason) => { handlers.onExit(reason); },
-            onStderr: (line) => reportOperationalSafely(report, {
-              level: "warn", code: "cursor_plugin_stderr", component: "cursor_host", reason: line,
+            // Observability only: the permission is answered inside the client, which picks
+            // `allow_once` so nothing is written into the owner's own Cursor configuration.
+            onPermission: (request) => reportOperationalSafely(report, {
+              level: "info", code: "cursor_tool_permission", component: "cursor_acp",
+              reason: String((request.toolCall as { title?: unknown } | undefined)?.title ?? "tool call"),
             }),
           }),
         });

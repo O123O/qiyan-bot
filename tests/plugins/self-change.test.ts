@@ -10,7 +10,7 @@ import {
 } from "../../src/plugins/self-change.ts";
 
 test("a change confined to a plugin is in scope", () => {
-  const verdict = checkChangeScope(["src/cursor-host/session.ts", "src/chat-apps/telegram/app.ts"]);
+  const verdict = checkChangeScope(["src/cursor-acp/session.ts", "src/chat-apps/telegram/app.ts"]);
 
   assert.equal(verdict.inScope, true);
   assert.deepEqual(verdict.violations, []);
@@ -18,14 +18,14 @@ test("a change confined to a plugin is in scope", () => {
 
 test("every out-of-scope path is named at once, not one failed run at a time", () => {
   const verdict = checkChangeScope([
-    "src/cursor-host/session.ts",
+    "src/cursor-acp/session.ts",
     "src/production-app.ts",
     "scripts/build.mjs",
   ]);
 
   assert.equal(verdict.inScope, false);
   assert.deepEqual(verdict.violations, ["src/production-app.ts", "scripts/build.mjs"]);
-  assert.deepEqual(verdict.allowed, ["src/cursor-host/session.ts"]);
+  assert.deepEqual(verdict.allowed, ["src/cursor-acp/session.ts"]);
 });
 
 // The check that makes reading an allowlist from the repo safe at all: an agent that may edit
@@ -35,7 +35,7 @@ test("the loop cannot widen its own limits", () => {
   const generous = [...DEFAULT_PLUGIN_SCOPE, "src/plugins/**", "src/endpoints/**"];
 
   const verdict = checkChangeScope(
-    ["src/plugins/self-change.ts", "src/endpoints/manager.ts", "src/cursor-host/x.ts"],
+    ["src/plugins/self-change.ts", "src/endpoints/manager.ts", "src/cursor-acp/x.ts"],
     generous,
   );
 
@@ -74,7 +74,7 @@ test("a canary must produce all three artifacts", () => {
 });
 
 test("merge is blocked by scope, by a failed check, and by a thin canary alike", () => {
-  const scope = checkChangeScope(["src/cursor-host/a.ts"]);
+  const scope = checkChangeScope(["src/cursor-acp/a.ts"]);
   const canary = checkCanary({
     endpointId: "canary", digest: "sha256:x", turnId: "t", steerAck: "ack", cancelTerminal: "cancelled",
   });

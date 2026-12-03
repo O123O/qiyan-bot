@@ -1,66 +1,75 @@
 import { EventEmitter } from "node:events";
-import { randomUUID } from "node:crypto";
 import { AppError } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
-import type { CursorSessionEvent } from "../cursor-host/session.ts";
+import type { AcpClient, AcpUpdate } from "../cursor-acp/client.ts";
 import type { PermissionBlockedEvent } from "../app-server/managed-endpoint.ts";
 import type { EndpointLossKind, ManagedAppServerEndpoint } from "./types.ts";
 
-// A Cursor endpoint, speaking the app-server surface the dispatcher above already knows.
+// A Cursor endpoint, speaking the app-server surface the dispatcher already knows, over
+// `cursor-agent acp`.
 //
-// Everything specific to Cursor lives in the plugin process; this translates. The translation is
-// where the two providers' differences are reconciled, and the three that matter are:
+// The three reconciliations that matter:
 //
-//   - **A thread IS a Cursor agent.** The agent id returned by `Agent.create` is used as QiYan's
-//     thread id, so the durable identity is Cursor's own and QiYan stores no mapping. A resume
-//     is `Agent.resume(threadId)`. (Claude can reserve its own session id; Cursor cannot.)
-//   - **A turn id is the caller's `clientUserMessageId`.** Cursor's run ids are its own, and
-//     QiYan's turn ids for this provider are whatever this file says they are — so choosing the
-//     caller's id makes correlation exact instead of inferred.
-//   - **There is no native queue.** The Claude host accepts a second send and runs it in order;
-//     Cursor's SDK has one live run per agent. A `turn/start` while a turn is running is refused
-//     rather than silently queued, and the dispatcher's own steer path covers the live case.
+//   - **A thread IS an ACP session.** The session id is durable, survives this process, is
+//     listable with `session/list` and reloadable with `session/load`, so QiYan stores no
+//     mapping of its own and a resume is Cursor's own identity being used again.
+//   - **A turn id is the caller's `clientUserMessageId`.** ACP has no turn identity to borrow;
+//     choosing the caller's own id makes correlation exact instead of inferred.
+//   - **There is NO steer, and a second prompt is not a queue — it CANCELS the running turn.**
+//     Observed, not inferred: two concurrent `session/prompt` calls return `cancelled` for the
+//     first and `end_turn` for the second. So a steer is refused with OPERATION_CONFLICT, which
+//     `turnNoLongerSteerable` already answers by sending the text as its own turn once the
+//     current one ends. The owner's words are delivered late rather than destroying the work in
+//     flight, and nothing is silently dropped.
 
-export interface CursorPluginClient {
-  start(): Promise<{ contentDigest: string }>;
-  stop(): Promise<void>;
-  request<T>(method: string, params?: readonly unknown[]): Promise<T>;
-  readonly running: boolean;
+interface ReplayTurn {
+  id: string;
+  items: Array<{ type: string; id: string; text: string; phase: string }>;
 }
 
 interface ThreadState {
   cwd: string;
-  // The last turn to settle, so a compaction that happens BETWEEN turns still has an item to
-  // hang off. Without it an automatic compaction on an idle thread is unreportable.
+  // The last turn to settle, so an event that arrives between turns still has an item to hang
+  // off rather than being unreportable.
   lastTurnId?: string;
-  // The plugin's handle for this thread's loaded session. A per-process detail: the durable
-  // identity is the thread id itself.
-  sessionId: string;
   running: string[];
   items: Map<string, Array<{ type: string; id: string; text: string; phase: string }>>;
+  // Live subagents, keyed by their own session id. Counted by `quiesce`, because a swap that
+  // retires a process with a subagent still working would strand it.
+  subagents: Map<string, string>;
+  // Replayed history from `session/load`, in order. Serves `thread/turns/list`.
+  history: ReplayTurn[];
+  models?: ReadonlyArray<{ modelId: string; name?: string }>;
+  currentModelId?: string;
 }
 
 export interface CursorRuntimeOptions {
   readonly id: string;
-  readonly model: string;
+  // Optional, unlike the SDK path: ACP reports the account's model catalogue per session and
+  // picks a default, so an endpoint that names none is configured correctly rather than broken.
+  readonly model?: string;
+  readonly mode?: string;
   // Built per activation, so a restart gets a new process rather than a revived one.
-  readonly createPlugin: (handlers: {
-    onEvent(event: CursorSessionEvent): void;
+  readonly createClient: (handlers: {
+    onUpdate(update: AcpUpdate): void;
     onExit(reason: string): void;
-  }) => CursorPluginClient;
+  }) => AcpClient;
   readonly now?: () => number;
 }
 
 export class CursorRuntime implements ManagedAppServerEndpoint {
   readonly id: string;
-  // The plugin is a child of this process and dies with it, exactly as the local Claude host
-  // does. There is no detached runtime to prove the identity of or to shut down separately.
+  // The CLI is a child of this process and dies with it, exactly as the local Claude host does.
+  // There is no detached runtime to prove the identity of or to shut down separately.
   readonly daemonless = true;
   private endpointState: "starting" | "ready" | "unavailable" | "stopped" = "starting";
   private readonly emitter = new EventEmitter();
   private readonly threads = new Map<string, ThreadState>();
-  private plugin: CursorPluginClient | undefined;
+  private client: AcpClient | undefined;
   private digest: string | undefined;
+  // Set while `session/load` is replaying, so replayed chunks build history instead of being
+  // published as live output the owner would see a second time.
+  private replaying: string | undefined;
 
   constructor(private readonly options: CursorRuntimeOptions) {
     this.id = options.id;
@@ -69,15 +78,15 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   get state(): "starting" | "ready" | "unavailable" | "stopped" { return this.endpointState; }
 
   async start(): Promise<void> {
-    if (this.plugin?.running) return;
-    const plugin = this.options.createPlugin({
-      onEvent: (event) => { this.project(event); },
-      // runtime-lost, not connection-lost: the plugin IS this endpoint's runtime, so its exit
-      // is the runtime going away rather than a transport that can be redialled.
+    if (this.client?.running) return;
+    const client = this.options.createClient({
+      onUpdate: (update) => { this.project(update); },
+      // runtime-lost, not connection-lost: the CLI process IS this endpoint's runtime, so its
+      // exit is the runtime going away rather than a transport that can be redialled.
       onExit: (reason) => { this.lose("runtime-lost", reason); },
     });
-    this.plugin = plugin;
-    const manifest = await plugin.start();
+    this.client = client;
+    const manifest = await client.start();
     this.digest = manifest.contentDigest;
     this.endpointState = "ready";
     this.emitter.emit("ready");
@@ -86,14 +95,14 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   async closeConnection(): Promise<void> {
     this.endpointState = "stopped";
     // Every loaded thread goes with the process. Settling them here rather than letting the
-    // caller discover it means a turn in flight is reported interrupted instead of simply never
-    // answering.
+    // caller discover it means a turn in flight is reported interrupted instead of never
+    // answering at all.
     for (const [threadId, state] of this.threads) {
-      for (const turnId of state.running) this.settleTurn(threadId, turnId, "interrupted");
+      for (const turnId of [...state.running]) this.settleTurn(threadId, turnId, "interrupted");
     }
     this.threads.clear();
-    await this.plugin?.stop().catch(() => undefined);
-    this.plugin = undefined;
+    await this.client?.stop().catch(() => undefined);
+    this.client = undefined;
   }
 
   // Daemonless: there is no runtime that outlives this process, so there is nothing to destroy
@@ -129,27 +138,25 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       case "thread/start": return await this.threadStart(args) as T;
       case "thread/resume": return await this.threadResume(args) as T;
       case "thread/read": return this.threadRead(args) as T;
+      case "thread/turns/list": return this.turnsList(args) as T;
+      case "thread/list": return await this.threadList() as T;
       case "turn/start": return await this.turnStart(args) as T;
-      case "turn/steer": return await this.turnSteer(args) as T;
-      case "turn/interrupt": return await this.turnInterrupt(args) as T;
+      case "turn/steer": return this.turnSteer(args) as T;
+      case "turn/interrupt": return this.turnInterrupt(args) as T;
       case "thread/unsubscribe": return this.threadUnsubscribe(args) as T;
-      case "thread/compact/start": return await this.compactStart(args) as T;
-      // Cursor exposes no model catalogue to QiYan, and the endpoint's model is fixed at
-      // configuration time, so the one it was configured with is the honest whole answer.
-      case "model/list": return { data: [{ id: this.options.model }], nextCursor: null } as T;
-      // A Cursor agent list is not reachable from the SDK surface this host uses. Empty, not an
-      // error: discovery asks every endpoint, and a throw would degrade the endpoint for a
-      // question it merely cannot answer.
-      case "thread/list": return { data: [], nextCursor: null } as T;
-      // NOT IMPLEMENTED, which is different from unsupported by Cursor — and several of these
-      // ARE supported by the SDK, so the refusal is QiYan's gap, not Cursor's limit:
-      //   thread/goal/*      — goals exist; the SDK exposes CONTINUING one but no way to read
-      //                        or set one, so QiYan has nothing to answer a get with
-      //   thread/tasks/stop  — tasks are reported, but the SDK offers no stop for an individual
-      //                        one; `turn/interrupt` ends the run they live in
-      // Each refuses by name rather than answering emptily, so nothing reads a gap as a fact
-      // about the session.
-      case "thread/turns/list":
+      case "model/list": return this.modelList() as T;
+      // NOT AVAILABLE OVER ACP, each verified against the shipped CLI bundle's own method table
+      // rather than assumed, and each refused BY NAME so nothing reads a gap as a fact:
+      //   thread/compact/start — `session/compact` and `session/summarize` are both "method not
+      //                          found". The CLI compacts automatically inside the agent; ACP
+      //                          exposes no way to ask for it and no event that reports it.
+      //   thread/goal/*        — no goal method exists on the ACP surface at all.
+      //   thread/tasks/stop    — subagents are reported (`subagent_spawned`) but there is no
+      //                          per-subagent stop; `turn/interrupt` ends the turn they live in.
+      //   thread/name/set      — `session_info_update` carries a title the AGENT chooses; there
+      //                          is no client method to set one.
+      //   thread/archive       — no archive method on this surface.
+      case "thread/compact/start":
       case "thread/archive":
       case "thread/name/set":
       case "thread/goal/get":
@@ -163,26 +170,38 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   }
 
   // Whether this endpoint can be replaced right now, in the shape the drain contract expects.
+  // A live subagent counts: it is work that a retired process would take down with it.
   async quiesce(): Promise<QuiesceReport> {
-    if (!this.plugin?.running) return { empty: true, sessions: [] };
-    return await this.plugin.request<QuiesceReport>("quiesce");
+    const now = this.options.now?.() ?? Date.now();
+    const sessions = [...this.threads.entries()]
+      .filter(([, state]) => state.running.length > 0 || state.subagents.size > 0)
+      .map(([threadId, state]) => ({
+        sessionId: threadId,
+        activity: (state.running.length > 0 ? "working" : "background") as "working" | "background",
+        inFlightTurns: [...state.running],
+        backgroundTasks: [...state.subagents.entries()].map(([taskId, description]) => ({
+          taskId, kind: "subagent" as const, description, startedAt: now,
+        })),
+      }));
+    return { empty: sessions.length === 0, sessions };
   }
 
   get contentDigest(): string | undefined { return this.digest; }
 
-  // Creating the agent IS the materialization: it exists from this moment and can be resumed by
-  // the id returned here, which is why `requiresThreadMaterialization` is false for this
+  // Creating the session IS the materialization: it exists from this moment and can be reloaded
+  // by the id returned here, which is why `requiresThreadMaterialization` is false for this
   // provider. There is no window in which the thread is nameable but not durable.
   private async threadStart(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const cwd = requireString(params.cwd, "cwd");
-    const sessionId = randomUUID();
-    await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model }]);
-    const agentId = await this.pluginRequest<string | undefined>("agentId", [sessionId]);
-    if (!agentId) {
-      throw new AppError("ENDPOINT_UNAVAILABLE", "cursor agent was created without an id to resume it by");
-    }
-    this.threads.set(agentId, { cwd, sessionId, running: [], items: new Map() });
-    return this.threadView(agentId, cwd);
+    const session = await this.requireClient().newSession(cwd);
+    const state: ThreadState = {
+      cwd, running: [], items: new Map(), subagents: new Map(), history: [],
+      ...(session.models?.availableModels ? { models: session.models.availableModels } : {}),
+      ...(session.models?.currentModelId ? { currentModelId: session.models.currentModelId } : {}),
+    };
+    this.threads.set(session.sessionId, state);
+    await this.applyConfiguredSettings(session.sessionId, state);
+    return this.threadView(session.sessionId, cwd);
   }
 
   private async threadResume(params: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -190,138 +209,190 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const cwd = requireString(params.cwd, "cwd");
     const existing = this.threads.get(threadId);
     if (existing) return this.threadView(threadId, existing.cwd);
-    const sessionId = randomUUID();
-    await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
-    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map() });
+    const state: ThreadState = { cwd, running: [], items: new Map(), subagents: new Map(), history: [] };
+    this.threads.set(threadId, state);
+    // The replay flag is set across the call, because `session/load` publishes the whole past
+    // conversation as ordinary updates BEFORE it returns. Without this the owner would be sent
+    // every message of the thread again as if it had just been said.
+    this.replaying = threadId;
+    try {
+      const session = await this.requireClient().loadSession(threadId, cwd);
+      if (session.models?.availableModels) state.models = session.models.availableModels;
+      if (session.models?.currentModelId) state.currentModelId = session.models.currentModelId;
+    } catch (error) {
+      this.threads.delete(threadId);
+      throw error;
+    } finally {
+      this.replaying = undefined;
+    }
+    await this.applyConfiguredSettings(threadId, state);
     return this.threadView(threadId, cwd);
   }
 
-  // A live view, with no turns: this provider's history belongs to the plugin and is not served
-  // yet (`historySource: "plugin"`). Reporting an empty list is not a claim that the thread is
-  // empty — `historyReadable` answers false for this provider, so nothing reads it as one.
+  // The endpoint's configured model/mode, applied to a session once it exists. Unlike the SDK
+  // path these ARE settable per session, so a configured value is applied rather than being a
+  // claim the runtime then has to defend.
+  private async applyConfiguredSettings(sessionId: string, state: ThreadState): Promise<void> {
+    const client = this.requireClient();
+    if (this.options.model !== undefined) {
+      await client.setModel(sessionId, this.options.model);
+      state.currentModelId = this.options.model;
+    }
+    if (this.options.mode !== undefined) await client.setMode(sessionId, this.options.mode);
+  }
+
   private threadRead(params: Record<string, unknown>): Record<string, unknown> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
     return this.threadView(threadId, state.cwd);
   }
 
+  // History, from the replay `session/load` produced. Served as a single page: the replay is
+  // the whole conversation, so there is no later page to point a cursor at, and claiming one
+  // would invite a caller to ask for something that does not exist.
+  private turnsList(params: Record<string, unknown>): Record<string, unknown> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    const descending = params.sortDirection === "desc";
+    const turns = descending ? [...state.history].reverse() : [...state.history];
+    const limit = typeof params.limit === "number" && params.limit > 0 ? params.limit : turns.length;
+    return {
+      data: turns.slice(0, limit).map((turn) => ({
+        id: turn.id, status: "completed", itemsView: "full", items: turn.items,
+      })),
+      nextCursor: null,
+    };
+  }
+
+  private async threadList(): Promise<Record<string, unknown>> {
+    const sessions = await this.requireClient().listSessions();
+    return {
+      data: sessions.map((session) => ({
+        id: session.sessionId,
+        ...(session.cwd === undefined ? {} : { cwd: session.cwd }),
+        ...(session.updatedAt === undefined ? {} : { updatedAt: session.updatedAt }),
+      })),
+      nextCursor: null,
+    };
+  }
+
+  // The account's own catalogue when a session has reported one, and the configured model
+  // otherwise. Never an empty list: an empty catalogue reads as "this account has no models",
+  // which is a different and false claim.
+  private modelList(): Record<string, unknown> {
+    for (const state of this.threads.values()) {
+      if (state.models && state.models.length > 0) {
+        return { data: state.models.map((model) => ({ id: model.modelId, ...(model.name ? { name: model.name } : {}) })), nextCursor: null };
+      }
+    }
+    if (this.options.model !== undefined) return { data: [{ id: this.options.model }], nextCursor: null };
+    throw new AppError("ENDPOINT_UNAVAILABLE",
+      "cursor model catalogue is not known yet; it is reported when a session is created");
+  }
+
   private async turnStart(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
     const turnId = requireString(params.clientUserMessageId, "clientUserMessageId");
-    // Belt and braces behind the refusal in the tool layer. A setting that reaches here cannot be
-    // applied — the agent was created with its model — and accepting it would run the turn on a
-    // model the caller was told it had changed away from.
-    assertUnchangedSetting(params.model, this.options.model, "model");
-    assertUnchangedSetting(params.effort, undefined, "reasoning effort");
-    const text = inputToText(params.input);
+    // A reasoning effort is not a separate setting for this provider: Cursor encodes it inside
+    // the model id (`grok-4.7[reasoning_effort=xhigh]`), so accepting one would mean claiming to
+    // have applied something that has nowhere to go.
+    if (params.effort !== undefined && params.effort !== null) {
+      throw new AppError("UNSUPPORTED_CAPABILITY",
+        "a cursor endpoint has no separate reasoning effort; it is part of the model id");
+    }
     if (state.running.length > 0) {
-      // Refused rather than queued. The SDK runs one turn per agent, so a queue here would be
-      // QiYan's own invention — and one the dispatcher would have no way to observe.
+      // Refused, and the refusal is the whole point. A second concurrent `session/prompt`
+      // CANCELS the first one — observed — so queueing here would destroy the running turn.
       throw new AppError("SESSION_BUSY", `${threadId} already has a turn in flight`);
     }
-    state.running.push(turnId);
-    try {
-      const accepted = await this.pluginRequest<boolean>("send", [state.sessionId, turnId, text]);
-      if (!accepted) {
-        // The plugin already holds this uuid: a retry of a send that was accepted before an
-        // ambiguous transport failure. Reporting it as a fresh start would double-count it.
-        return { turn: { id: turnId, status: "inProgress" } };
-      }
-    } catch (error) {
-      state.running = state.running.filter((id) => id !== turnId);
-      throw error;
+    const blocks = inputToBlocks(params.input);
+    if (blocks.length === 0) throw new AppError("CONFIGURATION_ERROR", "turn/start requires input");
+    if (typeof params.model === "string" && params.model !== state.currentModelId) {
+      await this.requireClient().setModel(threadId, params.model);
+      state.currentModelId = params.model;
     }
+    state.running.push(turnId);
     this.emitter.emit("notification", "turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
+    // Not awaited: `session/prompt` resolves only when the turn reaches a terminal state, while
+    // `turn/start` has to answer now with the id the caller will track. The terminal is
+    // published through the same notification path the live updates use.
+    void this.requireClient().prompt(threadId, blocks).then(
+      (stopReason) => {
+        // `cancelled` is interrupted; `end_turn` completed. `no_progress_resume_guard` is the
+        // agent stopping itself, which is a completed turn with nothing more to say — not a
+        // failure, and reporting it as one would put a false error in front of the owner.
+        this.settleTurn(threadId, turnId, stopReason === "cancelled" ? "interrupted" : "completed");
+      },
+      () => { this.settleTurn(threadId, turnId, "interrupted"); },
+    );
     return { turn: { id: turnId, status: "inProgress" } };
   }
 
-  // The SDK says what the caller must do and QiYan does exactly that (see cursor-host/sdk.ts).
-  // "resend" becomes OPERATION_CONFLICT, which `turnNoLongerSteerable` reads as "no longer
-  // steerable" and answers by sending the text as its own turn — which is what the SDK is
-  // asking for, since ownership stayed with the caller. "delivered" covers both the turn
-  // taking it and the server queueing it: ownership transferred, so nothing more is sent.
-  private async turnSteer(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  // ACP has no steer. Refused with OPERATION_CONFLICT, which `turnNoLongerSteerable` reads as
+  // "no longer steerable" and answers by sending the text as its own turn once this one ends —
+  // the same resolution the Cursor SDK's own `revert_to_followup` asks a caller for.
+  private turnSteer(params: Record<string, unknown>): never {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
-    const text = inputToText(params.input);
-    if (text.length === 0) throw new AppError("CONFIGURATION_ERROR", "turn/steer requires input text");
     const running = state.running[0];
     if (!running) throw new AppError("SESSION_IDLE", `${threadId} has no turn to steer`);
-    const expected = typeof params.expectedTurnId === "string" ? params.expectedTurnId : undefined;
-    if (expected !== undefined && expected !== running) {
-      throw new AppError("OPERATION_CONFLICT",
-        `turn ${expected} is no longer running (${running} is); send it as a new turn instead`);
-    }
-    const outcome = await this.pluginRequest<"delivered" | "resend">("steer", [state.sessionId, text]);
-    if (outcome === "resend") {
-      throw new AppError("OPERATION_CONFLICT",
-        `turn ${running} did not take the steer; send it as a new turn instead`);
-    }
-    return { turnId: running };
+    throw new AppError("OPERATION_CONFLICT",
+      `cursor cannot steer a running turn; ${running} keeps the floor and this is sent as its own turn`);
   }
 
-  private async turnInterrupt(params: Record<string, unknown>): Promise<Record<string, never>> {
+  private turnInterrupt(params: Record<string, unknown>): Record<string, never> {
     const threadId = requireString(params.threadId, "threadId");
     const turnId = requireString(params.turnId, "turnId");
     const state = this.requireThread(threadId);
     if (state.running[0] !== turnId) {
       throw new AppError("SESSION_IDLE", `turn ${turnId} is not the running turn on ${threadId}`);
     }
-    await this.pluginRequest("interrupt", [state.sessionId]);
-    return {};
-  }
-
-  // Compaction, asked for. The automatic kind needs no caller and arrives as the same event.
-  private async compactStart(params: Record<string, unknown>): Promise<Record<string, never>> {
-    const threadId = requireString(params.threadId, "threadId");
-    const state = this.requireThread(threadId);
-    await this.pluginRequest("compact", [state.sessionId]);
+    // The running `session/prompt` resolves with `cancelled`, and THAT is what settles the turn.
+    // Settling here as well would publish the terminal twice.
+    this.requireClient().cancel(threadId);
     return {};
   }
 
   private threadUnsubscribe(params: Record<string, unknown>): Record<string, never> {
     const threadId = requireString(params.threadId, "threadId");
-    const state = this.threads.get(threadId);
-    if (!state) return {};
     this.threads.delete(threadId);
-    void this.pluginRequest("close", [state.sessionId]).catch(() => undefined);
     return {};
   }
 
   private threadView(threadId: string, cwd: string): Record<string, unknown> {
-    const running = this.threads.get(threadId)?.running ?? [];
+    const state = this.threads.get(threadId);
+    const busy = (state?.running.length ?? 0) > 0;
     return {
       thread: {
         id: threadId,
         cwd,
         itemsView: "full",
-        status: { type: running.length > 0 ? "active" : "idle" },
+        status: { type: busy ? "active" : "idle" },
+        ...(busy ? { activeTurnId: state?.running[0] } : {}),
+        ...((state?.subagents.size ?? 0) > 0 ? { backgroundWork: state?.subagents.size } : {}),
         turns: [],
       },
-      model: this.options.model,
+      ...(state?.currentModelId === undefined ? {} : { model: state.currentModelId }),
     };
   }
 
-  // Plugin events become app-server notifications. This is the only place the two vocabularies
-  // meet, so a Cursor-shaped event never reaches anything above.
-  private static readonly EVENT_TYPES = new Set([
-    "session/init", "session/error", "session/closed", "turn/accepted", "turn/completed",
-    "content/assistant", "session/compacted", "task/set",
-  ]);
+  // ACP updates become app-server notifications. This is the only place the two vocabularies
+  // meet, so a Cursor-shaped update never reaches anything above.
+  private project(event: AcpUpdate): void {
+    const threadId = event.sessionId;
+    const state = this.threads.get(threadId);
+    if (!state) return;
+    const kind = event.update.sessionUpdate;
+    if (typeof kind !== "string") return;
 
-  private project(event: CursorSessionEvent): void {
-    // Narrowed here rather than at the wiring: this file owns the event type, so a second caller
-    // does not have to re-derive the check.
-    if (typeof event?.sessionId !== "string" || !CursorRuntime.EVENT_TYPES.has(event.type)) return;
-    const threadId = this.threadOf(event.sessionId);
-    if (!threadId) return;
-    if (event.type === "content/assistant") {
-      const text = assistantText(event.message);
+    if (kind === "user_message_chunk" || kind === "agent_message_chunk") {
+      const text = chunkText(event.update.content);
       if (text.length === 0) return;
-      const state = this.threads.get(threadId);
-      const turnId = state?.running[0];
-      if (!state || !turnId) return;
+      if (this.replaying === threadId) { this.recordHistory(state, kind, text); return; }
+      if (kind !== "agent_message_chunk") return;
+      const turnId = state.running[0];
+      if (!turnId) return;
       const items = state.items.get(turnId) ?? [];
       items.push({ type: "agentMessage", id: `${turnId}:${items.length}`, text, phase: "response" });
       state.items.set(turnId, items);
@@ -330,35 +401,60 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       });
       return;
     }
-    if (event.type === "turn/completed" && event.uuid) {
-      // An unrecognised status is DROPPED, not collapsed into "interrupted". Collapsing would
-      // report a turn that succeeded as one the owner's work was cut short in — the one terminal
-      // they act on — from a frame we simply failed to understand.
-      if (event.status !== "completed" && event.status !== "failed" && event.status !== "interrupted") return;
-      this.settleTurn(threadId, event.uuid, event.status === "completed" ? "completed" : "interrupted");
+    if (this.replaying === threadId) return;
+
+    if (kind === "subagent_spawned") {
+      const id = event.update.subagentSessionId;
+      if (typeof id !== "string") return;
+      const name = typeof event.update.task === "string" && event.update.task.length > 0
+        ? event.update.task
+        : String(event.update.name ?? "subagent");
+      state.subagents.set(id, name);
+      this.publishSubagents(threadId, state);
       return;
     }
-    if (event.type === "session/compacted") {
-      // Published against the running turn, or the last one to settle: the tool that asked for
-      // compaction is waiting for an item it can point at as evidence the command took effect.
-      const state = this.threads.get(threadId);
-      const turnId = state?.running[0] ?? state?.lastTurnId;
-      if (!turnId) return;
-      this.emitter.emit("notification", "item/completed", {
-        threadId, turnId, item: { type: "contextCompaction", id: `${turnId}:compaction:${event.at}` },
-      });
+    if (kind === "subagent_state_update") {
+      const id = event.update.subagentSessionId;
+      if (typeof id !== "string") return;
+      // Anything that is not an explicitly live state retires the subagent. A subagent left in
+      // the set by an unrecognised state would make the session permanently unswappable.
+      const live = event.update.state === "running" || event.update.state === "pending";
+      if (live) state.subagents.set(id, state.subagents.get(id) ?? "subagent");
+      else state.subagents.delete(id);
+      this.publishSubagents(threadId, state);
       return;
     }
-    if (event.type === "task/set") {
-      this.emitter.emit("notification", "thread/tasks/updated", {
-        threadId, background: 0, subagents: event.tasks.length,
-        descriptions: event.tasks.flatMap((task) => (task.description ? [task.description] : [])),
-      });
+    if (kind === "usage_update") {
+      this.emitter.emit("notification", "thread/usage/updated", { threadId, usage: event.update });
       return;
     }
-    if (event.type === "session/error") {
-      this.emitter.emit("notification", "thread/status/changed", { threadId, status: { type: "idle" } });
+    if (kind === "current_mode_update") {
+      this.emitter.emit("notification", "thread/mode/changed", { threadId, mode: event.update.currentModeId });
     }
+  }
+
+  private recordHistory(state: ThreadState, kind: string, text: string): void {
+    if (kind === "user_message_chunk") {
+      const id = `replay:${state.history.length}`;
+      state.history.push({ id, items: [{ type: "userMessage", id: `${id}:0`, text, phase: "request" }] });
+      return;
+    }
+    const turn = state.history.at(-1);
+    if (!turn) {
+      // An assistant message with no user message before it. Kept as its own turn rather than
+      // dropped: it is something the thread actually contains.
+      const id = `replay:${state.history.length}`;
+      state.history.push({ id, items: [{ type: "agentMessage", id: `${id}:0`, text, phase: "final_answer" }] });
+      return;
+    }
+    turn.items.push({ type: "agentMessage", id: `${turn.id}:${turn.items.length}`, text, phase: "final_answer" });
+  }
+
+  private publishSubagents(threadId: string, state: ThreadState): void {
+    this.emitter.emit("notification", "thread/tasks/updated", {
+      threadId, background: 0, subagents: state.subagents.size,
+      descriptions: [...state.subagents.values()],
+    });
   }
 
   private settleTurn(threadId: string, turnId: string, status: "completed" | "interrupted"): void {
@@ -368,8 +464,14 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     state.lastTurnId = turnId;
     const items = state.items.get(turnId) ?? [];
     state.items.delete(turnId);
-    // The terminal carries the turn's text when this endpoint streamed it, so the relay reads
-    // what Cursor actually said rather than going looking for a transcript it cannot read.
+    // A subagent is spawned inside the turn that started it, so the turn ending ends them.
+    // Clearing here means one dropped state update cannot leave a session unswappable forever.
+    if (state.subagents.size > 0) {
+      state.subagents.clear();
+      this.publishSubagents(threadId, state);
+    }
+    // The terminal carries the turn's text, so the relay reads what Cursor actually said rather
+    // than going looking for a transcript.
     this.emitter.emit("notification", "turn/completed", {
       threadId,
       turn: items.length > 0
@@ -377,11 +479,6 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
         : { id: turnId, status },
     });
     this.emitter.emit("notification", "thread/status/changed", { threadId, status: { type: "idle" } });
-  }
-
-  private threadOf(sessionId: string): string | undefined {
-    for (const [threadId, state] of this.threads) if (state.sessionId === sessionId) return threadId;
-    return undefined;
   }
 
   private lose(kind: EndpointLossKind, reason: string): void {
@@ -395,19 +492,19 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     this.threads.clear();
     this.lastLossReason = reason;
     // Emitted without the reason slot: that parameter is a closed `EndpointLossReason` union of
-    // transport faults, and a plugin's exit string is not one of them. It is kept here instead,
-    // so the reason is still answerable rather than being forced into a type that cannot hold it.
+    // transport faults, and a CLI exit string is not one of them. It is kept here instead, so
+    // the reason is still answerable rather than being forced into a type that cannot hold it.
     this.emitter.emit("unavailable", kind);
   }
 
-  // Why the plugin went away, in its own words — `exit_1`, `signal_SIGKILL`, `spawn_failed:…`.
+  // Why the CLI went away, in its own words — `exit_1`, `signal_SIGKILL`, `spawn_failed:…`.
   get lossReason(): string | undefined { return this.lastLossReason; }
   private lastLossReason: string | undefined;
 
-  private async pluginRequest<T>(method: string, params: readonly unknown[] = []): Promise<T> {
-    const plugin = this.plugin;
-    if (!plugin?.running) throw new AppError("ENDPOINT_UNAVAILABLE", `cursor plugin is not running: ${this.id}`);
-    return await plugin.request<T>(method, params);
+  private requireClient(): AcpClient {
+    const client = this.client;
+    if (!client?.running) throw new AppError("ENDPOINT_UNAVAILABLE", `cursor-agent is not running: ${this.id}`);
+    return client;
   }
 
   private requireThread(threadId: string): ThreadState {
@@ -429,32 +526,47 @@ function finalAnswer(
   return items.map((item, index) => (index === last.index ? { ...item, phase: "final_answer" } : item));
 }
 
-function assistantText(message: Record<string, unknown>): string {
-  const content = message.content ?? message.text;
+function chunkText(content: unknown): string {
   if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((part) => (typeof part === "object" && part !== null && typeof (part as { text?: unknown }).text === "string"
-      ? (part as { text: string }).text
-      : ""))
-    .join("");
+  if (typeof content !== "object" || content === null) return "";
+  const text = (content as { text?: unknown }).text;
+  return typeof text === "string" ? text : "";
 }
 
-function inputToText(input: unknown): string {
-  if (typeof input === "string") return input;
-  if (!Array.isArray(input)) return "";
-  return input
-    .map((item) => (typeof item === "object" && item !== null && typeof (item as { text?: unknown }).text === "string"
-      ? (item as { text: string }).text
-      : ""))
-    .join("");
-}
-
-function assertUnchangedSetting(requested: unknown, configured: string | undefined, what: string): void {
-  if (requested === undefined || requested === null) return;
-  if (typeof requested === "string" && requested === configured) return;
-  throw new AppError("UNSUPPORTED_CAPABILITY",
-    `a cursor endpoint's ${what} is fixed when the session is created; it cannot be changed to ${String(requested)}`);
+// Turn QiYan's input items into ACP prompt blocks. Images are carried rather than dropped: the
+// handshake advertises `promptCapabilities.image`, and an attachment the owner sent that never
+// reaches the agent is the worst kind of failure — one where the answer looks fine.
+function inputToBlocks(input: unknown): Array<Record<string, unknown>> {
+  if (typeof input === "string") return input.length > 0 ? [{ type: "text", text: input }] : [];
+  if (!Array.isArray(input)) return [];
+  const blocks: Array<Record<string, unknown>> = [];
+  for (const item of input) {
+    if (typeof item !== "object" || item === null) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.text === "string" && record.text.length > 0) {
+      blocks.push({ type: "text", text: record.text });
+      continue;
+    }
+    if (record.type === "localImage" && typeof record.path === "string") {
+      // A path, not bytes: the agent runs on this machine and reads it itself, which keeps a
+      // large attachment out of the protocol.
+      blocks.push({ type: "resource_link", uri: `file://${record.path}`, name: record.path });
+      continue;
+    }
+    if (record.type === "mention" && typeof record.path === "string") {
+      blocks.push({ type: "resource_link", uri: `file://${record.path}`, name: String(record.name ?? record.path) });
+      continue;
+    }
+    if (record.type === "image" && typeof record.data === "string") {
+      blocks.push({ type: "image", mimeType: String(record.mimeType ?? "image/png"), data: record.data });
+      continue;
+    }
+    // An item this provider has no block for is REFUSED, not dropped. Dropping it is what the
+    // SDK path did, and it meant an attachment could vanish while the turn looked healthy.
+    throw new AppError("UNSUPPORTED_CAPABILITY",
+      `cursor endpoint cannot send an input item of type ${String(record.type ?? "unknown")}`);
+  }
+  return blocks;
 }
 
 function requireString(value: unknown, field: string): string {

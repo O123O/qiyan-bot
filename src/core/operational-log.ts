@@ -38,6 +38,7 @@ export type OperationalEventCode =
   // the SDK. Surfaced rather than swallowed, because the plugin is a separate process whose
   // output nobody else is reading.
   | "cursor_plugin_stderr"
+  | "cursor_tool_permission"
   | "endpoint_recovery_paused"
   | "endpoint_reconnect_gave_up"
   | "endpoint_connection_lost"

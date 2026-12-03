@@ -20,20 +20,19 @@
       "projects_root": "~/qiyan-projects"
     },
 
-    // Cursor on this machine, run through @cursor/sdk in a plugin process.
+    // Cursor on this machine, driven through `cursor-agent acp`.
     //
-    // Two prerequisites, both on this machine and neither managed by QiYan:
-    //   1. `npm i -g @cursor/sdk` — not bundled, because it is yours, the same way the Claude
-    //      Agent SDK is. Set CURSOR_SDK_PATH if it is not globally installed.
-    //   2. `qiyan-bot cursor-login` — the Cursor CLI's own login does NOT produce what the SDK
-    //      needs. `cursor-agent` can be working perfectly on this machine and the SDK still has
-    //      no credential: the CLI holds OAuth tokens, while the SDK accepts a minted user API
-    //      key and nothing else. The key is account-level, so one login covers every endpoint.
+    // One prerequisite, and it is the CLI's own: `cursor-agent login`. QiYan holds no Cursor
+    // credential of its own and mints no API key — if `cursor-agent` works for you here, this
+    // endpoint works.
     //
-    // `model` is required here where it is optional elsewhere: the SDK refuses to pick one for
-    // a local agent, so an endpoint without it would configure cleanly and fail at its first
-    // turn. Local only — a remote Cursor endpoint would need a supervised runtime on the far
-    // machine, which does not exist yet.
+    // `model` is OPTIONAL: ACP reports your account's catalogue and picks a default, so an
+    // endpoint without one is configured correctly rather than broken. Name one and it is
+    // applied to every session this endpoint opens, and it can still be changed per session
+    // afterwards. `mode` is Cursor's own: agent (default), plan, or ask.
+    //
+    // Local only — a remote Cursor endpoint would need a supervised runtime on the far machine,
+    // which does not exist yet.
     "cursor-local": {
       "provider": "cursor",
       "transport": "local",

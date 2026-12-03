@@ -78,24 +78,25 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
   },
 };
 
-// Cursor runs in a plugin process (design §8). Its SDK steers a live run, cancels it and
-// resumes an agent by id, so it answers yes to the three capabilities the dispatcher asks about
-// — and its history belongs to the plugin, which is the reason `historySource` is not a boolean.
+// Cursor runs as a `cursor-agent acp` child process (design §8). Its history is the replay that
+// `session/load` produces, which is neither a rollout nor ready-work — the reason
+// `historySource` is not a boolean.
 export const CURSOR_PROVIDER: ProviderDescriptor = {
   id: "cursor",
   capabilities: {
+    // Served by the endpoint itself, from the conversation `session/load` replays into it when
+    // a thread is resumed.
     historySource: "plugin",
-    // The SDK holds the model on the agent, and QiYan passes it at create time; there is no
-    // server that remembers a pending setting between turns.
+    // ACP applies a model to a live session, but nothing on the far side remembers a setting
+    // QiYan asked for and has not yet applied; the runtime applies it or reports that it could
+    // not.
     settingsPersistNatively: false,
-    // An agent is durable from the moment it is created; there is no unmaterialized window to
-    // close by naming it.
+    // A session is durable from the moment `session/new` returns its id; there is no
+    // unmaterialized window to close by naming it, and ACP has no name-set method anyway.
     requiresThreadMaterialization: false,
-    // Tasks and compaction ARE wired now; goals are not, because the SDK exposes continuing a
-    // goal but no way to read or set one.
-    // The SDK's own resume does not need it — the agent carries its cwd — but QiYan's does: the
-    // runtime holds no durable thread state across a restart, so a resumed thread has no cwd to
-    // report until the caller supplies the authoritative one.
+    // The server does not need it — a loaded session knows its own cwd — but QiYan's resume
+    // does: the runtime holds no durable thread state across a restart, so a resumed thread has
+    // no cwd to report until the caller supplies the authoritative one.
     resumeNeedsCwd: true,
     // Cursor's run ids are its own, so the runtime uses the caller's clientUserMessageId as the
     // turn id it reports — which makes correlation exact by construction rather than inferred.
@@ -103,15 +104,15 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // recovery that cannot see past turns has nothing else to bound its search with.
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,
-    // `Agent.create` takes the model and the agent keeps it. There is no way to change it for a
-    // session that exists, so a change is refused rather than accepted and dropped.
-    settingsSettablePerSession: false,
-    // False, but NOT because Cursor has no goals — it has them. For a LOCAL run the SDK leaves
-    // goal continuation to the client: "the backend continues a goal only when the client sends
-    // a GoalContinuationAction. Without one the run finishes with the goal still ACTIVE and
-    // nothing pursuing it" (@cursor/sdk, local-goal-continuation). So nothing restarts itself
-    // after a gap, which is what this flag asks — and a Cursor goal would simply stall until
-    // QiYan implements the continuation.
+    // ACP has `session/set_model` and `session/set_mode`, and both apply to a session that
+    // already exists — so a change is applied rather than refused. (The SDK transport this
+    // replaced could not do this: a model was fixed when the agent was created.)
+    settingsSettablePerSession: true,
+    // False, and over this transport simply because ACP has no goal method at all: the CLI's
+    // own method table has `session/{new,load,list,fork,resume,prompt,cancel,set_model,
+    // set_mode,set_config_option,status}` and nothing for goals. The goal machinery exists
+    // inside Cursor — `CreateGoalToolCall` / `UpdateGoalToolCall` are tools the MODEL calls —
+    // but no client, over any transport QiYan uses, can set, read or clear one.
     goalNeedsRestartResume: false,
   },
 };

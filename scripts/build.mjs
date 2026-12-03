@@ -11,11 +11,6 @@ const outfile = resolve(dist, "qiyan-bot");
 // assets/remote/ and is committed, because src/endpoints/ssh-runtime.ts pins every remote
 // asset by sha256 — a rebuilt-but-uncommitted host would fail that check at activation.
 const claudeHostOutfile = resolve(root, "assets/remote/qiyan-claude-host.mjs");
-// The Cursor plugin host is a THIRD program, and deliberately not under assets/remote/: it runs
-// beside QiYan on this machine, never installed over ssh, and everything in assets/remote/ is
-// digest-pinned for remote installation. Putting it there would add it to that pinning for no
-// reason and make every ssh endpoint's activation depend on a file no remote host ever receives.
-const cursorHostOutfile = resolve(root, "assets/qiyan-cursor-host.mjs");
 
 // `--claude-host <path>` builds only that asset, so the drift test can reproduce it without
 // racing the main bundle (this script deletes dist/ wholesale).
@@ -53,31 +48,6 @@ async function buildClaudeHost(target) {
   await rename(temporary, target);
 }
 
-async function buildCursorHost(target) {
-  const result = await build({
-    absWorkingDir: root,
-    entryPoints: ["src/cursor-host/bin.ts"],
-    outfile: target,
-    bundle: true,
-    packages: "bundle",
-    // Same prerequisite rule as the Claude SDK: @cursor/sdk is the machine's, imported at
-    // runtime from an absolute path, never inlined.
-    external: ["@cursor/sdk"],
-    platform: "node",
-    format: "esm",
-    target: "node24",
-    banner: { js: "#!/usr/bin/env node" },
-    legalComments: "eof",
-    logLevel: "info",
-    write: false,
-  });
-  const built = Buffer.from(result.outputFiles[0].contents);
-  if (built.equals(await readFile(target).catch(() => Buffer.alloc(0)))) return;
-  const temporary = `${target}.${process.pid}.tmp`;
-  await writeFile(temporary, built);
-  await chmod(temporary, 0o644);
-  await rename(temporary, target);
-}
 
 // The pins src/endpoints/ssh-runtime.ts holds for the remote assets, rewritten from the assets
 // themselves. They used to be maintained by hand, which meant every change to an asset — and
@@ -115,7 +85,6 @@ if (claudeHostOnly) {
   // Assets first, then their pins, then the bundle — so dist/qiyan-bot is compiled against
   // digests that already describe the assets shipped beside it.
   await buildClaudeHost(claudeHostOutfile);
-  await buildCursorHost(cursorHostOutfile);
   await syncRemoteAssetDigests();
   await rm(dist, { recursive: true, force: true });
   await build({
