@@ -646,6 +646,17 @@ document someone will act on as though all of it does.
     declines by leaving `continuation_count` unchanged. There is no client entry point to set, clear
     or read one on the SDK, on ACP, or on the Cloud Agents REST API, so all three `thread/goal/*`
     refuse and `supportsGoals` is false — PERMANENTLY, unlike Claude's transient `known: false`.
+  - **The machine's Cursor configuration — BUILT, after shipping without it.** `settingSources`
+    fails closed: the SDK's normalizer returns every ambient layer false when the option is
+    absent, so workers ran with no skills, no `AGENTS.md`, no `.cursor/rules/` and no user, team,
+    mdm or plugin settings, while `cursor-agent` on the same machine read all of them. The two
+    are separate embedders of the same core and share no defaults; no config file,
+    `Cursor.configure` field or environment variable supplies this. Measured, not assumed: with
+    it omitted no settings service starts at all; with `["all"]` the run loads the project rule
+    and 43 skills. Passed on resume as well as create, because the SDK does not persist it with
+    the agent. No override is offered on purpose — QiYan owns none of this configuration. One
+    consequence worth stating: the skill set is bound when the agent is CREATED, so a skill
+    installed mid-conversation reaches new and resumed sessions but not a worker already running.
   Still unwired: session listing (`Agent.list({ runtime: "local" })` exists; `thread/list` answers
   an empty page), token accounting (`Agent.getUsage` exists), archive (`Agent.archive` exists),
   worker-initiated scheduling (`mcpServers` is passed per host, not per send), remote endpoints,
