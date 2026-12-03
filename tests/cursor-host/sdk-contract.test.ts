@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { cursorSqliteSpecifier } from "../../src/cursor-host/requirements.ts";
+import { readAgentHistory } from "../../src/cursor-host/history.ts";
+import { CursorSession } from "../../src/cursor-host/session.ts";
 
 // The spellings this host reads off @cursor/sdk, checked against the SDK'S OWN DECLARATIONS
 // rather than against a stand-in written from the same assumption.
@@ -17,6 +19,16 @@ import { cursorSqliteSpecifier } from "../../src/cursor-host/requirements.ts";
 // this project deliberately does not depend on -- the SDK is the machine's, as the Claude Agent
 // SDK is. Reading the declarations where they are installed keeps that stance and still checks
 // against the thing that produces the values.
+//
+// BE PRECISE ABOUT WHAT THIS COVERS. Every assertion but the last reads ONLY the SDK. A host
+// that went back to reading `.id` instead of `.agentId` would pass all of them -- they state
+// what the SDK says, not that this host agrees with it, so they catch a defect only by a human
+// reading them beside the host. What they DO close automatically is the SDK changing underneath
+// us, which nothing closed before.
+//
+// The last test is the pattern the others should grow into: it runs the host's own function
+// against a value derived from the declaration, so BOTH SIDES are in one assertion and a host
+// reading the wrong field fails rather than needing to be noticed.
 //
 // It SKIPS where the SDK is absent, with its reason stated, because a skip that does not say why
 // cannot be told from a pass.
@@ -83,4 +95,56 @@ test("the local store is where this host looks for it", { skip }, async () => {
   const text = await readFile(join(sdk!.dir, "sqlite.d.ts"), "utf8");
   assert.match(text, /SqliteLocalAgentStore/u);
   assert.equal(cursorSqliteSpecifier(join(sdk!.dir, "index.js")), join(sdk!.dir, "sqlite.js"));
+});
+
+// ---- Both sides in one assertion ----
+//
+// Everything above states what the SDK says. These drive THIS HOST with values taken from the
+// declaration, so a host that reads the wrong field or compares the wrong spelling FAILS rather
+// than having to be noticed by someone reading the file.
+
+function unionMembers(text: string, name: string): string[] {
+  const declared = new RegExp(`type ${name} =([^;]*);`, "u").exec(text);
+  assert.ok(declared, `${name} should be declared`);
+  return [...declared[1]!.matchAll(/"([^"]+)"/gu)].map((match) => match[1]!);
+}
+
+test("every status the store can hold is mapped by this host, none falling through by accident", { skip }, async () => {
+  const members = unionMembers(await declaration("store/local-agent-store.d.ts"), "LocalAgentRunStatus");
+  assert.ok(members.length >= 6, `expected the full status union, got ${members.join(",")}`);
+
+  // The mapping the owner acts on, asserted per DECLARED value rather than per value I chose to
+  // write down. When the host compared uppercase names, every one of these read "completed".
+  const expected: Record<string, string> = {
+    queued: "inProgress", running: "inProgress",
+    finished: "completed", error: "completed", expired: "completed",
+    cancelled: "interrupted",
+  };
+  for (const status of members) {
+    const store = {
+      runs: { list: async () => ({ items: [{ runId: "r", turnNumber: 1, status }] }) },
+      runEvents: { list: async () => ({ items: [] }) },
+    };
+    const [turn] = await readAgentHistory(store, "agent-1");
+    assert.ok(status in expected, `the SDK declares a status this test does not know: ${status}`);
+    assert.equal(turn!.status, expected[status],
+      `a stored run with status "${status}" must read as ${expected[status]}`);
+  }
+});
+
+test("the field the SDK calls an agent's identity is the field this host reports", { skip }, async () => {
+  const text = await declaration("agent.d.ts");
+  const field = /interface SDKAgent\s*\{\s*readonly (\w+):\s*string/su.exec(text)?.[1];
+  assert.ok(field, "SDKAgent should declare its identity first");
+
+  // An agent shaped by the DECLARATION, not by what this host expects to find. Reading `.id`
+  // against the real SDK returned undefined from every agent, and no stand-in caught it because
+  // every stand-in was written from the same assumption.
+  const agent = { [field]: "agent-from-declaration", async send() { throw new Error("unused"); } };
+  const session = new CursorSession(
+    { Agent: { create: async () => agent as never, resume: async () => agent as never } } as never,
+    { sessionId: "s1", cwd: "/w", model: "composer-2.5", apiKey: "k" },
+  );
+  await session.open();
+  assert.equal(session.agentId, "agent-from-declaration");
 });

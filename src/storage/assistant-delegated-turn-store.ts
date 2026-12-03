@@ -67,6 +67,15 @@ export class AssistantDelegatedTurnStore {
       // does. Claude's steer starts a turn of its own, so it brings its own id and never lands
       // here -- which is why this went unnoticed until a real Cursor steer ran.
       //
+      // CONSEQUENCE, spelled out because the absence it creates looks like a bug: the joining
+      // operation gets NO ROW, so nothing ever wakes it. That is correct. Its tool call already
+      // returned when the steer was accepted, one turn produces one answer, and the owner route
+      // is a singleton -- so the answer reaches the owner through the first operation's wake
+      // whichever context asked for it.
+      //
+      // Do NOT "fix" the missing row by giving the steer one. That puts two supervisors on one
+      // answer, which is exactly what PRIMARY KEY(endpoint, thread, turn) exists to prevent.
+      //
       // The mapping must still match. A different mapping on the same turn means the session
       // identity moved underneath us, which is the thing this error was written for.
       if (existing
