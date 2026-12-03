@@ -83,7 +83,7 @@ Session discovery and lifecycle: `list_managed_sessions`, `discover_sessions`, `
 
 Work and results: `send_to_session`, `read_worker_message`, `inspect_worker_conversation`, `collect_messages`, `interrupt_session`, `compact_session`.
 
-Model, goal, and management memory: `list_models`, `set_session_model`, `set_reasoning_effort`, `get_goal`, `set_goal`, `pause_goal`, `resume_goal`, `cancel_goal`, `update_session_notes`.
+Model, goal, and management memory: `list_models`, `get_options`, `set_option`, `set_session_model`, `set_reasoning_effort`, `get_goal`, `set_goal`, `pause_goal`, `resume_goal`, `cancel_goal`, `update_session_notes`.
 
 User output and attachments: `send_chat_message`, `prepare_chat_attachment`, `send_chat_attachment`.
 

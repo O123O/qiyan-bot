@@ -67,6 +67,21 @@ export class SessionControlStore {
     }
   }
 
+  // A model change and the drop of the options it invalidates, as ONE write.
+  //
+  // Two statements would leave a window where `settings.model === args.model` is already true --
+  // which is exactly what the recovery proof reads -- while a stale option is still recorded and
+  // would ship on the next turn. The operation would be declared proven and the turn would then
+  // fail: "accepted, then the turn fails", reintroduced through the recovery path.
+  applyModelChange(endpointId: string, threadId: string, mappingId: string, model: string, dropped: readonly string[]): void {
+    this.ensure(endpointId, threadId, mappingId);
+    inTransaction(this.db, () => {
+      this.db.prepare("UPDATE session_controls SET model = ? WHERE endpoint_id = ? AND thread_id = ? AND mapping_id = ?")
+        .run(model, endpointId, threadId, mappingId);
+      this.clearOptions(endpointId, threadId, mappingId, dropped);
+    });
+  }
+
   settings(endpointId: string, threadId: string, mappingId: string): PendingSessionSettings {
     const row = this.db.prepare("SELECT model, effort, options FROM session_controls WHERE endpoint_id = ? AND thread_id = ? AND mapping_id = ?")
       .get(endpointId, threadId, mappingId) as { model: string | null; effort: string | null; options?: string | null } | undefined;

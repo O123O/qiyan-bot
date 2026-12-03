@@ -42,6 +42,15 @@ export const ASSISTANT_TOOL_SCHEMAS = {
   recover_endpoint: z.object({ endpoint: endpoint().min(1).default("local") }).strict(),
   set_session_model: z.object({ nickname, model: z.string().min(1).describe("a model id from list_models; 'default' follows the account/org default") }).strict(),
   set_reasoning_effort: z.object({ nickname, effort: z.string().min(1).describe("a value from list_models.supportedReasoningEfforts (Claude: low|medium|high|xhigh|max)") }).strict(),
+  get_options: z.object({
+    nickname,
+    option: z.enum(["model", "effort", "context_len"]).describe("one option; omitted, every option this provider has").optional(),
+  }).strict(),
+  set_option: z.object({
+    nickname,
+    option: z.enum(["model", "effort", "context_len"]),
+    value: z.string().min(1).describe("one of get_options(...).values, spelled exactly as it appears there"),
+  }).strict(),
   get_goal: z.object({ nickname }).strict(),
   set_goal: z.object({ nickname, objective: z.string().min(1).describe("what the worker should accomplish (replaces any current goal)"), token_budget: z.number().int().positive().describe("optional token budget bounding the goal (Codex)").optional() }).strict(),
   pause_goal: z.object({ nickname }).strict(), resume_goal: z.object({ nickname }).strict(),
@@ -95,7 +104,9 @@ export const TOOL_DESCRIPTIONS: Partial<Record<AssistantToolName, string>> = {
   restart_endpoint: "Restart an endpoint's runtime and restore its managed sessions. Pass force:true to restart an endpoint whose worker status cannot be read or is still working — it interrupts that turn, and is the way past a wedged or unknown status, a parked earlier restart, or an unreachable host. Always reports sessions_restored: false (with sessions_restored_error) when the runtime restarted but its sessions did not recover — the restart itself still succeeded, and recover_endpoint is the retry. A forced result also reports destroyed_identity, survivors, server_survived and interrupted_turns.",
   recover_endpoint: "Retry recovery for an endpoint's managed sessions WITHOUT stopping its runtime: interrupts no turn and needs no idle proof, so prefer it over restart_endpoint whenever the endpoint is reachable. Recovers sessions whose native state is unavailable or unknown, and may resume an idle worker's goal; it does NOT repair a session already reporting error, and no endpoint tool clears a stale writer lock on a remote host. Returns state: recovered | superseded (the endpoint changed under it — call again) | unreachable (go look at the host).",
   set_session_model: "Set a session's model for its next new turn onward (sticky for Claude). Use a list_models value; 'default' = account default.",
-  set_reasoning_effort: "Set a session's reasoning effort for its next new turn (sticky for Claude); values from list_models.supportedReasoningEfforts.",
+  set_reasoning_effort: "Set a session's reasoning effort for its next new turn (sticky for Claude); values from list_models.supportedReasoningEfforts. Prefer get_options/set_option: this tool speaks QiYan's ladder (low|medium|high|xhigh|max) and ROUNDS DOWN on a model that does not offer the level you asked for, reporting what it settled on.",
+  get_options: "Read a session's settable options -- model, reasoning effort, and (Cursor) context length -- with the exact values its CURRENT model declares, what is requested and what the last turn was sent with. Call this before set_option. An option the provider does not have refuses by name; an option this model does not offer reports settable:false.",
+  set_option: "Set one option on a session for its next new turn, using a value exactly as get_options reported it. Changing the model drops any recorded option the new model does not offer, and the notice names what it dropped.",
   get_goal: "Read the session's current goal (objective + status) or null.",
   set_goal: "Set/replace a worker's goal; the backend auto-drives it after each turn until the worker ends it via set_goal_status — or (Claude) up to 50 turns then it pauses budgetLimited (resume_goal continues). A Claude goal may report status `pending`: the command was delivered but the session has not run it yet (it is busy). It will apply on its own -- do not re-send it, which only queues a duplicate.",
   pause_goal: "Pause the goal so the backend stops auto-driving it (resume_goal continues).",
@@ -115,7 +126,7 @@ type Action = (args: any, context: ToolActionContext) => Promise<any>;
 export const EPHEMERAL_READ_TOOLS = new Set<AssistantToolName>(["inspect_worker_conversation", "get_chat_history", "search_slack", "get_slack_mentions"]);
 
 export const READ_ONLY_TOOLS = new Set<AssistantToolName>([
-  "list_managed_sessions", "discover_sessions", "get_session_status", "read_worker_message", "inspect_worker_conversation", "list_models", "get_goal", "get_chat_history", "search_slack", "get_slack_mentions",
+  "list_managed_sessions", "discover_sessions", "get_session_status", "read_worker_message", "inspect_worker_conversation", "list_models", "get_options", "get_goal", "get_chat_history", "search_slack", "get_slack_mentions",
 ]);
 
 const WAIT_FOR_DURABLE_RECOVERY_TOOLS = new Set<AssistantToolName>(["create_session", "compact_session"]);

@@ -429,9 +429,19 @@ export class SessionService {
 
   async models(endpointId: string): Promise<unknown> { return { data: await this.listModels(endpointId), nextCursor: null }; }
 
-  async setModel(nickname: string, model: string): Promise<void> {
+  async setModel(nickname: string, model: string): Promise<string[]> {
     const session = this.managed(nickname);
-    await this.setModelForIdentity(session.endpoint, session.thread_id, session.mapping_id, model);
+    return await this.setModelForIdentity(session.endpoint, session.thread_id, session.mapping_id, model);
+  }
+
+  async planModelChangeFor(nickname: string, model: string): Promise<string[]> {
+    const session = this.managed(nickname);
+    return await this.planModelChange(session.endpoint, session.thread_id, session.mapping_id, model);
+  }
+
+  commitModelChangeFor(nickname: string, model: string, dropped: readonly string[]): void {
+    const session = this.managed(nickname);
+    this.commitModelChange(session.endpoint, session.thread_id, session.mapping_id, model, dropped);
   }
 
   async setEffort(nickname: string, effort: string): Promise<string> {
@@ -449,10 +459,21 @@ export class SessionService {
     this.commitEffortForIdentity(session.endpoint, session.thread_id, session.mapping_id, resolved);
   }
 
-  async setModelForIdentity(endpointId: string, threadId: string, mappingId: string, model: string): Promise<void> {
+  async setModelForIdentity(endpointId: string, threadId: string, mappingId: string, model: string): Promise<string[]> {
+    const dropped = await this.planModelChange(endpointId, threadId, mappingId, model);
+    this.commitModelChange(endpointId, threadId, mappingId, model, dropped);
+    return dropped;
+  }
+
+  /** Validate the model and report which recorded options it invalidates. Writes nothing. */
+  async planModelChange(endpointId: string, threadId: string, mappingId: string, model: string): Promise<string[]> {
     const available = await this.listModels(endpointId);
     if (!available.some((candidate) => candidate.id === model || candidate.model === model)) throw new AppError("UNSUPPORTED_CAPABILITY", `unknown model for ${endpointId}: ${model}`);
-    this.controls.setModel(endpointId, threadId, mappingId, model);
+    return await this.staleOptions(endpointId, threadId, mappingId, model);
+  }
+
+  commitModelChange(endpointId: string, threadId: string, mappingId: string, model: string, dropped: readonly string[]): void {
+    this.controls.applyModelChange(endpointId, threadId, mappingId, model, dropped);
   }
 
   async setEffortForIdentity(endpointId: string, threadId: string, mappingId: string, effort: string): Promise<string> {

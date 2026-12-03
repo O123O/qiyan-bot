@@ -102,7 +102,7 @@ import { BackgroundFailureStore } from "./storage/background-failure-store.ts";
 import { ConversationStore, type ChatAcceptanceEffects } from "./storage/conversation-store.ts";
 import { conversationCutoverNeedsAssistantHistory, finalizeConversationCutover, preflightConversationCutover, runConversationRoutingBackfill } from "./storage/conversation-cutover.ts";
 import { OperationStore, type RecoverableOperation } from "./storage/operation-store.ts";
-import { SessionControlStore } from "./storage/session-control-store.ts";
+import { optionSlot, SessionControlStore } from "./storage/session-control-store.ts";
 import { ManagedEpochStore } from "./storage/managed-epoch-store.ts";
 import { SessionDeliveryProgressStore } from "./storage/session-delivery-progress-store.ts";
 import { SessionDashboardStore } from "./storage/session-dashboard-store.ts";
@@ -767,6 +767,25 @@ export function provenPendingSetting(
   return settings.effort === expected;
 }
 
+// Built from the operation's RECEIPT on both paths -- live and recovered -- so the two cannot
+// name different things. A shared builder over different inputs would not have been enough: the
+// drop is destructive, so the post-crash store has nothing to rebuild the list from.
+export function modelChangeNotice(nickname: string, model: string, dropped: readonly string[]): string {
+  const base = `${nickname} will use model ${model} on its next turn`;
+  return dropped.length === 0 ? base : `${base}; cleared ${dropped.join(", ")}, which ${model} does not offer`;
+}
+
+// Read through `optionSlot`, the one place that knows column-versus-JSON, so the proof can
+// never look in a different slot from the one the write used.
+export function provenPendingOption(
+  settings: { model?: string; effort?: string; options?: Record<string, string> },
+  option: string,
+  value: string,
+): boolean {
+  if (optionSlot(option) === "column") return (option === "model" ? settings.model : settings.effort) === value;
+  return settings.options?.[option] === value;
+}
+
 export function recoverableOperationTarget(
   operation: Pick<RecoverableOperation, "kind" | "args" | "receipt">
     & Partial<Pick<RecoverableOperation, "state" | "recoveryProtocol">>,
@@ -789,6 +808,7 @@ export function recoverableOperationTarget(
     case "collect_messages":
     case "set_session_model":
     case "set_reasoning_effort":
+    case "set_option":
     case "rename_session":
       return { policy: "local" };
     case "compact_session": {
@@ -4161,6 +4181,7 @@ export async function buildProductionApp(
             ? assistantCurrentSettings
             : dashboardStore.facts({ endpointId, threadId }).currentSettings,
           (id: string) => providerRegistry.require(id).capabilities.supportsGoals,
+          (id: string) => providerRegistry.require(id).capabilities.settableOptions,
         );
         // An upstream failure that produced nothing is worth trying again; the worker used to be
         // finished for the day instead. Bounded, because a provider at capacity is not helped by
@@ -4664,7 +4685,11 @@ export async function buildProductionApp(
   }
 
   function buildActions(): Partial<Record<AssistantToolName, (args: any, context: any) => Promise<any>>> {
-    return {
+    // Named rather than returned directly so `set_option` can delegate `model` and `effort` to
+    // the tools that already own them, instead of giving one setting a second write path and a
+    // second proof branch.
+    const actionOf = (name: AssistantToolName) => built[name]!;
+    const built: Partial<Record<AssistantToolName, (args: any, context: any) => Promise<any>>> = {
       list_managed_sessions: async () => {
         const snapshot = registry.managedSnapshot();
         // Annotate each session with its provider (codex/claude) so the assistant can
@@ -5091,17 +5116,26 @@ export async function buildProductionApp(
       },
       set_session_model: async (args, context) => {
         assertSettingsSettable(args.nickname, "model");
-        if (args.nickname === "assistant") {
-          const identity = registry.snapshot().assistant;
-          await sessions.setModelForIdentity(identity.endpoint, identity.thread_id, assistantMappingId, args.model);
-        } else {
-          await sessions.setModel(args.nickname, args.model);
+        // Plan, CHECKPOINT, then write. The drop is destructive, so after a crash the store
+        // cannot say what was removed: a recovered notice built from the store would name
+        // nothing while the live one named `effort`. The receipt is the durable record both are
+        // built from.
+        const identity = args.nickname === "assistant"
+          ? (() => { const it = registry.snapshot().assistant; return { endpoint: it.endpoint, thread_id: it.thread_id, mapping_id: assistantMappingId }; })()
+          : undefined;
+        const dropped = identity
+          ? await sessions.planModelChange(identity.endpoint, identity.thread_id, identity.mapping_id, args.model)
+          : await sessions.planModelChangeFor(args.nickname, args.model);
+        context.checkpoint({ dropped });
+        if (identity) sessions.commitModelChange(identity.endpoint, identity.thread_id, identity.mapping_id, args.model, dropped);
+        else {
+          sessions.commitModelChangeFor(args.nickname, args.model, dropped);
           dashboardStore.markDirty();
           await renderDashboardSafely();
         }
-        const body = `${args.nickname} will use model ${args.model} on its next turn`;
+        const body = modelChangeNotice(args.nickname, args.model, dropped);
         prepareToolSystemNotice(context.operationId, context.attemptId, body);
-        return { pending: true };
+        return { pending: true, dropped };
       },
       set_reasoning_effort: async (args, context) => {
         assertReasoningEffortSupported(args.nickname);
@@ -5130,6 +5164,34 @@ export async function buildProductionApp(
           : `${args.nickname} will use reasoning effort ${resolved} on its next turn (${args.effort} is not offered by its model)`;
         prepareToolSystemNotice(context.operationId, context.attemptId, body);
         return { pending: true, resolved };
+      },
+      get_options: async (args) => {
+        const identity = args.nickname === "assistant"
+          ? (() => { const it = registry.snapshot().assistant; return { endpoint: it.endpoint, thread_id: it.thread_id, mapping_id: assistantMappingId }; })()
+          : undefined;
+        const options = identity
+          ? await sessions.optionsForIdentity(identity.endpoint, identity.thread_id, identity.mapping_id, args.option)
+          : await sessions.options(args.nickname, args.option);
+        return { options };
+      },
+      set_option: async (args, context) => {
+        // `model` and `effort` keep their own tools and their own proofs. Routing them through
+        // here would give one setting two write paths and two proof branches.
+        if (args.option === "model") return await actionOf("set_session_model")({ nickname: args.nickname, model: args.value }, context);
+        if (args.option === "effort") return await actionOf("set_reasoning_effort")({ nickname: args.nickname, effort: args.value }, context);
+        assertSettingsSettable(args.nickname, args.option);
+        const identity = args.nickname === "assistant"
+          ? (() => { const it = registry.snapshot().assistant; return { endpoint: it.endpoint, thread_id: it.thread_id, mapping_id: assistantMappingId }; })()
+          : undefined;
+        if (identity) await sessions.setOptionForIdentity(identity.endpoint, identity.thread_id, identity.mapping_id, args.option, args.value);
+        else {
+          await sessions.setOption(args.nickname, args.option, args.value);
+          dashboardStore.markDirty();
+          await renderDashboardSafely();
+        }
+        const body = `${args.nickname} will use ${args.option} ${args.value} on its next turn`;
+        prepareToolSystemNotice(context.operationId, context.attemptId, body);
+        return { pending: true };
       },
       get_goal: async (args) => {
         const result = await sessions.getGoal(args.nickname);
@@ -5220,6 +5282,7 @@ export async function buildProductionApp(
       ),
       get_slack_mentions: async (args) => requireSlackContext().mentions(args.date_from),
     };
+    return built;
   }
 
   function queueStartupWarnings(): void {
@@ -6277,20 +6340,30 @@ export async function buildProductionApp(
               else throw new OperationRecoveryPendingError("worker compaction completion is not yet visible");
             }
           }
-        } else if (operation.kind === "set_session_model" || operation.kind === "set_reasoning_effort") {
+        } else if (operation.kind === "set_session_model" || operation.kind === "set_reasoning_effort" || operation.kind === "set_option") {
           const session = args.nickname === "assistant"
             ? { endpoint: assistantEndpoint.id, thread_id: registry.snapshot().assistant.thread_id, mapping_id: assistantMappingId }
             : registry.get(args.nickname);
           const settings = session ? sessionControls.settings(session.endpoint, session.thread_id, session.mapping_id) : {};
-          const proven = provenPendingSetting(operation.kind, settings, args, operation.receipt);
+          // `set_option` carries the option's NAME in its arguments, so the proof reads through
+          // the same `optionSlot` the write did rather than guessing which slot to look in.
+          const proven = operation.kind === "set_option"
+            ? provenPendingOption(settings, String(args.option), String(args.value))
+            : provenPendingSetting(operation.kind, settings, args, operation.receipt);
           if (proven) await succeedRecovered(operation, { pending: true }, () => {
             if (args.nickname !== "assistant") dashboardStore.markDirty();
             const recoveredEffort = (operation.receipt as { resolved?: unknown } | undefined)?.resolved;
             const effortBody = typeof recoveredEffort === "string" && recoveredEffort !== args.effort
               ? `${args.nickname} will use reasoning effort ${recoveredEffort} on its next turn (${args.effort} is not offered by its model)`
               : `${args.nickname} will use reasoning effort ${args.effort} on its next turn`;
+            const recoveredDrops = (operation.receipt as { dropped?: unknown } | undefined)?.dropped;
+            if (operation.kind === "set_option") {
+              prepareToolSystemNotice(operation.id, operation.attemptId,
+                `${args.nickname} will use ${args.option} ${args.value} on its next turn`);
+              return;
+            }
             const body = operation.kind === "set_session_model"
-              ? `${args.nickname} will use model ${args.model} on its next turn`
+              ? modelChangeNotice(args.nickname, String(args.model), Array.isArray(recoveredDrops) ? recoveredDrops.map(String) : [])
               : effortBody;
             prepareToolSystemNotice(operation.id, operation.attemptId, body);
           });

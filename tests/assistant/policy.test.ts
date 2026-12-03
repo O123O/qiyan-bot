@@ -9,7 +9,7 @@ const policyPath = fileURLToPath(new URL("../../assets/assistant/AGENTS.md", imp
 const catalog = [
   ["Session discovery and lifecycle", ["list_managed_sessions", "discover_sessions", "get_session_status", "create_session", "adopt_session", "rename_session", "unadopt_session", "archive_session", "recover_endpoint", "disconnect_endpoint", "restart_endpoint"]],
   ["Work and results", ["send_to_session", "read_worker_message", "inspect_worker_conversation", "collect_messages", "interrupt_session", "compact_session"]],
-  ["Model, goal, and management memory", ["list_models", "set_session_model", "set_reasoning_effort", "get_goal", "set_goal", "pause_goal", "resume_goal", "cancel_goal", "update_session_notes"]],
+  ["Model, goal, and management memory", ["list_models", "get_options", "set_option", "set_session_model", "set_reasoning_effort", "get_goal", "set_goal", "pause_goal", "resume_goal", "cancel_goal", "update_session_notes"]],
   ["User output and attachments", ["send_chat_message", "prepare_chat_attachment", "send_chat_attachment"]],
   ["Chat context and Slack retrieval", ["get_chat_history", "search_slack", "get_slack_mentions"]],
 ] as const;
@@ -132,7 +132,10 @@ test("packaged assistant policy is concise and reserves examples for exact direc
   // the session as broken, and reaches for a repair -- during the six minutes the bot is already
   // retrying. Telling it to wait is what stops an automatic recovery from being pre-empted by a
   // manual one, which is the same reflex the ranking above exists to break.
-  assert.ok(Buffer.byteLength(policy, "utf8") < 8_900, "assistant policy exceeded the concise prompt budget");
+  // Raised to 8_960 for `get_options` / `set_option` in the tool catalog. The catalog has to
+  // name every tool -- the assertion above checks exactly that -- so two new tools cost their
+  // two names here, and nothing else in the policy grew.
+  assert.ok(Buffer.byteLength(policy, "utf8") < 8_960, "assistant policy exceeded the concise prompt budget");
 
   const examplePath = fileURLToPath(new URL("../../assets/assistant/session-status.example.json", import.meta.url));
   assert.deepEqual(SessionDashboardDocumentSchema.parse(JSON.parse(await readFile(examplePath, "utf8"))), { version: 3, sessions: {} });
