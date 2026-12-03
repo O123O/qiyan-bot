@@ -551,16 +551,33 @@ var LocalCursorHost = class {
   // someone happened to set the effort again. `refreshSessionOptions` rewrites such rows in the
   // background, so this becomes removable on EVIDENCE -- no stale rows left -- rather than on a
   // calendar.
-  async selection(model, effort, sessionModel) {
-    if (model === void 0 && effort === void 0) return void 0;
+  async selection(model, effort, sessionModel, contextLen) {
+    if (model === void 0 && effort === void 0 && contextLen === void 0) return void 0;
     const id = model ?? sessionModel;
-    if (effort === void 0) return { id };
+    if (effort === void 0 && contextLen === void 0) return { id };
     const entry = (await this.catalogue()).find((candidate) => candidate.id === id);
-    const parameter = entry === void 0 ? void 0 : effortParameter(entry.parameters);
-    if (parameter === void 0) {
-      throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
+    const params = [];
+    if (effort !== void 0) {
+      const parameter = entry === void 0 ? void 0 : effortParameter(entry.parameters);
+      if (parameter === void 0) {
+        throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
+      }
+      params.push({ id: parameter.id, value: resolveStoredEffort(parameter, effort) });
     }
-    return { id, params: [{ id: parameter.id, value: resolveStoredEffort(parameter, effort) }] };
+    if (contextLen !== void 0) {
+      const parameter = entry === void 0 ? void 0 : contextParameter(entry.parameters);
+      if (parameter === void 0) {
+        throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no context length to set`);
+      }
+      if (!parameter.values.includes(contextLen)) {
+        throw new AppError(
+          "UNSUPPORTED_CAPABILITY",
+          `unknown context length ${contextLen}; ${id} offers ${parameter.values.join(", ")}`
+        );
+      }
+      params.push({ id: parameter.id, value: contextLen });
+    }
+    return { id, params };
   }
   // The agents the SDK's own local store holds for a workspace. This answers "what Cursor
   // sessions exist here", which is what adoption needs; it does NOT answer "which agent did
@@ -613,7 +630,7 @@ var LocalCursorHost = class {
   }
   async send(sessionId, uuid, text, options) {
     const session = this.require(sessionId);
-    const model = await this.selection(options?.model, options?.effort, session.model);
+    const model = await this.selection(options?.model, options?.effort, session.model, options?.contextLen);
     return await session.send(uuid, text, {
       ...options?.images ? { images: options.images } : {},
       ...model === void 0 ? {} : { model }

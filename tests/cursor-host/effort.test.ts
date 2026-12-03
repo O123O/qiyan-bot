@@ -128,3 +128,39 @@ test("the ladder clamps at both of a model's ends", () => {
   const carbon = effortParameter([{ id: "reasoning_effort", values: [{ value: "low" }, { value: "high" }] }])!;
   assert.equal(resolveEffort(carbon, "max"), "high", "above the ceiling is the ceiling");
 });
+
+// Cursor's other dial, end to end through the host's own send path. Storing a context length
+// that never reaches a turn would be the "accepted, then no effect" failure this design exists
+// to prevent, and nothing else in the suite drives this parameter.
+test("a context length reaches the turn as a declared parameter", async () => {
+  const fake = sdkWith([
+    { id: "effort", values: [{ value: "low" }, { value: "high" }] },
+    { id: "context", values: [{ value: "300k" }, { value: "1m" }] },
+  ], "composer-2.5");
+  const host = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await host.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+
+  assert.equal(await host.send("s1", "u1", "hi", { effort: "high", contextLen: "1m" }), true);
+  assert.deepEqual(fake.agents[0]!.selections[0], {
+    id: "composer-2.5",
+    params: [{ id: "effort", value: "high" }, { id: "context", value: "1m" }],
+  });
+});
+
+test("a context length the model does not declare is refused, not rounded", async () => {
+  // Deliberately unlike effort: context lengths are not ranked, so there is no nearest value to
+  // settle for and a guess would silently change what the owner pays for.
+  const fake = sdkWith([{ id: "context", values: [{ value: "300k" }] }], "composer-2.5");
+  const host = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await host.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+
+  await assert.rejects(host.send("s1", "u1", "hi", { contextLen: "1m" }), /1m/u);
+});
+
+test("a model with no context parameter refuses one by name", async () => {
+  const fake = sdkWith([{ id: "effort", values: [{ value: "low" }] }], "gemini-3.1-pro");
+  const host = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await host.open({ sessionId: "s1", cwd: "/w", model: "gemini-3.1-pro" });
+
+  await assert.rejects(host.send("s1", "u1", "hi", { contextLen: "1m" }), /no context length/u);
+});

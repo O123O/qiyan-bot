@@ -37,6 +37,7 @@ export interface CursorSendRequest {
   readonly images?: ReadonlyArray<Record<string, unknown>>;
   readonly model?: string;
   readonly effort?: string;
+  readonly contextLen?: string;
 }
 
 export interface CursorModelView {
@@ -184,17 +185,35 @@ export class LocalCursorHost {
   // someone happened to set the effort again. `refreshSessionOptions` rewrites such rows in the
   // background, so this becomes removable on EVIDENCE -- no stale rows left -- rather than on a
   // calendar.
-  private async selection(model: string | undefined, effort: string | undefined, sessionModel: string):
+  private async selection(model: string | undefined, effort: string | undefined, sessionModel: string, contextLen?: string):
   Promise<CursorModelSelection | undefined> {
-    if (model === undefined && effort === undefined) return undefined;
+    if (model === undefined && effort === undefined && contextLen === undefined) return undefined;
     const id = model ?? sessionModel;
-    if (effort === undefined) return { id };
+    if (effort === undefined && contextLen === undefined) return { id };
     const entry = (await this.catalogue()).find((candidate) => candidate.id === id);
-    const parameter = entry === undefined ? undefined : effortParameter(entry.parameters);
-    if (parameter === undefined) {
-      throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
+    const params: Array<{ id: string; value: string }> = [];
+    if (effort !== undefined) {
+      const parameter = entry === undefined ? undefined : effortParameter(entry.parameters);
+      if (parameter === undefined) {
+        throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
+      }
+      params.push({ id: parameter.id, value: resolveStoredEffort(parameter, effort) });
     }
-    return { id, params: [{ id: parameter.id, value: resolveStoredEffort(parameter, effort) }] };
+    if (contextLen !== undefined) {
+      const parameter = entry === undefined ? undefined : contextParameter(entry.parameters);
+      if (parameter === undefined) {
+        throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no context length to set`);
+      }
+      // No ladder here, and no rounding. Context lengths are not ranked -- `set_option` stores
+      // one of the model's declared values, and a value this model does not declare is a
+      // refusal rather than a guess at the nearest one.
+      if (!parameter.values.includes(contextLen)) {
+        throw new AppError("UNSUPPORTED_CAPABILITY",
+          `unknown context length ${contextLen}; ${id} offers ${parameter.values.join(", ")}`);
+      }
+      params.push({ id: parameter.id, value: contextLen });
+    }
+    return { id, params };
   }
 
   // The agents the SDK's own local store holds for a workspace. This answers "what Cursor
@@ -249,7 +268,7 @@ export class LocalCursorHost {
 
   async send(sessionId: string, uuid: string, text: string, options?: CursorSendRequest): Promise<boolean> {
     const session = this.require(sessionId);
-    const model = await this.selection(options?.model, options?.effort, session.model);
+    const model = await this.selection(options?.model, options?.effort, session.model, options?.contextLen);
     return await session.send(uuid, text, {
       ...(options?.images ? { images: options.images } : {}),
       ...(model === undefined ? {} : { model }),

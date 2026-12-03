@@ -17,6 +17,10 @@ interface DashboardOptions {
   root: string;
   path: string;
   writer?: (path: string, bytes: Uint8Array | string) => Promise<void>;
+  // The in-memory option projection, read SYNCHRONOUSLY because this snapshot is synchronous.
+  // Absent, or returning undefined, means the session's options have not been refreshed yet.
+  sessionOptions?: (endpointId: string, threadId: string, mappingId: string) =>
+    ReadonlyArray<{ name: string; settable: boolean; requested: string | null; applied: string | null }> | undefined;
 }
 
 export class SessionDashboard {
@@ -63,6 +67,10 @@ export class SessionDashboard {
           last_worker_event: facts.lastWorkerEvent,
           model: { current: facts.currentSettings.model, pending: pending.model ?? null },
           reasoning_effort: { current: facts.currentSettings.effort, pending: pending.effort ?? null },
+          ...(() => {
+            const views = this.options.sessionOptions?.(session.endpoint, session.thread_id, session.mapping_id);
+            return views === undefined ? {} : { options: views.map(({ name, settable, requested, applied }) => ({ name, settable, requested, applied })) };
+          })(),
           token_usage: facts.tokenUsage,
           goal: facts.goalObserved ? facts.goal : null,
           observed_at: facts.newestObservationAt === null ? null : new Date(facts.newestObservationAt).toISOString(),

@@ -520,6 +520,58 @@ export class SessionService {
     return resolveEffort({ id: parameter.id, values: declaredEffortValues(parameter.values) }, effort);
   }
 
+  // The panel's view of the options, held IN MEMORY.
+  //
+  // The panel cannot call `options()`: its snapshot is synchronous and DB-only, and knows
+  // SETTINGS, never DECLARED VALUES. So the projection needs a writer, and it is this.
+  //
+  // Not persisted. There is no per-session catalogue store to reuse, and both providers that
+  // have a catalogue already cache it in memory. It is deliberately NOT a column on
+  // `session_dashboard_facts`: that is the OBSERVATION table, every write to it passes a
+  // monotonic sequence guard, and catalogue data must not join that guard. Keeping it here
+  // removes the question instead of answering it. A restart re-enters the "unknown" state the
+  // panel already renders, and the call site that clears it runs on restart anyway.
+  private readonly projection = new Map<string, readonly SessionOptionView[]>();
+
+  /** What the panel renders. `undefined` means "not refreshed yet", which it shows as unknown. */
+  sessionOptions(endpointId: string, threadId: string, mappingId: string): readonly SessionOptionView[] | undefined {
+    return this.projection.get(`${endpointId}\u0000${threadId}\u0000${mappingId}`);
+  }
+
+  // ONE catalogue fetch per endpoint, for every session on it.
+  //
+  // Two constraints that are not optional. It must not extend startup recovery -- the resume
+  // loop is startup recovery and `listModels` is an uncached paginated request, so per-session
+  // fetching would mean N fetches of one catalogue during a startup with a <15s budget. And it
+  // must never be awaited in a setting tool's failure path: tool bodies run inside the durable
+  // operation wrapper, where a throw becomes OPERATION_UNCERTAIN for a write that definitely
+  // committed. A catalogue refresh is a display concern; it is best-effort.
+  async refreshSessionOptions(endpointId: string, sessions: ReadonlyArray<{ thread_id: string; mapping_id: string }>): Promise<void> {
+    if (sessions.length === 0) return;
+    for (const session of sessions) {
+      const views = await this.optionsForIdentity(endpointId, session.thread_id, session.mapping_id);
+      this.projection.set(`${endpointId}\u0000${session.thread_id}\u0000${session.mapping_id}`, views);
+      // Self-heal: an effort stored by an earlier binary is a canonical word the model does not
+      // declare. The send path tolerates it permanently, and this rewrites it, so that tolerance
+      // becomes removable on EVIDENCE -- no stale rows left -- rather than on a calendar.
+      await this.healStoredEffort(endpointId, session.thread_id, session.mapping_id, views);
+    }
+  }
+
+  private async healStoredEffort(endpointId: string, threadId: string, mappingId: string, views: readonly SessionOptionView[]): Promise<void> {
+    const effort = views.find((view) => view.name === "effort");
+    const stored = effort?.requested;
+    if (!effort?.settable || !stored || effort.values.includes(stored)) return;
+    if (!isCanonicalEffort(stored)) return;
+    try {
+      const resolved = resolveEffort({ id: "effort", values: [...effort.values] }, stored);
+      if (resolved !== stored) this.controls.setEffort(endpointId, threadId, mappingId, resolved);
+    } catch {
+      // A vocabulary QiYan cannot rank. Leaving the row alone is correct: the send path still
+      // refuses it by name, which is a better outcome than rewriting it to a level nobody chose.
+    }
+  }
+
   // ---- The option surface -------------------------------------------------------------------
   //
   // Options are a PROJECTION over `model/list`, not a new protocol method. Every provider already

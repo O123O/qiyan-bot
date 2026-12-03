@@ -252,6 +252,9 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // agent keeps the new selection afterwards. The previous version refused it, which was a
     // limitation of this file rather than of Cursor.
     const model = typeof params.model === "string" ? params.model : undefined;
+    // Cursor's alone: `300k` or `1m`, per model, resolved against the catalogue by the host for
+    // the same reason effort is. Every `1m` variant is `isMaxMode: true`, a pricing change.
+    const contextLen = typeof params.context_len === "string" ? params.context_len : undefined;
     const input = inputToSend(params.input);
     if (state.running.length > 0) {
       // Refused rather than queued. The SDK runs one turn per agent, so a queue here would be
@@ -273,6 +276,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
           ...(input.images.length > 0 ? { images: input.images } : {}),
           ...(model === undefined ? {} : { model }),
           ...(effort === undefined ? {} : { effort }),
+          ...(contextLen === undefined ? {} : { contextLen }),
         },
       ]);
       if (!accepted) {

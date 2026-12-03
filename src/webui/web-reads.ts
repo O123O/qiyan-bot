@@ -66,6 +66,10 @@ export interface WebSessionSummary {
   activeTurnId: string | null;
   model: string | null;
   effort: string | null;
+  // Every settable option this session's CURRENT model declares, or undefined when the
+  // projection has not been refreshed yet -- which the panel shows as unknown rather than as
+  // "this model has no options".
+  options?: Array<{ name: string; settable: boolean; requested: string | null; applied: string | null }>;
   host: string;
   goal: { objective: string; status: string } | null;
 }
@@ -120,6 +124,10 @@ export function listSessions(deps: WebReadsDeps): WebSessionSummary[] {
       activeTurnId: live && historyReadable ? native!.activeTurnId : null,
       model: info?.model.current ?? null,
       effort: info?.reasoning_effort.current ?? null,
+      // Worker rows are current-only, and `assistantSessionSummary()` is pending-first. This
+      // field follows WORKER semantics in both; the divergence is pre-existing and not fixed
+      // here.
+      ...(info?.options === undefined ? {} : { options: info.options.map((option) => ({ ...option })) }),
       host: deps.host(session.endpoint),
       goal: goal ? { objective: goal.objective, status: goal.status } : null,
     };

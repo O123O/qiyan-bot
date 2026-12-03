@@ -3394,7 +3394,10 @@ export async function buildProductionApp(
     {
       name: "dashboard",
       start: async () => {
-        dashboard = new SessionDashboard(dashboardStore, registry, sessionControls, { root: assistantDir, path: dashboardPath });
+        dashboard = new SessionDashboard(dashboardStore, registry, sessionControls, {
+          root: assistantDir, path: dashboardPath,
+          sessionOptions: (endpointId, threadId, mappingId) => sessions?.sessionOptions(endpointId, threadId, mappingId),
+        });
         try { await dashboard.initializeAndRender(); }
         catch (error) { queueDashboardWarning(); throw error; }
       },
@@ -5135,6 +5138,10 @@ export async function buildProductionApp(
         }
         const body = modelChangeNotice(args.nickname, args.model, dropped);
         prepareToolSystemNotice(context.operationId, context.attemptId, body);
+        // A display concern, backgrounded AFTER the notice. Awaiting it here would put a
+        // catalogue fetch inside the durable-operation wrapper, where a throw becomes
+        // OPERATION_UNCERTAIN for a write that definitely committed.
+        refreshOptionProjection(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
         return { pending: true, dropped };
       },
       set_reasoning_effort: async (args, context) => {
@@ -5163,6 +5170,7 @@ export async function buildProductionApp(
           ? `${args.nickname} will use reasoning effort ${args.effort} on its next turn`
           : `${args.nickname} will use reasoning effort ${resolved} on its next turn (${args.effort} is not offered by its model)`;
         prepareToolSystemNotice(context.operationId, context.attemptId, body);
+        refreshOptionProjection(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
         return { pending: true, resolved };
       },
       get_options: async (args) => {
@@ -5191,6 +5199,7 @@ export async function buildProductionApp(
         }
         const body = `${args.nickname} will use ${args.option} ${args.value} on its next turn`;
         prepareToolSystemNotice(context.operationId, context.attemptId, body);
+        refreshOptionProjection(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
         return { pending: true };
       },
       get_goal: async (args) => {
@@ -6769,6 +6778,28 @@ export async function buildProductionApp(
     }, RUNTIME_RESTART_RESUME_MESSAGE);
   }
 
+  function refreshOptionProjection(endpointFilter?: string): void {
+    const service = sessions;
+    if (!service) return;
+    const byEndpoint = new Map<string, Array<{ thread_id: string; mapping_id: string }>>();
+    for (const session of Object.values(registry.managedSnapshot().sessions)) {
+      if (endpointFilter && session.endpoint !== endpointFilter) continue;
+      const list = byEndpoint.get(session.endpoint) ?? [];
+      list.push({ thread_id: session.thread_id, mapping_id: session.mapping_id });
+      byEndpoint.set(session.endpoint, list);
+    }
+    for (const [endpointId, group] of byEndpoint) {
+      runBackground(
+        async () => {
+          await service.refreshSessionOptions(endpointId, group);
+          dashboardStore.markDirty();
+          await renderDashboardSafely();
+        },
+        () => recordBackgroundFailure("session option projection"),
+      );
+    }
+  }
+
   async function resumeManagedSessions(endpointFilter?: string, options: {
     unavailableOnly?: boolean;
     keys?: readonly ManagedRetryKey[];
@@ -6833,6 +6864,15 @@ export async function buildProductionApp(
       }
     }
     if (exactKeys) for (const key of exactKeys) if (!seenKeys.has(key)) settledKeys.push(key);
+    // The panel's option projection, refreshed ONCE PER ENDPOINT and in the background.
+    //
+    // This loop IS startup recovery, and `listModels` is an uncached paginated request, so a
+    // per-session fetch would mean N fetches of one catalogue inside a startup with a <15s
+    // budget. Backgrounded for the same reason the Claude goal resume above is: a slow or
+    // unreachable catalogue must not delay or fail a resume. Nothing downstream waits on it --
+    // until it lands the panel renders the session's options as unknown, which is a state it
+    // displays rather than an empty list pretending the model has no options.
+    refreshOptionProjection(endpointFilter);
     return { restored: restoredKeys.length > 0, restoredKeys, settledKeys, failures };
   }
 
