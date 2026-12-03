@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { cursorSqliteSpecifier } from "../../src/cursor-host/requirements.ts";
 import { readAgentHistory } from "../../src/cursor-host/history.ts";
-import { CursorSession } from "../../src/cursor-host/session.ts";
+import { CursorSession, CURSOR_SETTING_SOURCES } from "../../src/cursor-host/session.ts";
 
 // The spellings this host reads off @cursor/sdk, checked against the SDK'S OWN DECLARATIONS
 // rather than against a stand-in written from the same assumption.
@@ -147,4 +147,19 @@ test("the field the SDK calls an agent's identity is the field this host reports
   );
   await session.open();
   assert.equal(session.agentId, "agent-from-declaration");
+});
+
+// Both sides in one assertion: the value this host actually passes, checked against the union
+// the SDK declares. `settingSources` fails CLOSED -- the SDK's normalizer turns every layer off
+// when the value is absent or empty, and an unrecognized member throws -- so if "all" were
+// renamed or dropped, a worker would silently run with no skills, no project rules and no user
+// configuration. Nothing else in this repo would notice, because "loaded no settings" looks
+// exactly like "the user has no settings".
+test("the settings layers this host asks for are layers the SDK declares", { skip }, async () => {
+  const declared = unionMembers(await declaration("options.d.ts"), "SettingSource");
+  assert.ok(declared.length > 0, "SettingSource should declare members");
+  assert.ok(CURSOR_SETTING_SOURCES.length > 0, "an empty list turns every settings layer off");
+  for (const source of CURSOR_SETTING_SOURCES) {
+    assert.ok(declared.includes(source), `the SDK does not declare the settings layer ${source}`);
+  }
 });

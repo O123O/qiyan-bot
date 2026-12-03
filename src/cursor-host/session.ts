@@ -49,6 +49,14 @@ export interface CursorSessionOptions {
   readonly now?: () => number;
 }
 
+// Every ambient Cursor settings layer the SDK knows: project, user, team, mdm, plugins. The SDK
+// fails closed when this is omitted, so a worker would run with none of the machine's Cursor
+// configuration — no skills, no `AGENTS.md`, no `.cursor/rules/`, no user or plugin settings —
+// while `cursor-agent` on the same machine reads all of it. QiYan owns none of that
+// configuration and deliberately provides no way to override this: the settings belong in
+// Cursor's own config, and this constant exists only to stop the SDK from ignoring them.
+export const CURSOR_SETTING_SOURCES: readonly string[] = ["all"];
+
 export class CursorSession {
   private agent: CursorAgent | undefined;
   private run: CursorRun | undefined;
@@ -75,17 +83,23 @@ export class CursorSession {
   // continues its own conversation instead of starting a second one beside it.
   async open(): Promise<CursorSessionStatus> {
     if (this.agent) return this.status();
+    // Passed identically to create and resume. The SDK does not persist these with the agent
+    // ("Not persisted. Pass it again on `Agent.resume`"), so a resume that omitted them would
+    // reopen the conversation with different ambient context and different tools than the turn
+    // that created it — a difference nothing downstream could observe.
+    const local = { cwd: this.options.cwd, settingSources: CURSOR_SETTING_SOURCES };
+    // Inline, per session. The alternative is writing `.cursor/mcp.json` into the user's own
+    // repository, which is not QiYan's file to create.
+    const mcp = this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {};
     this.agent = this.options.agentId === undefined
       ? await this.sdk.Agent.create({
         apiKey: this.options.apiKey,
         // Required for a local agent, not optional: the SDK refuses to pick one.
         model: { id: this.options.model },
-        local: { cwd: this.options.cwd },
-        // Inline, per session. The alternative is writing `.cursor/mcp.json` into the user's
-        // own repository, which is not QiYan's file to create.
-        ...(this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {}),
+        local,
+        ...mcp,
       })
-      : await this.sdk.Agent.resume(this.options.agentId, { apiKey: this.options.apiKey });
+      : await this.sdk.Agent.resume(this.options.agentId, { apiKey: this.options.apiKey, local, ...mcp });
     this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { agentId: this.agent.agentId, cwd: this.options.cwd, model: this.options.model } });
     return this.status();
   }

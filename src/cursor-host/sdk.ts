@@ -79,14 +79,32 @@ export interface CursorAgent {
   summarize(): Promise<CursorRun>;
 }
 
+// `settingSources` names the ambient Cursor settings layers the SDK loads from disk: project
+// (`AGENTS.md`, `.cursor/rules/`), user (`~/.cursor/skills/`, `~/.cursor/mcp.json`), team, mdm,
+// and plugins. It FAILS CLOSED: omit it and the SDK's normalizer returns every layer false, so
+// none of the machine's Cursor configuration is read. The `cursor-agent` CLI is a separate
+// embedder that turns these on for itself; nothing is shared between them, and there is no
+// config file, `Cursor.configure` field, or environment variable that supplies this.
+export interface CursorLocalAgentOptions {
+  cwd: string;
+  settingSources?: readonly string[];
+}
+
 export interface CursorAgentFactory {
   create(options: {
     apiKey: string;
     model: { id: string };
-    local: { cwd: string };
+    local: CursorLocalAgentOptions;
     mcpServers?: Record<string, unknown>;
   }): Promise<CursorAgent>;
-  resume(agentId: string, options?: { apiKey: string }): Promise<CursorAgent>;
+  // `local` is accepted here too, because the SDK does not persist these options with the agent:
+  // "Not persisted. Pass it again on `Agent.resume`" (options.d.ts:296). A resume that omits them
+  // reopens the conversation with different ambient context than the one that created it.
+  resume(agentId: string, options?: {
+    apiKey: string;
+    local?: CursorLocalAgentOptions;
+    mcpServers?: Record<string, unknown>;
+  }): Promise<CursorAgent>;
 }
 
 export interface CursorSdk {

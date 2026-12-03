@@ -89,12 +89,19 @@ class FakeAgent implements CursorAgent {
   }
 }
 
-function sdk(): { sdk: CursorSdk; created: Array<Record<string, unknown>>; resumed: string[]; agents: FakeAgent[] } {
+function sdk(): {
+  sdk: CursorSdk;
+  created: Array<Record<string, unknown>>;
+  resumed: string[];
+  resumedOptions: Array<Record<string, unknown>>;
+  agents: FakeAgent[];
+} {
   const created: Array<Record<string, unknown>> = [];
   const resumed: string[] = [];
+  const resumedOptions: Array<Record<string, unknown>> = [];
   const agents: FakeAgent[] = [];
   return {
-    created, resumed, agents,
+    created, resumed, resumedOptions, agents,
     sdk: {
       Agent: {
         async create(options) {
@@ -103,8 +110,9 @@ function sdk(): { sdk: CursorSdk; created: Array<Record<string, unknown>>; resum
           agents.push(agent);
           return agent;
         },
-        async resume(agentId) {
+        async resume(agentId, options) {
           resumed.push(agentId);
+          resumedOptions.push((options ?? {}) as unknown as Record<string, unknown>);
           const agent = new FakeAgent(agentId);
           agents.push(agent);
           return agent;
@@ -124,13 +132,13 @@ function host(fake = sdk()): { host: LocalCursorHost; fake: ReturnType<typeof sd
 test("opening a session creates a local agent with an explicit model and cwd", async () => {
   const { host: cursor, fake } = host();
 
-  const status = await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-1" });
+  const status = await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-2.5" });
 
   assert.equal(status.activity, "idle");
   assert.deepEqual(fake.created[0], {
     apiKey: "key-1",
-    model: { id: "composer-1" },
-    local: { cwd: "/work/repo" },
+    model: { id: "composer-2.5" },
+    local: { cwd: "/work/repo", settingSources: ["all"] },
   });
 });
 
@@ -138,7 +146,7 @@ test("opening a session creates a local agent with an explicit model and cwd", a
 test("opening with an agent id resumes rather than creating", async () => {
   const { host: cursor, fake } = host();
 
-  await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-1", agentId: "agent-existing" });
+  await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-2.5", agentId: "agent-existing" });
 
   assert.deepEqual(fake.resumed, ["agent-existing"]);
   assert.equal(fake.created.length, 0);
@@ -153,7 +161,7 @@ test("scheduling tools are passed inline, never written into the user's repo", a
     mcpServers: { "qiyan-worker-scheduling": { type: "http", url: "http://127.0.0.1:1/mcp" } },
   });
 
-  await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-2.5" });
 
   assert.deepEqual((fake.created[0] as { mcpServers: unknown }).mcpServers, {
     "qiyan-worker-scheduling": { type: "http", url: "http://127.0.0.1:1/mcp" },
@@ -162,7 +170,7 @@ test("scheduling tools are passed inline, never written into the user's repo", a
 
 test("a send is accepted once, and a retry of the same uuid is reported as already accepted", async () => {
   const { host: cursor, fake, events } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
 
   assert.equal(await cursor.send("s1", "turn-1", "hello"), true);
   assert.equal(await cursor.send("s1", "turn-1", "hello"), false, "no second turn is queued");
@@ -179,7 +187,7 @@ test("a send is accepted once, and a retry of the same uuid is reported as alrea
 // the running turn writes a durable claim about a turn that never contained the text.
 test("a steer keeps the SDK's three outcomes distinct, including the queued object form", async () => {
   const { host: cursor, fake } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
 
   assert.deepEqual(await cursor.steer("s1", "also check the tests"), { outcome: "delivered" });
@@ -192,7 +200,7 @@ test("a steer keeps the SDK's three outcomes distinct, including the queued obje
 
 test("an unrecognised steer outcome is refused rather than guessed at", async () => {
   const { host: cursor, fake } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const run = fake.agents[0]!.runs[0]!;
   run.steer = async () => "something_new" as never;
@@ -205,7 +213,7 @@ test("an unrecognised steer outcome is refused rather than guessed at", async ()
 
 test("steering a session with no turn in flight is refused, not silently dropped", async () => {
   const { host: cursor } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
 
   await assert.rejects(() => cursor.steer("s1", "anything"), (error: AppError) => {
     assert.equal(error.code, "SESSION_IDLE");
@@ -215,7 +223,7 @@ test("steering a session with no turn in flight is refused, not silently dropped
 
 test("a turn settles exactly once, with its uuid and terminal status", async () => {
   const { host: cursor, fake, events } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const run = fake.agents[0]!.runs[0]!;
 
@@ -238,7 +246,7 @@ test("a run that fails still settles the turn, as failed", async () => {
   const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
   const events: CursorSessionEvent[] = [];
   cursor.subscribe((event) => events.push(event));
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const run = fake.agents[0]!.runs[0]!;
 
@@ -253,7 +261,7 @@ test("a run that fails still settles the turn, as failed", async () => {
 
 test("closing a session cancels its run and settles the turn as interrupted", async () => {
   const { host: cursor, fake, events } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
 
   await cursor.close("s1");
@@ -266,7 +274,7 @@ test("closing a session cancels its run and settles the turn as interrupted", as
 // The same reading shape the Claude host gives, so one drain contract serves both providers.
 test("quiesce reports a turn in flight, and emptiness once it settles", async () => {
   const { host: cursor, fake } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   assert.deepEqual(await cursor.quiesce(), { empty: true, sessions: [{ sessionId: "s1", activity: "idle", inFlightTurns: [], backgroundTasks: [] }] });
 
   await cursor.send("s1", "turn-1", "hello");
@@ -291,7 +299,7 @@ test("a session that is not open is named, not treated as idle", async () => {
 // and must be OBSERVED, the manual one is the CLI's /summarize and must be TRIGGERED.
 test("an automatic compaction is reported without anyone asking for it", async () => {
   const { host: cursor, fake, events } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const run = fake.agents[0]!.runs[0]!;
 
@@ -306,7 +314,7 @@ test("an automatic compaction is reported without anyone asking for it", async (
 
 test("a failed summarization is not reported as a compaction boundary", async () => {
   const { host: cursor, fake, events } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
 
   fake.agents[0]!.runs[0]!.push({ type: "summary", status: "error" });
@@ -319,7 +327,7 @@ test("a failed summarization is not reported as a compaction boundary", async ()
 
 test("compaction can be asked for, and reports the boundary before it returns", async () => {
   const { host: cursor, fake, events } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
 
   await cursor.compact("s1");
 
@@ -330,7 +338,7 @@ test("compaction can be asked for, and reports the boundary before it returns", 
 
 test("compaction is refused while a turn is in flight", async () => {
   const { host: cursor } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
 
   await assert.rejects(() => cursor.compact("s1"), (error: AppError) => {
@@ -343,7 +351,7 @@ test("compaction is refused while a turn is in flight", async () => {
 // keeps a swap from cutting one off, and what lets the Web UI say a worker is busy with no turn.
 test("tasks are tracked as a live set and reported on every change", async () => {
   const { host: cursor, fake, events } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const run = fake.agents[0]!.runs[0]!;
 
@@ -366,7 +374,7 @@ test("tasks are tracked as a live set and reported on every change", async () =>
 // permanently unswappable.
 test("tasks cannot outlive the turn that spawned them", async () => {
   const { host: cursor, fake } = host();
-  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const run = fake.agents[0]!.runs[0]!;
   run.push({ type: "task", status: "running", text: "a child that never reports finishing" });
@@ -403,4 +411,24 @@ test("the agent id Cursor assigns is the one the session reports", async () => {
   // Not undefined: QiYan checkpoints this as the thread's durable identity, and an undefined
   // one meant every create_session fell through to a recovery that blamed discovery.
   assert.equal(await cursor.agentId("s1"), "agent-1");
+});
+
+// The SDK fails closed on `settingSources`: omit it and no skills, project rules, user settings
+// or plugins are loaded, while `cursor-agent` on the same machine reads all of them. Both the
+// create and the resume path are asserted because the SDK does not persist the option with the
+// agent, so a resume that dropped it would reopen the SAME conversation with different ambient
+// context and a different tool surface than the turn that started it.
+test("a session loads every ambient Cursor settings layer, on create and on resume", async () => {
+  const fake = sdk();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await cursor.open({ sessionId: "s-1", cwd: "/repo", model: "composer-2.5" });
+  const createdLocal = fake.created[0]?.local as { cwd?: string; settingSources?: readonly string[] };
+  assert.deepEqual(createdLocal?.settingSources, ["all"]);
+  assert.equal(createdLocal?.cwd, "/repo");
+
+  await cursor.open({ sessionId: "s-2", cwd: "/repo", model: "composer-2.5", agentId: "agent-kept" });
+  assert.deepEqual(fake.resumed, ["agent-kept"]);
+  const resumedLocal = fake.resumedOptions[0]?.local as { cwd?: string; settingSources?: readonly string[] };
+  assert.deepEqual(resumedLocal?.settingSources, ["all"]);
+  assert.equal(resumedLocal?.cwd, "/repo");
 });

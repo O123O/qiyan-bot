@@ -147,6 +147,7 @@ async function readAgentHistory(store, agentId, options = {}) {
 }
 
 // src/cursor-host/session.ts
+var CURSOR_SETTING_SOURCES = ["all"];
 var CursorSession = class {
   constructor(sdk, options) {
     this.sdk = sdk;
@@ -178,15 +179,15 @@ var CursorSession = class {
   // continues its own conversation instead of starting a second one beside it.
   async open() {
     if (this.agent) return this.status();
+    const local = { cwd: this.options.cwd, settingSources: CURSOR_SETTING_SOURCES };
+    const mcp = this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {};
     this.agent = this.options.agentId === void 0 ? await this.sdk.Agent.create({
       apiKey: this.options.apiKey,
       // Required for a local agent, not optional: the SDK refuses to pick one.
       model: { id: this.options.model },
-      local: { cwd: this.options.cwd },
-      // Inline, per session. The alternative is writing `.cursor/mcp.json` into the user's
-      // own repository, which is not QiYan's file to create.
-      ...this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {}
-    }) : await this.sdk.Agent.resume(this.options.agentId, { apiKey: this.options.apiKey });
+      local,
+      ...mcp
+    }) : await this.sdk.Agent.resume(this.options.agentId, { apiKey: this.options.apiKey, local, ...mcp });
     this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { agentId: this.agent.agentId, cwd: this.options.cwd, model: this.options.model } });
     return this.status();
   }
