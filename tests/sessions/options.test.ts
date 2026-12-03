@@ -302,3 +302,63 @@ test("a session with no known model gets no projection rather than a projection 
 
   assert.equal(sessions.sessionOptions("cursor", "t", "m"), undefined);
 });
+
+// The warm-up case, which shipped broken in v1.6.0 and was found on live sessions.
+//
+// Claude's catalogue is a static FLOOR (`default`, `opus`, `sonnet`, …) plus a live OVERLAY of
+// the concrete ids those aliases resolve to (`claude-opus-5-5`). The overlay is built from a
+// loaded thread, and at startup recovery there is none -- so a session whose pending model is
+// one of those concrete ids resolved to nothing and was left unprojected. Nothing re-ran it, so
+// the panel showed that session as unknown for the life of the process.
+test("a session left unprojected by a cold catalogue is projected once the catalogue warms up", async () => {
+  const FLOOR = [{ id: "default", model: "default", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }];
+  const WARM = [...FLOOR, { id: "claude-opus-5-5", model: "claude-opus-5-5", supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "max" }] }];
+  let catalogue = FLOOR;
+  const db = createTestDatabase();
+  const controls = new SessionControlStore(db);
+  const pool = { request: async () => ({ data: catalogue, nextCursor: null }) };
+  const sessions = new SessionService(
+    pool as never, {} as never, {} as never, controls, {} as never, {} as never,
+    {} as never, {} as never, undefined, () => true, () => undefined,
+    () => ({ model: "default" }), () => true, () => ["model", "effort"],
+  );
+  // The shape the live sessions were in: a pending model that only the overlay knows.
+  controls.setModel("claude-local", "t", "m", "claude-opus-5-5");
+
+  await sessions.refreshSessionOptions("claude-local", [{ thread_id: "t", mapping_id: "m" }]);
+  assert.equal(sessions.sessionOptions("claude-local", "t", "m"), undefined,
+    "a cold catalogue cannot resolve the pending model, and must not invent an answer");
+
+  // A turn has now loaded a thread, so the overlay exists.
+  catalogue = WARM;
+  await sessions.refreshSessionOptions("claude-local", [{ thread_id: "t", mapping_id: "m" }]);
+
+  const views = sessions.sessionOptions("claude-local", "t", "m");
+  assert.ok(views, "the projection must fill in once the model resolves");
+  assert.deepEqual(views!.find((view) => view.name === "effort")?.values, ["high", "max"],
+    "and it must describe the PENDING model, which is what the next turn will run");
+});
+
+// Catalogue reads are uncached round trips, and the triggers can coincide: a resume and a first
+// turn land close together.
+test("concurrent refreshes of one endpoint collapse into a single catalogue fetch", async () => {
+  let fetches = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const db = createTestDatabase();
+  const controls = new SessionControlStore(db);
+  const pool = { request: async () => { fetches += 1; await gate; return { data: CURSOR, nextCursor: null }; } };
+  const sessions = new SessionService(
+    pool as never, {} as never, {} as never, controls, {} as never, {} as never,
+    {} as never, {} as never, undefined, () => true, () => undefined,
+    () => ({ model: "kimi-k3" }), () => true, () => ["model", "effort", "context_len"],
+  );
+
+  const first = sessions.refreshSessionOptions("cursor", [{ thread_id: "t", mapping_id: "m" }]);
+  const second = sessions.refreshSessionOptions("cursor", [{ thread_id: "t", mapping_id: "m" }]);
+  release();
+  await Promise.all([first, second]);
+
+  assert.equal(fetches, 1, "the second refresh must not issue its own catalogue read");
+  assert.ok(sessions.sessionOptions("cursor", "t", "m"));
+});

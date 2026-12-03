@@ -4193,6 +4193,18 @@ export async function buildProductionApp(
           (id: string) => providerRegistry.require(id).capabilities.settingsPersistNatively,
           (session, turnId) => {
             managedEpochs.recordFirstTurn(session.endpoint, session.thread_id, session.mapping_id, turnId);
+            // A turn is the moment the option projection can finally be built for a provider
+            // whose catalogue needs a loaded thread. Claude reports concrete model ids -- the
+            // `claude-opus-5-5` an alias resolves to -- only as an OVERLAY over its static
+            // floor, and that overlay is built from a loaded thread. At startup recovery there
+            // is none, so a session whose pending model is one of those ids resolved to nothing
+            // and was left unprojected, permanently, because nothing re-ran it.
+            //
+            // Only when something is missing, so this is not a catalogue fetch per turn, and
+            // backgrounded with a per-endpoint in-flight guard so a burst of turns is one fetch.
+            if (sessions?.sessionOptions(session.endpoint, session.thread_id, session.mapping_id) === undefined) {
+              refreshOptionProjection(session.endpoint);
+            }
           },
           (endpointId, threadId, mappingId) => mappingId === assistantMappingId
             ? assistantCurrentSettings
