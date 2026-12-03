@@ -1,7 +1,7 @@
 import { AppError } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorModelSelection, CursorSdk } from "./sdk.ts";
-import { CANONICAL_EFFORTS, effortParameter, isCanonicalEffort, resolveEffort } from "./effort.ts";
+import { CANONICAL_EFFORTS, effortParameter, resolveStoredEffort } from "./effort.ts";
 import { readAgentHistory, type CursorHistoryTurn, type LocalAgentStoreLike } from "./history.ts";
 import {
   CursorSession, type CursorSessionEvent, type CursorSessionStatus, type CursorSteerResult,
@@ -162,20 +162,29 @@ export class LocalCursorHost {
   // The model this turn runs on, as the SDK wants it: an id plus the parameters that carry the
   // owner's reasoning effort ON THAT MODEL. A plain string is NOT accepted by the SDK -- it
   // reads `.id` off this value and throws `Cannot use this model: undefined` otherwise.
+  // Resolve what STORAGE holds against what the model DECLARES.
+  //
+  // Storage holds one vocabulary -- the provider's own -- because resolution happens at set
+  // time. So a declared value passes through untouched, and that is the ordinary path.
+  //
+  // The ladder fallback is PERMANENT, not transitional. A row written by an earlier binary holds
+  // a canonical word (`medium`), and Cursor is `settingsPersistNatively: false`, so
+  // `consumeSettingsIfNative` never clears a pending setting: a stale value lives for the life of
+  // the SESSION, not of a release. Refusing it here would fail every turn of that session until
+  // someone happened to set the effort again. `refreshSessionOptions` rewrites such rows in the
+  // background, so this becomes removable on EVIDENCE -- no stale rows left -- rather than on a
+  // calendar.
   private async selection(model: string | undefined, effort: string | undefined, sessionModel: string):
   Promise<CursorModelSelection | undefined> {
     if (model === undefined && effort === undefined) return undefined;
     const id = model ?? sessionModel;
     if (effort === undefined) return { id };
-    if (!isCanonicalEffort(effort)) {
-      throw new AppError("UNSUPPORTED_CAPABILITY", `unknown reasoning effort: ${effort}`);
-    }
     const entry = (await this.catalogue()).find((candidate) => candidate.id === id);
     const parameter = entry === undefined ? undefined : effortParameter(entry.parameters);
     if (parameter === undefined) {
       throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
     }
-    return { id, params: [{ id: parameter.id, value: resolveEffort(parameter, effort) }] };
+    return { id, params: [{ id: parameter.id, value: resolveStoredEffort(parameter, effort) }] };
   }
 
   // The agents the SDK's own local store holds for a workspace. This answers "what Cursor

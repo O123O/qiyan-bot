@@ -743,6 +743,30 @@ function stringField(value: unknown, key: string): string | undefined {
   return typeof field === "string" && field.length > 0 ? field : undefined;
 }
 
+// Did the pending setting this operation wrote actually commit?
+//
+// `set_reasoning_effort` takes QiYan's ladder and stores what the PROVIDER declares: `medium` on
+// a model offering only low|high|max commits as `low`. Comparing the store against `args.effort`
+// -- the word the caller used -- would then be false for a write that HAPPENED, and the branch
+// would report `failRecoveredNoEffect`: a false claim of no effect about a setting the next turn
+// will run at. So the proof reads what the operation recorded that it resolved to.
+//
+// The `args` fallback is not cosmetic. An operation WRITTEN by the previous binary and RECOVERED
+// by this one has no `resolved` in its receipt and a canonical value in the store.
+//
+// A model is never resolved, so that branch reads its argument.
+export function provenPendingSetting(
+  kind: string,
+  settings: { model?: string; effort?: string },
+  args: { model?: unknown; effort?: unknown },
+  receipt?: unknown,
+): boolean {
+  if (kind === "set_session_model") return settings.model === args.model;
+  const resolved = (receipt as { resolved?: unknown } | undefined)?.resolved;
+  const expected = typeof resolved === "string" ? resolved : args.effort;
+  return settings.effort === expected;
+}
+
 export function recoverableOperationTarget(
   operation: Pick<RecoverableOperation, "kind" | "args" | "receipt">
     & Partial<Pick<RecoverableOperation, "state" | "recoveryProtocol">>,
@@ -6244,7 +6268,7 @@ export async function buildProductionApp(
             ? { endpoint: assistantEndpoint.id, thread_id: registry.snapshot().assistant.thread_id, mapping_id: assistantMappingId }
             : registry.get(args.nickname);
           const settings = session ? sessionControls.settings(session.endpoint, session.thread_id, session.mapping_id) : {};
-          const proven = operation.kind === "set_session_model" ? settings.model === args.model : settings.effort === args.effort;
+          const proven = provenPendingSetting(operation.kind, settings, args, operation.receipt);
           if (proven) await succeedRecovered(operation, { pending: true }, () => {
             if (args.nickname !== "assistant") dashboardStore.markDirty();
             const body = operation.kind === "set_session_model"

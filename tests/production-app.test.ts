@@ -42,6 +42,7 @@ import {
   parseEndpointLifecycleCheckpoint,
   recoverablePhase,
   prepareAssistantWebCommentary,
+  provenPendingSetting,
   routeLifecycleNotification,
   processWorkerTerminalNotification,
   stopOperationRecoveryBeforeTools,
@@ -4046,4 +4047,39 @@ test("an intact verdict without a pid still says the runtime is up", () => {
     new AppError("ENDPOINT_UNAVAILABLE", "adapter refused"));
   assert.match(settled.message, /was not stopped \(it is still serving\): adapter refused/u);
   assert.equal(observedOutcome(settled), "no_effect");
+});
+
+// The legacy effort tool's recovery proof, as a named predicate rather than a comparison buried
+// in the recovery switch.
+//
+// WHY THIS EXISTS. `set_reasoning_effort` takes QiYan's ladder and now stores the value the
+// PROVIDER declares: `medium` on a model offering only low|high|max is stored as `low`. The
+// proof used to compare the store against `args.effort` -- the UNRESOLVED word -- so the moment
+// resolution moved to set time, a setting that committed and that the next turn will run at
+// would have read as `failRecoveredNoEffect`: a false claim of NO EFFECT about a write that
+// happened. That is the same class of false proof this codebase refuses elsewhere.
+//
+// The fallback is not cosmetic. An operation WRITTEN by the previous binary and RECOVERED by
+// this one has no `resolved` in its receipt and a canonical value in the store, so the proof
+// must still pass for it.
+test("the legacy effort proof reads what was stored, not the word the caller used", () => {
+  const proven = (settings: { model?: string; effort?: string }, args: Record<string, unknown>, receipt?: unknown) =>
+    provenPendingSetting("set_reasoning_effort", settings, args, receipt);
+
+  // Resolved at set time: the store holds `low`, the caller said `medium`. Proven.
+  assert.equal(proven({ effort: "low" }, { effort: "medium" }, { resolved: "low" }), true,
+    "a resolved effort that committed must not be reported as having had no effect");
+
+  // Written by the previous binary: no `resolved`, canonical value in the store. Still proven.
+  assert.equal(proven({ effort: "medium" }, { effort: "medium" }), true,
+    "an operation recovered across the upgrade has no receipt to read");
+
+  // Nothing committed. Not proven -- the branch that reports no effect must still be reachable.
+  assert.equal(proven({}, { effort: "medium" }, { resolved: "low" }), false);
+  assert.equal(proven({ effort: "high" }, { effort: "medium" }, { resolved: "low" }), false,
+    "a DIFFERENT value in the store is not this operation's effect");
+
+  // A model is never resolved, so the model branch reads its argument and ignores any receipt.
+  assert.equal(provenPendingSetting("set_session_model", { model: "opus" }, { model: "opus" }), true);
+  assert.equal(provenPendingSetting("set_session_model", { model: "opus" }, { model: "sonnet" }), false);
 });
