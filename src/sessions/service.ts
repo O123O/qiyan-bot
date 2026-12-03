@@ -17,6 +17,13 @@ import { createHistoryScanBudget } from "../app-server/thread-history.ts";
 import { waitForCompactionEvidence } from "./compaction.ts";
 import { declaredEffortValues, isCanonicalEffort, resolveEffort } from "../cursor-host/effort.ts";
 
+interface OptionContext {
+  readonly available: any[];
+  readonly row: any;
+  readonly pending: PendingSessionSettings;
+  readonly observed: { model?: string | null; effort?: string | null };
+}
+
 /** One option, as the owner sees it. `applied` is what the last turn was SENT with. */
 export interface SessionOptionView {
   readonly name: string;
@@ -550,15 +557,8 @@ export class SessionService {
     if (sessions.length === 0) return;
     const available = await this.listModels(endpointId);
     for (const session of sessions) {
-      const views = this.projectOptions(endpointId, session.thread_id, session.mapping_id, available);
-      // Self-heal: an effort stored by an earlier binary is a canonical word the model does not
-      // declare. The send path tolerates it permanently, and this rewrites it, so that tolerance
-      // becomes removable on EVIDENCE -- no stale rows left -- rather than on a calendar.
-      const pending = this.controls.settings(endpointId, session.thread_id, session.mapping_id);
-      const configured = pending.model ?? this.observedSettings(endpointId, session.thread_id, session.mapping_id).model ?? undefined;
-      const row = configured === undefined
-        ? undefined
-        : available.find((candidate) => candidate.id === configured || candidate.model === configured);
+      const { views, row } = this.projectFrom(
+        this.optionContext(endpointId, session.thread_id, session.mapping_id, available), endpointId);
       // A session whose model is not known yet gets NO projection. Every option but `model`
       // would read `settable: false` there, and the panel -- which renders what is settable --
       // would then drop the effort row entirely, saying "this model has no effort" when the
@@ -567,6 +567,9 @@ export class SessionService {
       if (row !== undefined) {
         this.projection.set(`${endpointId}\u0000${session.thread_id}\u0000${session.mapping_id}`, views);
       }
+      // Self-heal: an effort stored by an earlier binary is a canonical word the model does not
+      // declare. The send path tolerates it permanently, and this rewrites it, so that tolerance
+      // becomes removable on EVIDENCE -- no stale rows left -- rather than on a calendar.
       this.healStoredEffort(endpointId, session.thread_id, session.mapping_id, views, row);
     }
   }
@@ -610,27 +613,32 @@ export class SessionService {
   // on one endpoint fetches `model/list` once rather than once per session: it is uncached and
   // paginated, and the refresh runs right after startup recovery.
   private projectOptions(endpointId: string, threadId: string, mappingId: string, available: any[], option?: string): SessionOptionView[] {
-    const provider = this.settableOptions(endpointId);
-    if (option !== undefined && !provider.includes(option)) {
-      throw new AppError("UNSUPPORTED_CAPABILITY", `${endpointId} has no option ${option}`);
-    }
+    return this.projectFrom(this.optionContext(endpointId, threadId, mappingId, available), endpointId, option).views;
+  }
+
+  // Everything one session's projection needs, read ONCE. `controls.settings` is a database read
+  // on NFS-latency-sensitive storage, and the refresh runs for every managed session right after
+  // startup recovery, so recomputing this per caller is work the startup budget pays for twice.
+  private optionContext(endpointId: string, threadId: string, mappingId: string, available: any[]): OptionContext {
     const pending = this.controls.settings(endpointId, threadId, mappingId);
     const observed = this.observedSettings(endpointId, threadId, mappingId);
     const configured = pending.model ?? observed.model ?? undefined;
     const row = configured === undefined
       ? undefined
       : available.find((candidate) => candidate.id === configured || candidate.model === configured);
-
-    const wanted = option === undefined ? provider : [option];
-    return wanted.map((name) => this.projectOption(name, { available, row, pending, observed }));
+    return { available, row, pending, observed };
   }
 
-  private projectOption(name: string, context: {
-    available: any[];
-    row: any;
-    pending: PendingSessionSettings;
-    observed: { model?: string | null; effort?: string | null };
-  }): SessionOptionView {
+  private projectFrom(context: OptionContext, endpointId: string, option?: string): { views: SessionOptionView[]; row: any } {
+    const provider = this.settableOptions(endpointId);
+    if (option !== undefined && !provider.includes(option)) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", `${endpointId} has no option ${option}`);
+    }
+    const wanted = option === undefined ? provider : [option];
+    return { views: wanted.map((name) => this.projectOption(name, context)), row: context.row };
+  }
+
+  private projectOption(name: string, context: OptionContext): SessionOptionView {
     const { available, row, pending, observed } = context;
     if (name === "model") {
       return {

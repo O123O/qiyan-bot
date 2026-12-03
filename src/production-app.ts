@@ -6379,7 +6379,15 @@ export async function buildProductionApp(
             // slot that is, on both the write and this read.
             ? provenPendingOption(settings, String(args.option), String(args.value))
             : provenPendingSetting(settingKind, settings, settingArgs, operation.receipt);
-          if (proven) await succeedRecovered(operation, { pending: true, ...(operation.receipt as Record<string, unknown> ?? {}) }, () => {
+          // The receipt carries what the live call returned (`dropped`, `resolved`), so a
+          // replayed call answers with the same record. Spread only when it IS a record: these
+          // three kinds only ever checkpoint an object, and a non-object would otherwise spread
+          // its index keys rather than fail.
+          const settingReceipt = operation.receipt;
+          const replayed = settingReceipt !== null && typeof settingReceipt === "object" && !Array.isArray(settingReceipt)
+            ? settingReceipt as Record<string, unknown>
+            : {};
+          if (proven) await succeedRecovered(operation, { pending: true, ...replayed }, () => {
             if (args.nickname !== "assistant") dashboardStore.markDirty();
             const receipt = operation.receipt as { resolved?: unknown; dropped?: unknown } | undefined;
             const recoveredDrops = Array.isArray(receipt?.dropped) ? receipt.dropped.map(String) : [];
