@@ -28,6 +28,8 @@ interface RunDocument {
   readonly turnNumber: number;
   readonly status: string;
   readonly result?: string | null;
+  // `LocalAgentRunDocument.error`, the store's own terminal failure text.
+  readonly error?: string | null;
 }
 
 export interface LocalAgentStoreLike {
@@ -40,15 +42,44 @@ export interface LocalAgentStoreLike {
   dispose?(): Promise<void>;
 }
 
-// A run's status, in the three terminals QiYan reports. CANCELLED is interrupted; anything still
-// moving is in progress. ERROR and EXPIRED are COMPLETED turns that ended badly rather than
-// interrupted ones — the owner's work was not cut short, it failed, and the text says so.
+// A run's status, in the three terminals QiYan reports.
+//
+// The store's values are LOWERCASE — `LocalAgentRunStatus = "queued" | "running" | "finished" |
+// "error" | "cancelled" | "expired"`, declared at
+// `@cursor/sdk/dist/esm/store/local-agent-store.d.ts:5`. This compared uppercase names borrowed
+// from the cloud API's status enum, so EVERY turn read as "completed": a cancelled turn, a
+// running one, all of them. The unit tests agreed because the fixtures were written from the
+// same wrong assumption. Matching is case-insensitive now, and both spellings are accepted,
+// because this host pins no SDK version.
+//
+// `cancelled` is interrupted; anything still moving is in progress. `error` and `expired` are
+// COMPLETED turns that ended badly rather than interrupted ones — the owner's work was not cut
+// short, it failed, and `failureText` below makes sure the turn says so.
 function turnStatus(status: string): CursorHistoryTurn["status"] {
-  if (status === "CANCELLED") return "interrupted";
-  if (status === "CREATING" || status === "RUNNING" || status === "QUEUED" || status === "WAITING_FOR_BACKGROUND_WORK") {
+  const value = status.toLowerCase();
+  if (value === "cancelled" || value === "canceled") return "interrupted";
+  if (value === "running" || value === "queued" || value === "creating"
+    || value === "waiting_for_background_work") {
     return "inProgress";
   }
   return "completed";
+}
+
+function endedBadly(status: string): boolean {
+  const value = status.toLowerCase();
+  return value === "error" || value === "expired";
+}
+
+// A turn QiYan calls "completed" that carries no answer renders as the owner's question and
+// silence. The contract has no "failed" terminal, so the reason has to go into the text — this
+// project's rule is success or failure WITH A REASON, and a terminal that renders as nothing is
+// exactly the "maybe" it forbids. The store carries one: `LocalAgentRunDocument.error`.
+function failureText(run: RunDocument): string {
+  const reason = typeof run.error === "string" && run.error.length > 0 ? run.error : undefined;
+  if (run.status.toLowerCase() === "expired") {
+    return `This turn expired before it finished${reason === undefined ? "" : `: ${reason}`}.`;
+  }
+  return `This turn failed${reason === undefined ? " without a reported reason" : `: ${reason}`}.`;
 }
 
 // The owner's own words for a run, from the first user message in its event stream.
@@ -73,8 +104,11 @@ function requestText(events: ReadonlyArray<{ payload: unknown }>): string {
   return "";
 }
 
-// What the worker said. The run's own `result` is preferred: it is the final answer the SDK
-// settled on. The streamed assistant messages are the fallback, because a run that ended without
+// What the worker said. The run's own `result` is preferred: the SDK declares it on both
+// `RunResult.result` and `LocalAgentRunDocument.result` as the run's result, beside a separate
+// `error` for terminal failure detail — it is the answer, not a summary of the turn (summaries
+// are their own `SDKSummaryMessage`). Checked at `@cursor/sdk/dist/esm/run.d.ts:44-50` and
+// `store/local-agent-store.d.ts:11-19` rather than assumed. The streamed assistant messages are the fallback, because a run that ended without
 // a result still said things, and reporting nothing would be a transcript that lies by omission.
 function answerTexts(result: string | null | undefined, events: ReadonlyArray<{ payload: unknown }>): string[] {
   if (typeof result === "string" && result.length > 0) return [result];
@@ -134,6 +168,7 @@ export async function readAgentHistory(
       });
     }
     const answers = answerTexts(run.result, events);
+    if (answers.length === 0 && endedBadly(run.status)) answers.push(failureText(run));
     answers.forEach((text, index) => {
       items.push({
         type: "agentMessage", id: `${run.runId}:${index}`, text,
