@@ -1,7 +1,7 @@
 # Design: unified session options (`model`, `effort`, `context_len`)
 
-Status: revision 3, after two reviews. Each revision had one structural mistake of the same
-shape — a distinction placed where the code cannot see it — and §12 records all three, because a
+Status: revision 4, after three reviews. Each revision had one structural mistake of the same
+shape — a distinction placed where the code cannot see it — and §12 records all of them, because a
 design whose corrections are invisible invites them again.
 
 Goal: one way to ask what a worker's session can be configured with, one way to set it, and a
@@ -131,6 +131,32 @@ declares.**
   (`effort.ts:79`) — silently setting the first declared value is a choice nobody made. It
   refuses instead, naming the values.
 
+**The resolver is fed normalized strings, through one extractor.** `resolveEffort` takes
+`values: readonly string[]` and ranks each entry, but Claude and Codex declare
+`supportedReasoningEfforts: Array<{ reasoningEffort: string }>` (`endpoints/claude-models.ts:32`,
+built at `:51`; Codex's `ReasoningEffortOption` adds a `description`). Handing those arrays to the
+resolver makes every `RANKS.get(...)` undefined, `ranked` empty — and, with the `values[0]`
+fallback now removed, **`set_reasoning_effort` would refuse every effort on two providers**. A
+silent wrong answer would have become a loud outage. `service.ts:428` already accepts both shapes
+(`candidate.reasoningEffort === effort || candidate === effort`); that normalization is hoisted
+into one extractor used by the resolver and by `options()`.
+
+**The rank table is a closed vocabulary over an open provider enum.** Codex's `ReasoningEffort` is
+`string`, so a provider-side addition (`minimal`, say) is outside `RANKS`. With other values
+present it rounds; with none recognised it refuses. Refusing is correct — QiYan must not rank a
+level it has never heard of — but the asymmetry is deliberate and stated rather than discovered.
+
+**Values already in `session_controls` must not break the first turn after deploy.** A Cursor
+session with pending `effort = 'medium'` on `kimi-k3`, written by the current binary, survives the
+upgrade. The new catalogue-based `selection()` would refuse it, and because Cursor is
+`settingsPersistNatively: false` (`provider-registry.ts:129`), `consumeSettingsIfNative` never
+clears it (`service.ts:438-439`) — so **every turn fails until someone sets the effort again**.
+That is this design's own failure mode arriving through the upgrade instead of through a tool.
+Resolved by a migration that re-resolves existing `effort` rows against the catalogue; where the
+catalogue is unreachable at migration time, `selection()` carries one release of tolerance
+(declared value first, else resolve the ladder) and that tolerance is removed in the release
+after.
+
 Cursor rows still carry `supportedReasoningEfforts` (the ladder, for the legacy validator at
 `service.ts:428`) alongside `parameters` (declared). Two vocabularies on one row is a real cost;
 it buys the legacy tool's unchanged behaviour. `get_options` reports the declared values only.
@@ -170,7 +196,8 @@ the recovery path would rebuild a notice naming nothing while the live path name
 Revision 2 claimed a shared builder made that impossible "by construction"; a shared function over
 different inputs is not a shared outcome. So:
 
-1. `set_option` checkpoints `{ dropped }` into the operation receipt **before** writing;
+1. the operation checkpoints `{ dropped, resolved }` into its receipt **before** writing — ONE
+   checkpoint, because the notice names both what it resolved to and what it dropped;
 2. the write — column update and JSON update — happens in **one `inTransaction`**
    (`session-control-store.ts:2` already imports it);
 3. the notice builder takes `operation.receipt.dropped`, so the live and recovered notices are
@@ -183,6 +210,19 @@ A crash between them leaves `settings.model === args.model` true, so the proof a
 the operation proven while a stale `effort` is still recorded and ships on the next turn —
 "accepted, then the turn fails", reintroduced through the recovery path.
 
+**The legacy effort tool's proof must read the receipt, not its arguments.** `:6247` proves
+`settings.effort === args.effort`, where `args` is the UNRESOLVED canonical word. Once
+`set_reasoning_effort('medium')` on `kimi-k3` stores `low`, that comparison is false and the
+branch calls `failRecoveredNoEffect` (`:6256`) — **a false claim of no effect about a setting
+that committed and that the next turn will run at.** That is the same class of false proof this
+codebase refuses elsewhere (`provider-registry.ts:148-157`). The proof becomes
+`settings.effort === (operation.receipt.resolved ?? args.effort)`, and the fallback is not
+cosmetic: an operation written by the current binary and recovered by the new one has no
+`resolved` in its receipt and a canonical value in the store. `currentRecoveryProtocol`
+(`storage/operation-store.ts:8`) is the existing hook if the fallback is judged insufficient.
+`set_session_model` is unaffected (a model is never resolved) and `set_option` is unaffected (it
+stores what it validated).
+
 **Inherited, not fixed:** the proof reads the *pending* store, which `consumeSettingsIfNative`
 nulls after a turn (`service.ts:438-439`), so a crash spanning a turn makes a committed and
 applied setting read as `failRecoveredNoEffect`. Pre-existing for `set_session_model`; named here
@@ -194,18 +234,41 @@ The panel cannot call `options()`: its snapshot is synchronous, and `observeCurr
 every caller are synchronous and DB-only. They know *settings*, never *declared values*. So a
 cached projection needs a writer, and it must be named rather than assumed:
 
-**`refreshSessionOptions(endpoint, thread, mapping)`** — async, fetches the catalogue, writes
-`settable` / `values` into the dashboard facts. Called at exactly three points: endpoint ready,
-session resume, and after a successful `set_option`/`set_session_model`. Not on render, not per
-turn.
+**`refreshSessionOptions(endpoint)`** — async, fetches the catalogue ONCE PER ENDPOINT, and
+writes the projection for that endpoint's sessions. Two call sites, not three: the
+`resumeManagedSessions` loop (`production-app.ts:6657-6700`, beside `observeResume` at `:6696`),
+which is also what "endpoint ready" reaches (`:6618` delegates to it, as does `:4224`); and after
+a successful set.
+
+Two constraints that are not optional:
+
+- **It must not extend startup recovery.** That loop is startup recovery, and `listModels` is an
+  uncached paginated `pool.request` (`service.ts:600-609`). Per-session fetching would mean N
+  catalogue fetches of one catalogue during startup. So: per endpoint, once, and through
+  `runBackground`, exactly as the loop already does for `resumeGoalDrivenClaudeWorker`
+  (`:6701-6702`). A slow or unreachable catalogue cannot delay or fail a resume.
+- **It must never be awaited in a setting tool's failure path.** Tool bodies run inside the
+  durable-operation wrapper: a throw reaches `tools.ts:224` and becomes
+  `operations.fail(..., true, ...)` → `OPERATION_UNCERTAIN` for a write that definitely
+  committed. A catalogue refresh is a display concern. It is best-effort and backgrounded after
+  the notice, the way `renderDashboardSafely()` already is (`:5076`, `:5090`).
 
 **Before it has ever run**, a session reports its options as unknown, and the panel shows the
 option rows it already has values for and nothing else. "Unknown" is a state the panel displays,
 not an empty list pretending the model has no options.
 
-- `AutoSessionInfoSchema` gains optional `options`, carrying `{ requested, applied, settable,
-  values }` per option. `model` and `reasoning_effort` stay — same values, three readers plus a
-  hand-duplicated client interface.
+- **The projection needs its own storage, which revision 3 named a writer for but not a home.**
+  `session_dashboard_facts` has fixed columns (`migrations.ts:202-203`), `StoredSessionFacts` is
+  a fixed shape (`session-dashboard-store.ts:25`, `:343-370`), and every write goes through
+  `observeCurrentSettings`'s per-field merge under a monotonic sequence guard (`:232-256`). The
+  projection gets its own column, its own default in the no-row branch (`:346-352`), and does
+  **not** participate in that sequence guard: it is catalogue data, not an observation, and
+  ordering it against observations would be a category error.
+- `AutoSessionInfoSchema` gains optional `options`, carrying `{ requested, applied, settable }`
+  per option — **`values` is deliberately excluded**. `session-status.json` is rendered on every
+  dirty render and read by the assistant; writing every declared value of every option of every
+  session into it is bloat for a list only `get_options` needs. `model` and `reasoning_effort`
+  stay — same values, three readers plus a hand-duplicated client interface.
 - `WebSessionSummary` gains `options`. `assistantSessionSummary()` (`:5272-5283`) is pending-first
   while worker rows are current-only; the new field follows worker semantics in both, and that
   divergence is recorded as pre-existing and unfixed.
@@ -247,8 +310,14 @@ returns early for it.
   catalogue — a rename would silently make every option unsettable.
 - **The sequence that broke revision 2**: `set_option('effort','extra-high')` on a model declaring
   it, then a real turn, asserting the turn RUNS. This test exists because that exact path failed.
-- **Legacy unchanged**: `set_reasoning_effort('medium')` on `kimi-k3` still resolves to `low`, and
-  its notice says `low`.
+- **Legacy unchanged**: `set_reasoning_effort('medium')` on `kimi-k3` still resolves to `low`, its
+  notice says `low`, and **its recovery proof passes** — the case revision 3 turned into a false
+  "no effect".
+- **Resolution is identity on Claude and Codex**, driven through their real
+  `supportedReasoningEfforts` object shape, because feeding that shape to the resolver unnormalized
+  would refuse every effort on both providers.
+- **Upgrade**: a `session_controls` row holding a canonical value written before the change must
+  not fail the first turn after it.
 - **Invalidation**: a model change drops a stale option, the notice names it, and the notice
   REBUILT BY RECOVERY names it too — the case a shared builder alone would not catch.
 - **Atomicity**: a crash between the model write and the drop must not let the proof declare
@@ -272,5 +341,12 @@ Each revision put a distinction where the code could not see it:
    recovery cannot reconstruct it. Fixed by checkpointing `dropped` into the receipt before the
    write, and making that write one transaction.
 
-The common shape: **a rule is only enforceable where the information it needs survives.** Worth
-checking against the next design before it is written rather than after.
+4. **Revision 3 — a resolved value under an unresolved proof.** Changing what the legacy tool
+   stores broke the branch that reads it, turning a committed setting into a false "no effect".
+   Fixed by proving against the receipt.
+5. **Revision 3 — a resolver fed two different shapes.** Claude and Codex declare efforts as
+   objects; the resolver ranks strings. Fixed by one extractor.
+
+The common shape: **a rule is only enforceable where the information it needs survives** — and its
+corollary, **changing what is stored breaks whatever reads it.** Worth checking against the next
+design before it is written rather than after.
