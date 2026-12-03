@@ -48,6 +48,43 @@ async function digestFile(path) {
 // src/plugins/manifest.ts
 var PLUGIN_PROTOCOL_VERSION = 1;
 
+// src/cursor-host/effort.ts
+var CANONICAL_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+var EFFORT_PARAMETER_IDS = /* @__PURE__ */ new Set(["effort", "reasoning", "reasoning_effort"]);
+var RANKS = /* @__PURE__ */ new Map([
+  ["none", 0],
+  ["low", 1],
+  ["medium", 2],
+  ["high", 3],
+  ["xhigh", 4],
+  ["extra-high", 4],
+  ["max", 5]
+]);
+function isCanonicalEffort(value) {
+  return CANONICAL_EFFORTS.includes(value);
+}
+function effortParameter(parameters) {
+  if (!Array.isArray(parameters)) return void 0;
+  for (const raw of parameters) {
+    const id = typeof raw?.id === "string" ? raw.id : void 0;
+    if (id === void 0 || !EFFORT_PARAMETER_IDS.has(id)) continue;
+    const values = Array.isArray(raw.values) ? raw.values.flatMap((entry) => typeof entry?.value === "string" && entry.value.length > 0 ? [entry.value] : []) : [];
+    if (values.length === 0) return void 0;
+    return { id, values };
+  }
+  return void 0;
+}
+function resolveEffort(parameter, requested) {
+  const wanted = RANKS.get(requested);
+  const ranked = parameter.values.flatMap((value) => {
+    const rank = RANKS.get(value);
+    return rank === void 0 ? [] : [{ value, rank }];
+  }).sort((left, right) => left.rank - right.rank);
+  if (ranked.length === 0) return parameter.values[0];
+  const atOrBelow = ranked.filter((entry) => entry.rank <= wanted);
+  return (atOrBelow.at(-1) ?? ranked[0]).value;
+}
+
 // src/cursor-host/history.ts
 function turnStatus(status) {
   const value = status.toLowerCase();
@@ -193,6 +230,11 @@ var CursorSession = class {
   }
   get agentId() {
     return this.agent?.agentId;
+  }
+  // The model this session was opened on. A turn that sets an effort without naming a model
+  // applies it to this one, since an effort with no model to attach to cannot be resolved.
+  get model() {
+    return this.options.model;
   }
   // False when this uuid was already accepted, so a retry after an ambiguous transport failure
   // reports "already accepted" instead of queueing a second turn.
@@ -386,6 +428,7 @@ var LocalCursorHost = class {
   sessions = /* @__PURE__ */ new Map();
   unsubscribes = /* @__PURE__ */ new Map();
   listeners = /* @__PURE__ */ new Set();
+  models_;
   async open(request) {
     const existing = this.sessions.get(request.sessionId);
     if (existing) return existing.status();
@@ -432,12 +475,54 @@ var LocalCursorHost = class {
   // sit in configuration until a real turn refused it -- and refused it at a layer that reported
   // the failure as something else entirely.
   async models() {
+    const items = await this.catalogue();
+    return items.map((item) => {
+      const parameter = effortParameter(item.parameters);
+      return {
+        id: item.id,
+        ...item.displayName === void 0 ? {} : { displayName: item.displayName },
+        // Every canonical level is offered for a model that HAS an effort dial, because every
+        // one of them resolves to a real value on that model. Advertising only exact matches
+        // would make `medium` unsettable on a model that jumps low -> high, which is the case
+        // this mapping exists to handle. A model with no dial advertises none, so the tool layer
+        // refuses by name instead of accepting a setting with nowhere to go.
+        supportedReasoningEfforts: parameter === void 0 ? [] : CANONICAL_EFFORTS.map((reasoningEffort) => ({ reasoningEffort }))
+      };
+    });
+  }
+  // The catalogue, fetched once per host. It names which parameter carries effort on each model
+  // and what that model's levels are, so a send can resolve the owner's level without a round
+  // trip. Cached because it changes when the account's plan does, not during a turn.
+  async catalogue() {
+    if (this.models_) return this.models_;
     const list = this.sdk.Cursor?.models?.list;
     if (!list) {
       throw new AppError("UNSUPPORTED_CAPABILITY", "this @cursor/sdk exposes no model catalogue");
     }
     const items = await list.call(this.sdk.Cursor.models);
-    return items.flatMap((item) => typeof item.id === "string" && item.id.length > 0 ? [{ id: item.id, ...typeof item.displayName === "string" ? { displayName: item.displayName } : {} }] : []);
+    this.models_ = items.flatMap((item) => typeof item.id === "string" && item.id.length > 0 ? [{
+      id: item.id,
+      ...typeof item.displayName === "string" ? { displayName: item.displayName } : {},
+      parameters: item.parameters
+    }] : []);
+    return this.models_;
+  }
+  // The model this turn runs on, as the SDK wants it: an id plus the parameters that carry the
+  // owner's reasoning effort ON THAT MODEL. A plain string is NOT accepted by the SDK -- it
+  // reads `.id` off this value and throws `Cannot use this model: undefined` otherwise.
+  async selection(model, effort, sessionModel) {
+    if (model === void 0 && effort === void 0) return void 0;
+    const id = model ?? sessionModel;
+    if (effort === void 0) return { id };
+    if (!isCanonicalEffort(effort)) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", `unknown reasoning effort: ${effort}`);
+    }
+    const entry = (await this.catalogue()).find((candidate) => candidate.id === id);
+    const parameter = entry === void 0 ? void 0 : effortParameter(entry.parameters);
+    if (parameter === void 0) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
+    }
+    return { id, params: [{ id: parameter.id, value: resolveEffort(parameter, effort) }] };
   }
   // The agents the SDK's own local store holds for a workspace. This answers "what Cursor
   // sessions exist here", which is what adoption needs; it does NOT answer "which agent did
@@ -489,7 +574,12 @@ var LocalCursorHost = class {
     await call.call(this.sdk.Agent, agentId, ...cwd === void 0 ? [] : [{ cwd }]);
   }
   async send(sessionId, uuid, text, options) {
-    return await this.require(sessionId).send(uuid, text, options ?? {});
+    const session = this.require(sessionId);
+    const model = await this.selection(options?.model, options?.effort, session.model);
+    return await session.send(uuid, text, {
+      ...options?.images ? { images: options.images } : {},
+      ...model === void 0 ? {} : { model }
+    });
   }
   async steer(sessionId, text) {
     return await this.require(sessionId).steer(text);

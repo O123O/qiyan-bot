@@ -59,6 +59,11 @@ export interface CursorRun {
   wait(): Promise<CursorRunResult>;
 }
 
+export interface CursorModelSelection {
+  readonly id: string;
+  readonly params?: ReadonlyArray<{ id: string; value: string }>;
+}
+
 export interface CursorAgent {
   // `agentId`, NOT `id`. Declared as `readonly agentId: string` on the SDK's own `SDKAgent`
   // (`@cursor/sdk/dist/esm/agent.d.ts:9`). This interface said `id`, so every read was
@@ -71,7 +76,11 @@ export interface CursorAgent {
   // and the options carry a model that applies to this turn and is kept afterwards.
   send(
     input: string | { text: string; images?: ReadonlyArray<Record<string, unknown>> },
-    options?: { model?: string },
+    // `model` is a ModelSelection OBJECT, not a string. A string throws
+    // `ConfigurationError: Cannot use this model: undefined` at the first real send -- the SDK
+    // reads `.id` off it. `params` is how a reasoning effort is carried, since Cursor has no
+    // separate effort setting.
+    options?: { model?: CursorModelSelection },
   ): Promise<CursorRun>;
   // The CLI's `/summarize`: compacts the conversation now to free context. Compaction also
   // happens AUTOMATICALLY, and both report through the same `summary` stream message — so
@@ -136,6 +145,8 @@ export interface CursorSdk {
   // The account's real model catalogue. The SDK says so itself when a bad id is sent: "Use
   // Cursor.models.list() to discover valid selections." Present on builds that have it.
   readonly Cursor?: {
-    readonly models?: { list(): Promise<ReadonlyArray<{ id?: unknown; displayName?: unknown }>> };
+    readonly models?: {
+      list(): Promise<ReadonlyArray<{ id?: unknown; displayName?: unknown; parameters?: unknown }>>;
+    };
   };
 }

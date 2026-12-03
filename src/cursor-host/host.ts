@@ -1,10 +1,10 @@
 import { AppError } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
-import type { CursorSdk } from "./sdk.ts";
+import type { CursorModelSelection, CursorSdk } from "./sdk.ts";
+import { CANONICAL_EFFORTS, effortParameter, isCanonicalEffort, resolveEffort } from "./effort.ts";
 import { readAgentHistory, type CursorHistoryTurn, type LocalAgentStoreLike } from "./history.ts";
 import {
-  CursorSession, type CursorSessionEvent, type CursorSessionStatus, type CursorSendOptions,
-  type CursorSteerResult,
+  CursorSession, type CursorSessionEvent, type CursorSessionStatus, type CursorSteerResult,
 } from "./session.ts";
 
 export interface OpenCursorSessionRequest {
@@ -30,6 +30,27 @@ export interface CursorAgentSummary {
   readonly archived: boolean;
 }
 
+// What a caller asks for on a turn. `model` and `effort` are the owner's words; turning them
+// into the SDK's `ModelSelection` is this host's job, because the catalogue that says how lives
+// here.
+export interface CursorSendRequest {
+  readonly images?: ReadonlyArray<Record<string, unknown>>;
+  readonly model?: string;
+  readonly effort?: string;
+}
+
+export interface CursorModelView {
+  readonly id: string;
+  readonly displayName?: string;
+  readonly supportedReasoningEfforts: ReadonlyArray<{ reasoningEffort: string }>;
+}
+
+interface CursorCatalogueEntry {
+  readonly id: string;
+  readonly displayName?: string;
+  readonly parameters?: unknown;
+}
+
 export interface CursorHostOptions {
   readonly apiKey: string;
   // Opens the SDK's local agent store for a workspace. Injected so this host can be driven by a
@@ -45,6 +66,7 @@ export class LocalCursorHost {
   private readonly sessions = new Map<string, CursorSession>();
   private readonly unsubscribes = new Map<string, () => void>();
   private readonly listeners = new Set<(event: CursorSessionEvent) => void>();
+  private models_: CursorCatalogueEntry[] | undefined;
 
   constructor(private readonly sdk: CursorSdk, private readonly options: CursorHostOptions) {}
 
@@ -98,15 +120,62 @@ export class LocalCursorHost {
   // configured model as if it were the whole catalogue is what let an invented id ("composer-1")
   // sit in configuration until a real turn refused it -- and refused it at a layer that reported
   // the failure as something else entirely.
-  async models(): Promise<Array<{ id: string; displayName?: string }>> {
+  async models(): Promise<CursorModelView[]> {
+    const items = await this.catalogue();
+    return items.map((item) => {
+      const parameter = effortParameter(item.parameters);
+      return {
+        id: item.id,
+        ...(item.displayName === undefined ? {} : { displayName: item.displayName }),
+        // Every canonical level is offered for a model that HAS an effort dial, because every
+        // one of them resolves to a real value on that model. Advertising only exact matches
+        // would make `medium` unsettable on a model that jumps low -> high, which is the case
+        // this mapping exists to handle. A model with no dial advertises none, so the tool layer
+        // refuses by name instead of accepting a setting with nowhere to go.
+        supportedReasoningEfforts: parameter === undefined
+          ? []
+          : CANONICAL_EFFORTS.map((reasoningEffort) => ({ reasoningEffort })),
+      };
+    });
+  }
+
+  // The catalogue, fetched once per host. It names which parameter carries effort on each model
+  // and what that model's levels are, so a send can resolve the owner's level without a round
+  // trip. Cached because it changes when the account's plan does, not during a turn.
+  private async catalogue(): Promise<CursorCatalogueEntry[]> {
+    if (this.models_) return this.models_;
     const list = this.sdk.Cursor?.models?.list;
     if (!list) {
       throw new AppError("UNSUPPORTED_CAPABILITY", "this @cursor/sdk exposes no model catalogue");
     }
     const items = await list.call(this.sdk.Cursor!.models);
-    return items.flatMap((item) => (typeof item.id === "string" && item.id.length > 0
-      ? [{ id: item.id, ...(typeof item.displayName === "string" ? { displayName: item.displayName } : {}) }]
+    this.models_ = items.flatMap((item) => (typeof item.id === "string" && item.id.length > 0
+      ? [{
+        id: item.id,
+        ...(typeof item.displayName === "string" ? { displayName: item.displayName } : {}),
+        parameters: item.parameters,
+      }]
       : []));
+    return this.models_;
+  }
+
+  // The model this turn runs on, as the SDK wants it: an id plus the parameters that carry the
+  // owner's reasoning effort ON THAT MODEL. A plain string is NOT accepted by the SDK -- it
+  // reads `.id` off this value and throws `Cannot use this model: undefined` otherwise.
+  private async selection(model: string | undefined, effort: string | undefined, sessionModel: string):
+  Promise<CursorModelSelection | undefined> {
+    if (model === undefined && effort === undefined) return undefined;
+    const id = model ?? sessionModel;
+    if (effort === undefined) return { id };
+    if (!isCanonicalEffort(effort)) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", `unknown reasoning effort: ${effort}`);
+    }
+    const entry = (await this.catalogue()).find((candidate) => candidate.id === id);
+    const parameter = entry === undefined ? undefined : effortParameter(entry.parameters);
+    if (parameter === undefined) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
+    }
+    return { id, params: [{ id: parameter.id, value: resolveEffort(parameter, effort) }] };
   }
 
   // The agents the SDK's own local store holds for a workspace. This answers "what Cursor
@@ -159,8 +228,13 @@ export class LocalCursorHost {
     await call.call(this.sdk.Agent, agentId, ...(cwd === undefined ? [] : [{ cwd }]));
   }
 
-  async send(sessionId: string, uuid: string, text: string, options?: CursorSendOptions): Promise<boolean> {
-    return await this.require(sessionId).send(uuid, text, options ?? {});
+  async send(sessionId: string, uuid: string, text: string, options?: CursorSendRequest): Promise<boolean> {
+    const session = this.require(sessionId);
+    const model = await this.selection(options?.model, options?.effort, session.model);
+    return await session.send(uuid, text, {
+      ...(options?.images ? { images: options.images } : {}),
+      ...(model === undefined ? {} : { model }),
+    });
   }
 
   async steer(sessionId: string, text: string): Promise<CursorSteerResult> {

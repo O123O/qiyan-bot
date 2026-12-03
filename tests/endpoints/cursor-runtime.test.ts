@@ -333,21 +333,26 @@ test("requests before the endpoint is ready are refused", async () => {
 // `send({ model })` is a documented SDK option and the agent keeps the new selection, so a
 // per-turn model is APPLIED rather than refused. The previous version refused it, which was a
 // limitation of this file and not of Cursor.
-test("a per-turn model is applied, and a separate reasoning effort is refused", async () => {
+test("a per-turn model and a reasoning effort both reach the host", async () => {
   const { endpoint, plugin } = await runtime();
   const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
 
   await endpoint.request("turn/start", {
     threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }], model: "composer-2",
   });
-  const sent = plugin.calls.find((call) => call.method === "send")!;
-  assert.deepEqual(sent.params[3], { model: "composer-2" });
+  assert.deepEqual(plugin.calls.find((call) => call.method === "send")!.params[3], { model: "composer-2" });
 
-  // Effort has nowhere to go: Cursor encodes it inside the model id.
-  await assert.rejects(() => endpoint.request("turn/start", {
+  plugin.finish(sessionIdOf(plugin), "t1");
+
+  // Effort used to be refused here, on the strength of one spelling of it in a model id. It is
+  // settable through `ModelSelection.params`, and WHICH parameter carries it differs per model,
+  // so the runtime forwards the owner's word and the host resolves it against the catalogue.
+  await endpoint.request("turn/start", {
     threadId: started.thread.id, clientUserMessageId: "t2", input: [{ text: "b" }], effort: "high",
-  }), (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY");
+  });
+  assert.deepEqual(plugin.calls.filter((call) => call.method === "send").at(-1)!.params[3], { effort: "high" });
 });
+
 
 // Found by the deployment test on the other transport, and this runtime had the same defect:
 // `thread/start` always carries a creation nonce and `requireFreshThread` rejects a thread that

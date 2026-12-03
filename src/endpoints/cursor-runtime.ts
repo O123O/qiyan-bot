@@ -243,13 +243,11 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
     const turnId = requireString(params.clientUserMessageId, "clientUserMessageId");
-    // A reasoning effort is not a separate setting for this provider: Cursor encodes it inside
-    // the model id (`grok-4.7[reasoning_effort=xhigh]`), so accepting one would mean claiming to
-    // have applied something with nowhere to go.
-    if (params.effort !== undefined && params.effort !== null) {
-      throw new AppError("UNSUPPORTED_CAPABILITY",
-        "a cursor endpoint has no separate reasoning effort; it is part of the model id");
-    }
+    // A reasoning effort IS settable here, which this file refused for a while on the strength
+    // of one spelling (`grok-4.7[reasoning_effort=xhigh]`). `ModelSelection.params` is the real
+    // route, and the catalogue declares which parameter carries effort on each model. The
+    // resolution is the host's job, because the catalogue lives there.
+    const effort = typeof params.effort === "string" ? params.effort : undefined;
     // The model IS settable per turn — `send({ model })` is a documented SDK option and the
     // agent keeps the new selection afterwards. The previous version refused it, which was a
     // limitation of this file rather than of Cursor.
@@ -271,7 +269,11 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     try {
       const accepted = await this.pluginRequest<boolean>("send", [
         state.sessionId, turnId, input.text,
-        { ...(input.images.length > 0 ? { images: input.images } : {}), ...(model === undefined ? {} : { model }) },
+        {
+          ...(input.images.length > 0 ? { images: input.images } : {}),
+          ...(model === undefined ? {} : { model }),
+          ...(effort === undefined ? {} : { effort }),
+        },
       ]);
       if (!accepted) {
         // The plugin already holds this uuid: a retry of a send that was accepted before an

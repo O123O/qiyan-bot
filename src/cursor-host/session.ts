@@ -1,5 +1,5 @@
 import { AppError } from "../core/errors.ts";
-import type { CursorAgent, CursorRun, CursorSdk, CursorStreamEvent } from "./sdk.ts";
+import type { CursorAgent, CursorModelSelection, CursorRun, CursorSdk, CursorStreamEvent } from "./sdk.ts";
 
 // One Cursor session: an `Agent` plus whichever run is live on it.
 //
@@ -36,7 +36,9 @@ export interface CursorSteerResult {
 
 export interface CursorSendOptions {
   readonly images?: ReadonlyArray<Record<string, unknown>>;
-  readonly model?: string;
+  // The model to use for this turn, already resolved: the id plus whatever parameters carry the
+  // reasoning effort on THAT model. Built by the host, which holds the catalogue.
+  readonly model?: CursorModelSelection;
 }
 
 export interface CursorSessionOptions {
@@ -105,6 +107,10 @@ export class CursorSession {
   }
 
   get agentId(): string | undefined { return this.agent?.agentId; }
+
+  // The model this session was opened on. A turn that sets an effort without naming a model
+  // applies it to this one, since an effort with no model to attach to cannot be resolved.
+  get model(): string { return this.options.model; }
 
   // False when this uuid was already accepted, so a retry after an ambiguous transport failure
   // reports "already accepted" instead of queueing a second turn.

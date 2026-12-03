@@ -147,8 +147,12 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // afterwards. An earlier reading had it fixed at agent creation, which was a limitation of
     // QiYan's first implementation rather than of the SDK.
     settingsSettablePerSession: true,
-    // Cursor has no separate reasoning effort; it is part of the model id.
-    supportsReasoningEffort: false,
+    // Settable, through `ModelSelection.params`. Each model declares its own effort parameter --
+    // a different ID (`effort`, `reasoning`, `reasoning_effort`), a different set of levels, and
+    // a different name for the top one -- so QiYan's ladder is resolved per model rather than
+    // passed through. Models with no effort parameter at all (the Gemini 3.x line, composer-2)
+    // advertise none, and the tool layer refuses on those by name.
+    supportsReasoningEffort: true,
     // The SDK has nowhere to persist a creation source on an agent, so `thread/list` cannot
     // answer "which thread did operation X create". It DOES list the agents this machine holds,
     // which is what adoption needs -- the two are different claims, and only the second is
