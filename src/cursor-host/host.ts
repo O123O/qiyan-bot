@@ -1,0 +1,124 @@
+import { AppError } from "../core/errors.ts";
+import type { QuiesceReport } from "../claude-host/protocol.ts";
+import type { CursorSdk } from "./sdk.ts";
+import { readAgentHistory, type CursorHistoryTurn, type LocalAgentStoreLike } from "./history.ts";
+import { CursorSession, type CursorSessionEvent, type CursorSessionStatus , type CursorSendOptions } from "./session.ts";
+
+export interface OpenCursorSessionRequest {
+  sessionId: string;
+  cwd: string;
+  model: string;
+  // Present for a resume: Cursor's own agent id, which QiYan stores so a restart reopens the
+  // conversation rather than starting a second one beside it.
+  agentId?: string;
+}
+
+export interface CursorHostOptions {
+  readonly apiKey: string;
+  // Opens the SDK's local agent store for a workspace. Injected so this host can be driven by a
+  // stand-in, and so the store is opened per read rather than held open for the process's life.
+  readonly openStore?: (workspaceRef: string) => Promise<LocalAgentStoreLike>;
+  readonly mcpServers?: Record<string, unknown>;
+  readonly now?: () => number;
+}
+
+// The host for Cursor sessions, mirroring LocalClaudeHost. It is the thing a plugin process
+// serves, so core reaches it through the plugin protocol and never imports it.
+export class LocalCursorHost {
+  private readonly sessions = new Map<string, CursorSession>();
+  private readonly unsubscribes = new Map<string, () => void>();
+  private readonly listeners = new Set<(event: CursorSessionEvent) => void>();
+
+  constructor(private readonly sdk: CursorSdk, private readonly options: CursorHostOptions) {}
+
+  async open(request: OpenCursorSessionRequest): Promise<CursorSessionStatus> {
+    const existing = this.sessions.get(request.sessionId);
+    if (existing) return existing.status();
+    const session = new CursorSession(this.sdk, {
+      sessionId: request.sessionId,
+      cwd: request.cwd,
+      model: request.model,
+      apiKey: this.options.apiKey,
+      ...(this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {}),
+      ...(request.agentId === undefined ? {} : { agentId: request.agentId }),
+      ...(this.options.now ? { now: this.options.now } : {}),
+    });
+    this.sessions.set(request.sessionId, session);
+    this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
+      for (const listener of this.listeners) listener(event);
+    }));
+    return await session.open();
+  }
+
+  async close(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    this.sessions.delete(sessionId);
+    // Closed and drained BEFORE the subscription is dropped: closing settles the in-flight turn
+    // as interrupted, and that terminal event is the only one a waiting caller will ever get.
+    await session.close();
+    this.unsubscribes.get(sessionId)?.();
+    this.unsubscribes.delete(sessionId);
+  }
+
+  // A thread's own conversation, read from the SDK's local store rather than from memory, so a
+  // worker's past survives this process. `openStore` is injected because the store is the SDK's
+  // and the host must stay drivable by a stand-in.
+  async history(agentId: string, cwd: string): Promise<CursorHistoryTurn[]> {
+    const open = this.options.openStore;
+    if (!open) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
+    }
+    const store = await open(cwd);
+    try {
+      return await readAgentHistory(store, agentId);
+    } finally {
+      await store.dispose?.().catch(() => undefined);
+    }
+  }
+
+  async send(sessionId: string, uuid: string, text: string, options?: CursorSendOptions): Promise<boolean> {
+    return await this.require(sessionId).send(uuid, text, options ?? {});
+  }
+
+  async steer(sessionId: string, text: string): Promise<"delivered" | "resend"> {
+    return await this.require(sessionId).steer(text);
+  }
+
+  async interrupt(sessionId: string): Promise<void> { await this.require(sessionId).interrupt(); }
+
+  async compact(sessionId: string): Promise<void> { await this.require(sessionId).compact(); }
+
+  async status(sessionId: string): Promise<CursorSessionStatus> { return this.require(sessionId).status(); }
+
+  async agentId(sessionId: string): Promise<string | undefined> { return this.require(sessionId).agentId; }
+
+  subscribe(listener: (event: CursorSessionEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  // The same reading the Claude host gives, in the same shape, so one drain contract serves both
+  // providers and neither one's quirks leak into it.
+  async quiesce(): Promise<QuiesceReport> {
+    const sessions = [...this.sessions.values()].map((session) => session.status());
+    const working = sessions.find((session) => session.inFlightTurns.length > 0);
+    if (working) return { empty: false, sessions, reason: "turn_in_flight" };
+    // Checked as well as turns. A task is believed to live inside its parent run, so this should
+    // never be the deciding reason — but a swap must not depend on that belief being right, and
+    // reporting it costs nothing if it is.
+    const busy = sessions.find((session) => session.backgroundTasks.length > 0);
+    if (busy) return { empty: false, sessions, reason: "background_tasks" };
+    return { empty: true, sessions };
+  }
+
+  async shutdown(): Promise<void> {
+    for (const sessionId of [...this.sessions.keys()]) await this.close(sessionId);
+  }
+
+  private require(sessionId: string): CursorSession {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new AppError("UNKNOWN_SESSION", `cursor session is not loaded: ${sessionId}`);
+    return session;
+  }
+}

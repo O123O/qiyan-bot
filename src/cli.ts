@@ -1,13 +1,14 @@
 import { z } from "zod";
 import { AppError, StartupPhaseError, type ErrorCode } from "./core/errors.ts";
 
-export type CliHelpTopic = "root" | "assistant-login" | "weixin-login" | "config-check" | "service" | "web-ui";
+export type CliHelpTopic = "root" | "assistant-login" | "cursor-login" | "weixin-login" | "config-check" | "service" | "web-ui";
 export type ServiceAction = "install" | "start" | "stop" | "restart" | "status" | "logs" | "uninstall";
 export type WebUiAction = "start" | "stop" | "status" | "rotate-token";
 
 export type CliCommand =
   | { command: "run"; assistantWorkdir?: string; qiyanHome?: string }
   | { command: "assistant-login"; qiyanHome?: string }
+  | { command: "cursor-login"; qiyanHome?: string }
   | { command: "weixin-login"; qiyanHome?: string }
   | { command: "config-check"; qiyanHome?: string }
   | { command: "service"; action: ServiceAction; qiyanHome?: string }
@@ -27,7 +28,7 @@ export function parseCliArgs(argv: readonly string[]): CliCommand {
   }
   if (argv[0] === "service") return parseServiceArgs(argv.slice(1));
   if (argv[0] === "web-ui") return parseWebUiArgs(argv.slice(1));
-  if (argv[0] === "assistant-login" || argv[0] === "weixin-login" || argv[0] === "config-check") {
+  if (argv[0] === "assistant-login" || argv[0] === "cursor-login" || argv[0] === "weixin-login" || argv[0] === "config-check") {
     const command = argv[0];
     if (argv[1] === "--help" || argv[1] === "-h") {
       if (argv.length !== 2) throw new AppError("CONFIGURATION_ERROR", "unknown argument");
@@ -54,7 +55,7 @@ export function formatCliHelp(topic: CliHelpTopic): string {
   if (topic !== "root") {
     return `QiYan ${topic}\n\nUsage:\n  qiyan-bot ${topic} [--home <path>]\n\nOptions:\n  -h, --help     Show help\n  --home <path>  QiYan home directory\n`;
   }
-  return `QiYan personal assistant bot\n\nUsage:\n  qiyan-bot [--home <path>] [--workdir <path>]\n  qiyan-bot assistant-login [--home <path>]\n  qiyan-bot weixin-login [--home <path>]\n  qiyan-bot config-check [--home <path>]\n  qiyan-bot service <action>\n  qiyan-bot web-ui start [--host <host>] [--port <port>]\n  qiyan-bot web-ui <stop|status|rotate-token>\n  qiyan-bot --update\n  qiyan-bot --version\n\nRunning without a command starts the long-lived bot in the foreground.\n\nOptions:\n  -h, --help       Show help\n  --home <path>    QiYan home directory\n  --workdir <path> Assistant working directory (run only)\n  --update         Install the latest GitHub Release\n  --version        Print version\n\nRequires Node.js 24 or newer.\n`;
+  return `QiYan personal assistant bot\n\nUsage:\n  qiyan-bot [--home <path>] [--workdir <path>]\n  qiyan-bot assistant-login [--home <path>]\n  qiyan-bot cursor-login [--home <path>]\n  qiyan-bot weixin-login [--home <path>]\n  qiyan-bot config-check [--home <path>]\n  qiyan-bot service <action>\n  qiyan-bot web-ui start [--host <host>] [--port <port>]\n  qiyan-bot web-ui <stop|status|rotate-token>\n  qiyan-bot --update\n  qiyan-bot --version\n\nRunning without a command starts the long-lived bot in the foreground.\n\nOptions:\n  -h, --help       Show help\n  --home <path>    QiYan home directory\n  --workdir <path> Assistant working directory (run only)\n  --update         Install the latest GitHub Release\n  --version        Print version\n\nRequires Node.js 24 or newer.\n`;
 }
 
 const serviceActions = new Set<ServiceAction>(["install", "start", "stop", "restart", "status", "logs", "uninstall"]);

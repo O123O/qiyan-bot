@@ -1,0 +1,81 @@
+// The slice of `@cursor/sdk` this host uses, declared here rather than imported as types.
+//
+// The SDK is NOT bundled, for the same reason the Claude Agent SDK is not: it is resolved from
+// the machine's own installation at runtime. Declaring the surface we depend on means the host
+// compiles and is testable without it installed, and means the exact set of SDK behaviour QiYan
+// relies on is readable in one place instead of inferred from call sites.
+
+export interface CursorRunResult {
+  readonly status?: string;
+  readonly request_id?: string;
+  readonly usage?: Record<string, unknown>;
+}
+
+// Cursor's stream-json events, as observed from the headless CLI and the SDK: `system` (init,
+// carrying session_id/cwd/model), `thinking`, `assistant`, `tool_call`, `result`.
+export interface CursorStreamEvent {
+  readonly type: string;
+  readonly subtype?: string;
+  readonly session_id?: string;
+  readonly message?: Record<string, unknown>;
+  readonly [key: string]: unknown;
+}
+
+// The SDK's own shape: two bare strings, or an object for the queued case. Modelled exactly,
+// because a `!== "complete_delivered"` check against an OBJECT silently takes the wrong branch.
+export type SteerAckOutcome =
+  | "complete_delivered"
+  | "revert_to_followup"
+  | { outcome: "queued"; run?: unknown };
+
+export interface CursorRun {
+  readonly id: string;
+  stream(): AsyncIterable<CursorStreamEvent>;
+  // Local runs only. VERIFIED against the SDK's own definition of SteerAckOutcome, which states
+  // what the caller must do with each:
+  //
+  //   "complete_delivered"    drop it, the turn has it
+  //   "revert_to_followup"    SEND IT as an ordinary follow-up — the SDK did not take it
+  //   { outcome: "queued" }   drop it, the server queued it as a follow-up itself
+  //
+  // Ownership transfers on "complete_delivered" and "queued"; it stays with the caller on
+  // "revert_to_followup". So a re-send is required there, not merely permitted — an earlier
+  // reading of this as "the SDK will deliver it" would have dropped the owner's steer entirely.
+  // "confirm_steering" is documented as never observable here, because `steer` stays pending
+  // through it and settles on whichever terminal outcome follows.
+  steer(text: string): Promise<SteerAckOutcome>;
+  cancel(): Promise<void>;
+  wait(): Promise<CursorRunResult>;
+}
+
+export interface CursorAgent {
+  readonly id: string;
+  // Mirrors `SDKAgent.send(message, options?)`: the message carries text and optional images,
+  // and the options carry a model that applies to this turn and is kept afterwards.
+  send(
+    input: string | { text: string; images?: ReadonlyArray<Record<string, unknown>> },
+    options?: { model?: string },
+  ): Promise<CursorRun>;
+  // The CLI's `/summarize`: compacts the conversation now to free context. Compaction also
+  // happens AUTOMATICALLY, and both report through the same `summary` stream message — so
+  // observing it and triggering it are two separate jobs, not one.
+  summarize(): Promise<CursorRun>;
+}
+
+export interface CursorAgentFactory {
+  create(options: {
+    apiKey: string;
+    model: { id: string };
+    local: { cwd: string };
+    mcpServers?: Record<string, unknown>;
+  }): Promise<CursorAgent>;
+  resume(agentId: string, options?: { apiKey: string }): Promise<CursorAgent>;
+}
+
+export interface CursorSdk {
+  readonly Agent: CursorAgentFactory;
+  readonly version?: string;
+  // The SDK's published local store. Present on builds that have it; the host reports its
+  // absence by name rather than answering a history read with an empty conversation.
+  readonly openDefaultLocalAgentStore?: (options: { workspaceRef: string }) => Promise<unknown>;
+}

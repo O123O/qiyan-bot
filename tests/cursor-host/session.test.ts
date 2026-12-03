@@ -1,0 +1,369 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { AppError } from "../../src/core/errors.ts";
+import { LocalCursorHost } from "../../src/cursor-host/host.ts";
+import type { CursorAgent, CursorRun, CursorRunResult, CursorSdk, CursorStreamEvent, SteerAckOutcome } from "../../src/cursor-host/sdk.ts";
+import type { CursorSessionEvent } from "../../src/cursor-host/session.ts";
+
+class FakeRun implements CursorRun {
+  readonly id = "run-1";
+  readonly steers: string[] = [];
+  cancelled = false;
+  private events: CursorStreamEvent[] = [];
+  private finish: ((result: CursorRunResult) => void) | undefined;
+  private emit: (() => void) | undefined;
+  private ended = false;
+  private waiting: Promise<CursorRunResult>;
+
+  constructor(private readonly outcome: CursorRunResult = { status: "completed" }) {
+    this.waiting = new Promise<CursorRunResult>((resolve) => { this.finish = resolve; });
+  }
+
+  push(event: CursorStreamEvent): void {
+    // Queued, then handed to a waiting consumer — and the waiter is cleared as it is used. A
+    // resolver left in place resolves an already-settled promise on the next push, which
+    // silently drops every event after the first.
+    this.events.push(event);
+    const waiter = this.emit;
+    this.emit = undefined;
+    waiter?.();
+  }
+
+  settle(result: CursorRunResult = this.outcome): void {
+    this.ended = true;
+    const waiter = this.emit;
+    this.emit = undefined;
+    waiter?.();
+    this.finish?.(result);
+  }
+
+  async *stream(): AsyncIterable<CursorStreamEvent> {
+    for (;;) {
+      while (this.events.length > 0) {
+        const next = this.events.shift()!;
+        if (next.type === "__end") return;
+        yield next;
+      }
+      if (this.ended) return;
+      await new Promise<void>((resolve) => { this.emit = resolve; });
+    }
+  }
+
+  async steer(text: string): Promise<SteerAckOutcome> {
+    this.steers.push(text);
+    if (text.startsWith("late")) return "revert_to_followup";
+    if (text.startsWith("queue")) return { outcome: "queued" };
+    return "complete_delivered";
+  }
+
+  async cancel(): Promise<void> { this.cancelled = true; this.settle({ status: "cancelled" }); }
+  async wait(): Promise<CursorRunResult> { return await this.waiting; }
+}
+
+class FakeAgent implements CursorAgent {
+  readonly sent: string[] = [];
+  runs: FakeRun[] = [];
+  summarizeRuns: FakeRun[] = [];
+  constructor(readonly id: string) {}
+  async send(input: string | { text: string }): Promise<CursorRun> {
+    this.sent.push(typeof input === "string" ? input : input.text);
+    const run = new FakeRun();
+    this.runs.push(run);
+    return run;
+  }
+  // The manual half of compaction. The fake settles it immediately with a summary message, the
+  // way the real one reports a completed summarization.
+  async summarize(): Promise<CursorRun> {
+    const run = new FakeRun();
+    run.push({ type: "summary", status: "completed" });
+    run.settle({ status: "completed" });
+    this.summarizeRuns.push(run);
+    return run;
+  }
+}
+
+function sdk(): { sdk: CursorSdk; created: Array<Record<string, unknown>>; resumed: string[]; agents: FakeAgent[] } {
+  const created: Array<Record<string, unknown>> = [];
+  const resumed: string[] = [];
+  const agents: FakeAgent[] = [];
+  return {
+    created, resumed, agents,
+    sdk: {
+      Agent: {
+        async create(options) {
+          created.push(options as unknown as Record<string, unknown>);
+          const agent = new FakeAgent(`agent-${agents.length + 1}`);
+          agents.push(agent);
+          return agent;
+        },
+        async resume(agentId) {
+          resumed.push(agentId);
+          const agent = new FakeAgent(agentId);
+          agents.push(agent);
+          return agent;
+        },
+      },
+    },
+  };
+}
+
+function host(fake = sdk()): { host: LocalCursorHost; fake: ReturnType<typeof sdk>; events: CursorSessionEvent[] } {
+  const events: CursorSessionEvent[] = [];
+  const created = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  created.subscribe((event) => events.push(event));
+  return { host: created, fake, events };
+}
+
+test("opening a session creates a local agent with an explicit model and cwd", async () => {
+  const { host: cursor, fake } = host();
+
+  const status = await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-1" });
+
+  assert.equal(status.activity, "idle");
+  assert.deepEqual(fake.created[0], {
+    apiKey: "key-1",
+    model: { id: "composer-1" },
+    local: { cwd: "/work/repo" },
+  });
+});
+
+// A restart must continue the worker's own conversation, not start a second one beside it.
+test("opening with an agent id resumes rather than creating", async () => {
+  const { host: cursor, fake } = host();
+
+  await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-1", agentId: "agent-existing" });
+
+  assert.deepEqual(fake.resumed, ["agent-existing"]);
+  assert.equal(fake.created.length, 0);
+});
+
+// Inline per session, because the alternative is writing .cursor/mcp.json into the user's own
+// repository — which is not QiYan's file to create.
+test("scheduling tools are passed inline, never written into the user's repo", async () => {
+  const fake = sdk();
+  const cursor = new LocalCursorHost(fake.sdk, {
+    apiKey: "key-1",
+    mcpServers: { "qiyan-worker-scheduling": { type: "http", url: "http://127.0.0.1:1/mcp" } },
+  });
+
+  await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-1" });
+
+  assert.deepEqual((fake.created[0] as { mcpServers: unknown }).mcpServers, {
+    "qiyan-worker-scheduling": { type: "http", url: "http://127.0.0.1:1/mcp" },
+  });
+});
+
+test("a send is accepted once, and a retry of the same uuid is reported as already accepted", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+
+  assert.equal(await cursor.send("s1", "turn-1", "hello"), true);
+  assert.equal(await cursor.send("s1", "turn-1", "hello"), false, "no second turn is queued");
+
+  assert.deepEqual(fake.agents[0]?.sent, ["hello"]);
+  assert.equal(events.some((event) => event.type === "turn/accepted" && event.uuid === "turn-1"), true);
+});
+
+// Normalised to what the CALLER must do, which is what the SDK's own outcome documents.
+// `revert_to_followup` leaves ownership with the caller, so it must be re-sent; `queued` means
+// the server took it, so it must not be.
+test("a steer is normalised to delivered or resend, including the queued object form", async () => {
+  const { host: cursor, fake } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.send("s1", "turn-1", "hello");
+
+  assert.equal(await cursor.steer("s1", "also check the tests"), "delivered");
+  assert.equal(await cursor.steer("s1", "late thought"), "resend");
+  // The object form would take the wrong branch under a string comparison.
+  assert.equal(await cursor.steer("s1", "queue this one"), "delivered");
+  assert.deepEqual(fake.agents[0]?.runs[0]?.steers, ["also check the tests", "late thought", "queue this one"]);
+});
+
+test("an unrecognised steer outcome is refused rather than guessed at", async () => {
+  const { host: cursor, fake } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.send("s1", "turn-1", "hello");
+  const run = fake.agents[0]!.runs[0]!;
+  run.steer = async () => "something_new" as never;
+
+  await assert.rejects(() => cursor.steer("s1", "anything"), (error: AppError) => {
+    assert.equal(error.code, "OPERATION_UNCERTAIN");
+    return true;
+  });
+});
+
+test("steering a session with no turn in flight is refused, not silently dropped", async () => {
+  const { host: cursor } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+
+  await assert.rejects(() => cursor.steer("s1", "anything"), (error: AppError) => {
+    assert.equal(error.code, "SESSION_IDLE");
+    return true;
+  });
+});
+
+test("a turn settles exactly once, with its uuid and terminal status", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.send("s1", "turn-1", "hello");
+  const run = fake.agents[0]!.runs[0]!;
+
+  run.push({ type: "assistant", message: { text: "working on it" } });
+  run.settle({ status: "completed" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const completed = events.filter((event) => event.type === "turn/completed");
+  assert.equal(completed.length, 1);
+  assert.deepEqual(
+    completed.map((event) => event.type === "turn/completed" ? [event.uuid, event.status] : []),
+    [["turn-1", "completed"]],
+  );
+  assert.equal(events.some((event) => event.type === "content/assistant"), true);
+});
+
+// Core is waiting on this turn, and "no answer" is not a state it can reconcile.
+test("a run that fails still settles the turn, as failed", async () => {
+  const fake = sdk();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  const events: CursorSessionEvent[] = [];
+  cursor.subscribe((event) => events.push(event));
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.send("s1", "turn-1", "hello");
+  const run = fake.agents[0]!.runs[0]!;
+
+  run.settle({ status: "error" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  assert.deepEqual(
+    events.flatMap((event) => event.type === "turn/completed" ? [event.status] : []),
+    ["failed"],
+  );
+});
+
+test("closing a session cancels its run and settles the turn as interrupted", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.send("s1", "turn-1", "hello");
+
+  await cursor.close("s1");
+
+  assert.equal(fake.agents[0]?.runs[0]?.cancelled, true);
+  assert.equal(events.some((event) => event.type === "turn/completed" && event.status === "interrupted"), true);
+  assert.equal(events.some((event) => event.type === "session/closed"), true);
+});
+
+// The same reading shape the Claude host gives, so one drain contract serves both providers.
+test("quiesce reports a turn in flight, and emptiness once it settles", async () => {
+  const { host: cursor, fake } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  assert.deepEqual(await cursor.quiesce(), { empty: true, sessions: [{ sessionId: "s1", activity: "idle", inFlightTurns: [], backgroundTasks: [] }] });
+
+  await cursor.send("s1", "turn-1", "hello");
+  const busy = await cursor.quiesce();
+  assert.equal(busy.empty, false);
+  assert.equal(busy.reason, "turn_in_flight");
+
+  fake.agents[0]!.runs[0]!.settle();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal((await cursor.quiesce()).empty, true);
+});
+
+test("a session that is not open is named, not treated as idle", async () => {
+  const { host: cursor } = host();
+  await assert.rejects(() => cursor.status("missing"), (error: AppError) => {
+    assert.equal(error.code, "UNKNOWN_SESSION");
+    return true;
+  });
+});
+
+// Compaction has two halves and they are different jobs: the automatic one arrives on its own
+// and must be OBSERVED, the manual one is the CLI's /summarize and must be TRIGGERED.
+test("an automatic compaction is reported without anyone asking for it", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.send("s1", "turn-1", "hello");
+  const run = fake.agents[0]!.runs[0]!;
+
+  run.push({ type: "summary", status: "running" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(events.some((event) => event.type === "session/compacted"), false, "not a boundary until it happens");
+
+  run.push({ type: "summary", status: "completed" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(events.some((event) => event.type === "session/compacted"), true);
+});
+
+test("a failed summarization is not reported as a compaction boundary", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.send("s1", "turn-1", "hello");
+
+  fake.agents[0]!.runs[0]!.push({ type: "summary", status: "error" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  assert.equal(events.some((event) => event.type === "session/compacted"), false,
+    "the SDK documents an error as leaving the conversation unchanged");
+  assert.equal(events.some((event) => event.type === "session/error"), true);
+});
+
+test("compaction can be asked for, and reports the boundary before it returns", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+
+  await cursor.compact("s1");
+
+  assert.equal(fake.agents[0]?.summarizeRuns.length, 1);
+  assert.equal(events.some((event) => event.type === "session/compacted"), true,
+    "the caller is waiting for evidence it happened, not for the request to be sent");
+});
+
+test("compaction is refused while a turn is in flight", async () => {
+  const { host: cursor } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.send("s1", "turn-1", "hello");
+
+  await assert.rejects(() => cursor.compact("s1"), (error: AppError) => {
+    assert.equal(error.code, "SESSION_BUSY");
+    return true;
+  });
+});
+
+// Subagents exist in Cursor — `Task` children with their own sessions. Reporting them is what
+// keeps a swap from cutting one off, and what lets the Web UI say a worker is busy with no turn.
+test("tasks are tracked as a live set and reported on every change", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.send("s1", "turn-1", "hello");
+  const run = fake.agents[0]!.runs[0]!;
+
+  run.push({ type: "task", status: "running", text: "search the codebase" });
+  run.push({ type: "task", status: "running", text: "run the tests" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  assert.deepEqual((await cursor.status("s1")).backgroundTasks.map((task) => task.description),
+    ["search the codebase", "run the tests"]);
+  assert.equal((await cursor.quiesce()).reason, "turn_in_flight");
+
+  run.push({ type: "task", status: "completed", text: "search the codebase" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual((await cursor.status("s1")).backgroundTasks.map((task) => task.description), ["run the tests"]);
+  const sets = events.filter((event) => event.type === "task/set");
+  assert.equal(sets.length, 3, "the whole set, republished on every change");
+});
+
+// A dropped "completed" message would otherwise leave a task live forever, and the session
+// permanently unswappable.
+test("tasks cannot outlive the turn that spawned them", async () => {
+  const { host: cursor, fake } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-1" });
+  await cursor.send("s1", "turn-1", "hello");
+  const run = fake.agents[0]!.runs[0]!;
+  run.push({ type: "task", status: "running", text: "a child that never reports finishing" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  run.settle({ status: "completed" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  assert.deepEqual((await cursor.status("s1")).backgroundTasks, []);
+  assert.equal((await cursor.quiesce()).empty, true, "so the session can still be swapped");
+});

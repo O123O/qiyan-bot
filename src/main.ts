@@ -3,6 +3,8 @@ import { formatCliHelp, parseCliArgs, type WebUiAction } from "./cli.ts";
 import { loadConfig, loadAssistantLoginConfig } from "./config.ts";
 import { loadConfigSource } from "./config-source.ts";
 import { runAssistantLogin } from "./assistant/login.ts";
+import { runCursorLogin, type CursorLoginSdk } from "./cursor-host/login.ts";
+import { importCursorSdk } from "./cursor-host/requirements.ts";
 import { readPackageInfo } from "./distribution/package-info.ts";
 import { updateFromLatestRelease } from "./distribution/update.ts";
 import { validateAssistantWorkspacePaths } from "./assistant/workspace.ts";
@@ -63,6 +65,21 @@ export async function main(
   if (command.command === "assistant-login") {
     const loaded = await loadConfigSource(env, command.qiyanHome === undefined ? {} : { cliHome: command.qiyanHome });
     await runAssistantLogin(loadAssistantLoginConfig(loaded.values, loaded.qiyanHome), loaded.hostEnv);
+    return;
+  }
+  if (command.command === "cursor-login") {
+    // No config load: the minted key is account-level and lives in the SDK's own store, so this
+    // command needs nothing from QiYan's home. Keeping it independent also means it works before
+    // QiYan is configured at all, which is when an operator most wants to run it.
+    const sdk = await importCursorSdk(env) as { auth?: CursorLoginSdk["auth"] };
+    if (!sdk.auth?.login) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "@cursor/sdk exposes no auth.login on this machine");
+    }
+    await runCursorLogin({
+      sdk: { auth: sdk.auth },
+      print: (line) => { process.stdout.write(`${line}\n`); },
+      apiKeyName: "qiyan-bot",
+    });
     return;
   }
   if (command.command === "weixin-login") {

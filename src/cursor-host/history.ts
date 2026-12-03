@@ -1,0 +1,146 @@
+import { AppError } from "../core/errors.ts";
+
+// A Cursor agent's own conversation, read from the SDK's local store.
+//
+// Why the store and not an API call: `Agent.messages.list()` returns the decoded protobuf
+// conversation turns, whose field names are not in the published types — projecting them would
+// be a guess at a shape. The store keeps something better for this purpose: `runs` carries one
+// row per turn with its final `result` text, and `runEvents` carries the SDK message stream as
+// ORDINARY JSON, the same `SDKMessage` union this host already understands from a live run.
+//
+// This is also what makes a worker's past survive QiYan: the in-memory record of a turn dies
+// with the process, and this does not.
+
+export interface CursorHistoryTurn {
+  readonly id: string;
+  readonly status: "completed" | "interrupted" | "inProgress";
+  readonly items: ReadonlyArray<{
+    readonly type: string;
+    readonly id: string;
+    readonly text: string;
+    readonly phase: string;
+    readonly content?: unknown;
+  }>;
+}
+
+interface RunDocument {
+  readonly runId: string;
+  readonly turnNumber: number;
+  readonly status: string;
+  readonly result?: string | null;
+}
+
+export interface LocalAgentStoreLike {
+  readonly runs: {
+    list(input?: { filter?: { agentId?: string } }): Promise<{ items: readonly RunDocument[] }>;
+  };
+  readonly runEvents: {
+    list(input: { runId: string; limit?: number }): Promise<{ items: ReadonlyArray<{ payload: unknown }> }>;
+  };
+  dispose?(): Promise<void>;
+}
+
+// A run's status, in the three terminals QiYan reports. CANCELLED is interrupted; anything still
+// moving is in progress. ERROR and EXPIRED are COMPLETED turns that ended badly rather than
+// interrupted ones — the owner's work was not cut short, it failed, and the text says so.
+function turnStatus(status: string): CursorHistoryTurn["status"] {
+  if (status === "CANCELLED") return "interrupted";
+  if (status === "CREATING" || status === "RUNNING" || status === "QUEUED" || status === "WAITING_FOR_BACKGROUND_WORK") {
+    return "inProgress";
+  }
+  return "completed";
+}
+
+// The owner's own words for a run, from the first user message in its event stream.
+function requestText(events: ReadonlyArray<{ payload: unknown }>): string {
+  for (const event of events) {
+    const payload = event.payload;
+    if (typeof payload !== "object" || payload === null) continue;
+    const message = (payload as { message?: unknown }).message;
+    if (typeof message !== "object" || message === null) continue;
+    const typed = message as { type?: unknown; message?: { role?: unknown; content?: unknown } };
+    if (typed.type !== "user") continue;
+    const content = typed.message?.content;
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) continue;
+    const text = content
+      .map((part) => (typeof part === "object" && part !== null && typeof (part as { text?: unknown }).text === "string"
+        ? (part as { text: string }).text
+        : ""))
+      .join("");
+    if (text.length > 0) return text;
+  }
+  return "";
+}
+
+// What the worker said. The run's own `result` is preferred: it is the final answer the SDK
+// settled on. The streamed assistant messages are the fallback, because a run that ended without
+// a result still said things, and reporting nothing would be a transcript that lies by omission.
+function answerTexts(result: string | null | undefined, events: ReadonlyArray<{ payload: unknown }>): string[] {
+  if (typeof result === "string" && result.length > 0) return [result];
+  const texts: string[] = [];
+  for (const event of events) {
+    const payload = event.payload;
+    if (typeof payload !== "object" || payload === null) continue;
+    const message = (payload as { message?: unknown }).message;
+    if (typeof message !== "object" || message === null) continue;
+    const typed = message as { type?: unknown; message?: { content?: unknown } };
+    if (typed.type !== "assistant") continue;
+    const content = typed.message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (typeof part === "object" && part !== null && (part as { type?: unknown }).type === "text"
+        && typeof (part as { text?: unknown }).text === "string") {
+        texts.push((part as { text: string }).text);
+      }
+    }
+  }
+  return texts;
+}
+
+// Oldest first, which is the order `thread/turns/list` pages over.
+export async function readAgentHistory(
+  store: LocalAgentStoreLike,
+  agentId: string,
+  options: { readonly eventLimit?: number } = {},
+): Promise<CursorHistoryTurn[]> {
+  let runs;
+  try {
+    runs = (await store.runs.list({ filter: { agentId } })).items;
+  } catch (error) {
+    // A store that cannot be read is reported, never treated as an empty conversation: "this
+    // worker has said nothing" and "QiYan could not find out" are different answers, and only
+    // one of them is true.
+    throw new AppError("OPERATION_FAILED", `cursor history is unreadable for ${agentId}`, {
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  }
+  const ordered = [...runs].sort((left, right) => left.turnNumber - right.turnNumber);
+  const turns: CursorHistoryTurn[] = [];
+  for (const run of ordered) {
+    const events = (await store.runEvents.list({
+      runId: run.runId,
+      ...(options.eventLimit === undefined ? {} : { limit: options.eventLimit }),
+    })).items;
+    const request = requestText(events);
+    const items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown }> = [];
+    if (request.length > 0) {
+      // A userMessage carries `content` as typed parts, NOT a bare `text` field: the reader that
+      // serves the owner's transcript reads `item.content` for a user message and `item.text`
+      // for an agent one, and an item in the wrong shape is dropped without a word.
+      items.push({
+        type: "userMessage", id: `${run.runId}:request`, text: request, phase: "request",
+        content: [{ type: "text", text: request }],
+      });
+    }
+    const answers = answerTexts(run.result, events);
+    answers.forEach((text, index) => {
+      items.push({
+        type: "agentMessage", id: `${run.runId}:${index}`, text,
+        phase: index === answers.length - 1 ? "final_answer" : "response",
+      });
+    });
+    turns.push({ id: run.runId, status: turnStatus(run.status), items });
+  }
+  return turns;
+}

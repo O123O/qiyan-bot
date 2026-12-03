@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+
 import { access, chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { AssistantToolName, ToolHandler } from "../../src/assistant/tools.ts";
@@ -34,6 +33,9 @@ import { webUiStatePath, writeWebUiState } from "../../src/webui/webui-state.ts"
 //
 // Gated, and the skip states its reason: a skip that does not say why cannot be told from a pass.
 const assistantAuthSource = join(process.env.HOME ?? "", ".qiyan-bot", "data", "assistant-profile", "codex", "auth.json");
+// Where `qiyan-bot cursor-login` writes the minted key. The SDK accepts a user API key and
+// nothing else, so this file (or CURSOR_API_KEY) is the whole credential story for this path.
+const cursorAuthSource = join(process.env.HOME ?? "", ".cursor", "sdk", "auth.json");
 
 async function skipReason(): Promise<string | undefined> {
   if (process.env.RUN_CURSOR_ACCEPTANCE !== "1") return "set RUN_CURSOR_ACCEPTANCE=1 to run it";
@@ -45,13 +47,21 @@ async function skipReason(): Promise<string | undefined> {
   } catch {
     return `assistant codex auth is not at ${assistantAuthSource} (run qiyan-bot assistant-login)`;
   }
-  try {
-    const { stdout } = await promisify(execFile)("cursor-agent", ["status"], { timeout: 30_000 });
-    if (!/Logged in/iu.test(stdout)) return "cursor-agent is not logged in (`cursor-agent login`)";
-    return undefined;
-  } catch {
-    return "cursor-agent is not installed on this machine";
+  if (process.env.CURSOR_API_KEY === undefined) {
+    try {
+      await access(cursorAuthSource);
+    } catch {
+      return "no cursor credential: run `qiyan-bot cursor-login` (or set CURSOR_API_KEY)";
+    }
   }
+  // The SDK is the machine's, like the Claude Agent SDK: a prerequisite rather than a bundled
+  // dependency, so its absence is a stated skip and not a failure.
+  try {
+    await import(process.env.CURSOR_SDK_PATH ?? "@cursor/sdk");
+  } catch {
+    return "@cursor/sdk is not installed (npm i -g @cursor/sdk, then set CURSOR_SDK_PATH)";
+  }
+  return undefined;
 }
 
 const skip = await skipReason();
@@ -128,7 +138,13 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   await chmod(authTarget, 0o600);
   await writeFile(join(qiyanHome, "endpoints.json"), `${JSON.stringify({
     version: 1,
-    endpoints: { "cursor-local": { provider: "cursor", transport: "local", projects_root: projectsRoot } },
+    // `model` is required for this provider: the SDK refuses to pick one for a local agent.
+    endpoints: {
+      "cursor-local": {
+        provider: "cursor", transport: "local", projects_root: projectsRoot,
+        model: process.env.QIYAN_CURSOR_ACCEPTANCE_MODEL ?? "composer-1",
+      },
+    },
   }, null, 2)}\n`, { mode: 0o600 });
   writeWebUiState(webUiStatePath(qiyanHome), { enabled: true }); // off by default
 

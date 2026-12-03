@@ -14,7 +14,7 @@ import { AppError } from "../core/errors.ts";
 // ("only plugin code"), which the proposing agent would itself have had to adjudicate — and an
 // agent deciding whether its own diff counts as plugin code is not a check.
 export const DEFAULT_PLUGIN_SCOPE: readonly string[] = [
-  "src/cursor-acp/**",
+  "src/cursor-host/**",
   "src/chat-apps/telegram/**",
   "src/chat-apps/slack/**",
   "src/chat-apps/weixin/**",
