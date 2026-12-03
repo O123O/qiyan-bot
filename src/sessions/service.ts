@@ -542,8 +542,17 @@ export class SessionService {
 
   /** What the panel renders. `undefined` means "not refreshed yet", which it shows as unknown. */
   sessionOptions(endpointId: string, threadId: string, mappingId: string): readonly SessionOptionView[] | undefined {
-    return this.projection.get(`${endpointId}\u0000${threadId}\u0000${mappingId}`);
+    return this.projection.get(this.projectionKey(endpointId, threadId, mappingId));
   }
+
+  private projectionKey(endpointId: string, threadId: string, mappingId: string): string {
+    return `${endpointId}\u0000${threadId}\u0000${mappingId}`;
+  }
+
+  // A refresh for this endpoint is already running. Catalogue reads are uncached round trips and
+  // the triggers below can coincide -- a resume and a first turn land close together -- so this
+  // keeps one fetch rather than one per trigger.
+  private readonly refreshing = new Set<string>();
 
   // ONE catalogue fetch per endpoint, for every session on it.
   //
@@ -554,7 +563,13 @@ export class SessionService {
   // operation wrapper, where a throw becomes OPERATION_UNCERTAIN for a write that definitely
   // committed. A catalogue refresh is a display concern; it is best-effort.
   async refreshSessionOptions(endpointId: string, sessions: ReadonlyArray<{ thread_id: string; mapping_id: string }>): Promise<void> {
-    if (sessions.length === 0) return;
+    if (sessions.length === 0 || this.refreshing.has(endpointId)) return;
+    this.refreshing.add(endpointId);
+    try { await this.refreshEndpointOptions(endpointId, sessions); }
+    finally { this.refreshing.delete(endpointId); }
+  }
+
+  private async refreshEndpointOptions(endpointId: string, sessions: ReadonlyArray<{ thread_id: string; mapping_id: string }>): Promise<void> {
     const available = await this.listModels(endpointId);
     for (const session of sessions) {
       const { views, row } = this.projectFrom(
@@ -565,7 +580,7 @@ export class SessionService {
       // truth is "we do not know this session's model yet". Leaving the projection unset keeps
       // it in the state both the panel and `session-status.json` already render as unknown.
       if (row !== undefined) {
-        this.projection.set(`${endpointId}\u0000${session.thread_id}\u0000${session.mapping_id}`, views);
+        this.projection.set(this.projectionKey(endpointId, session.thread_id, session.mapping_id), views);
       }
       // Self-heal: an effort stored by an earlier binary is a canonical word the model does not
       // declare. The send path tolerates it permanently, and this rewrites it, so that tolerance
