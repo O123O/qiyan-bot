@@ -282,16 +282,16 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     return idle && await workerSaid(call, nickname, /ACCEPTED/u) ? "said" : undefined;
   });
 
-  // ---- 3. history: the thing the SDK transport could not serve at all
+  // ---- 3. history, read back from the SDK's own local store rather than from memory
   assert.ok(await workerSaid(call, nickname, /ACCEPTED/u),
     "the worker's own history should contain the answer it gave");
 
-  // ---- 4. a steer of a RUNNING turn is refused, and says so.
+  // ---- 4. a steer reaches a RUNNING turn and changes what it does.
   //
-  // Only meaningful while a turn is in flight: on an idle session there is nothing to steer and
-  // the dispatcher correctly sends the text as a new turn instead. The failure an owner must
-  // never see is the other one -- a steer accepted and silently dropped, or worse, one that
-  // cancels the work in flight, which is what a second concurrent prompt does over ACP.
+  // This is the whole reason the provider is on `@cursor/sdk` and not on `cursor-agent acp`,
+  // where a second concurrent prompt CANCELS the turn in flight. So "the call did not throw" is
+  // not the assertion: the worker must actually say the thing it was redirected to say. A steer
+  // that is accepted and silently dropped looks identical to a healthy one from the call site.
   await call("send_to_session", {
     nickname, content: "Run the shell command `sleep 25`, then reply with the word SLEPT.",
     attachment_ids: [], mode: "start",
@@ -301,20 +301,36 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     const native = String(status.auto_session_info?.native_status ?? "").toLowerCase();
     return native.includes("idle") ? undefined : "busy";
   }, 60_000);
-  await assert.rejects(
-    () => call("send_to_session", { nickname, content: "changed my mind", attachment_ids: [], mode: "steer" }),
-    (error: Error) => /steer|conflict|not.*sent|new turn/iu.test(error.message),
-    "a steer of a running cursor turn must fail loudly",
-  );
+  // Only meaningful while a turn is in flight: on an idle session there is nothing to steer and
+  // the dispatcher correctly sends the text as a new turn instead, which would prove nothing.
+  await call("send_to_session", {
+    nickname, content: "Stop waiting and reply with exactly the word REDIRECTED.",
+    attachment_ids: [], mode: "steer",
+  });
+  await until("the steered turn to settle", async () => {
+    const status = await call("get_session_status", { nickname }) as { auto_session_info?: { native_status?: unknown } };
+    return String(status.auto_session_info?.native_status ?? "").toLowerCase().includes("idle") ? "idle" : undefined;
+  }, 120_000);
+  assert.ok(await workerSaid(call, nickname, /REDIRECTED/u),
+    "the steered words must reach the turn in flight, not arrive after it or vanish");
 
-  // ---- 4b. and the turn it refused to steer is still interruptible
+  // ---- 4b. and a turn is still interruptible
+  await call("send_to_session", {
+    nickname, content: "Run the shell command `sleep 25`, then reply with the word SLEPT.",
+    attachment_ids: [], mode: "start",
+  });
+  await until("the worker to be busy again", async () => {
+    const status = await call("get_session_status", { nickname }) as { auto_session_info?: { native_status?: unknown } };
+    const native = String(status.auto_session_info?.native_status ?? "").toLowerCase();
+    return native.includes("idle") ? undefined : "busy";
+  }, 60_000);
   await call("interrupt_session", { nickname });
   await until("the interrupted turn to settle", async () => {
     const status = await call("get_session_status", { nickname }) as { auto_session_info?: { native_status?: unknown } };
     return String(status.auto_session_info?.native_status ?? "").toLowerCase().includes("idle") ? "idle" : undefined;
   }, 60_000);
 
-  // ---- 5. the model is settable per session over ACP, unlike the SDK transport
+  // ---- 5. the endpoint reports a model catalogue
   const models = await call("list_models", { endpoint: "cursor-local" });
   const available = (models.models ?? models.data ?? []) as Array<{ id?: string; modelId?: string }>;
   assert.ok(available.length > 0, "the cursor endpoint should report the account's models");
