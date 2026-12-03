@@ -363,6 +363,11 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     return {};
   }
 
+  // A turn still running when this is called ends UNREPORTED: the thread is gone, so its
+  // terminal has nowhere to go. That is deliberate and is not the same silence as a lost
+  // process. Here the caller asked to stop listening, and publishing a terminal to a stream
+  // nobody is reading is noise. `closeConnection` and `lose` settle instead, because there the
+  // caller asked for nothing and would otherwise wait on a turn that will never answer.
   private threadUnsubscribe(params: Record<string, unknown>): Record<string, never> {
     const threadId = requireString(params.threadId, "threadId");
     this.threads.delete(threadId);

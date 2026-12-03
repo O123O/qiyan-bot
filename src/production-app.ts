@@ -3812,9 +3812,16 @@ export async function buildProductionApp(
             approveTools: localCursorDef.mode !== "plan" && localCursorDef.mode !== "ask",
             // Every decision QiYan makes on the owner's behalf is answerable from the log. The
             // choice itself is made inside the client, which never picks `allow_always`.
-            onPermission: (request, decision) => reportOperationalSafely(report, {
+            //
+            // `reason` is the decision ALONE, and that is not a simplification — `safeToken`
+            // rejects anything that is not a bare lowercase slug, so a sentence prints
+            // `reason=unknown` on exactly the line written to say what was decided. The tool's
+            // title cannot go here under any transform worth having: it is arbitrary text, often
+            // a shell command, and splicing owner content into a log line is a second problem on
+            // top of the first.
+            onPermission: (_request, decision) => reportOperationalSafely(report, {
               level: "info", code: "cursor_tool_permission", component: "cursor_acp",
-              reason: `${decision}: ${String((request.toolCall as { title?: unknown } | undefined)?.title ?? "tool call")}`,
+              reason: decision,
             }),
           }),
         });

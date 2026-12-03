@@ -36,18 +36,22 @@ test("operational logs contain only bounded structured metadata", () => {
 test("every reason this build emits survives the sink as itself", () => {
   const lines: string[] = [];
   const report = createOperationalLogSink((line) => { lines.push(line); });
-  for (const reason of [
+  // `approved`/`refused` are the cursor tool-permission decisions. They are here because the
+  // first version logged `${decision}: ${toolTitle}` — a sentence, so every permission QiYan
+  // answered on the owner's behalf printed `reason=unknown` on exactly the line written to say
+  // what it had decided. The tool title cannot be carried here at all: it is arbitrary text,
+  // often a shell command.
+  const reasons = [
     "lan_reachable_plain_http", "reconnect_budget_exhausted",
     "sample_timed_out", "sample_failed", "no_reading",
-  ]) {
+    "approved", "refused",
+  ];
+  for (const reason of reasons) {
     report({ level: "warn", code: "web_ui_lan_exposure", reason });
   }
 
   assert.equal(lines.some((line) => line.includes("reason=unknown")), false);
-  assert.deepEqual(lines.map((line) => line.trim().split("reason=")[1]), [
-    "lan_reachable_plain_http", "reconnect_budget_exhausted",
-    "sample_timed_out", "sample_failed", "no_reading",
-  ]);
+  assert.deepEqual(lines.map((line) => line.trim().split("reason=")[1]), reasons);
 });
 
 // Endpoint ids may begin with a digit; the token rule may not. These lines exist to say which
