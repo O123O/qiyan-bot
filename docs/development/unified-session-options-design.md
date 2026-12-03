@@ -1,6 +1,6 @@
 # Design: unified session options (`model`, `effort`, `context_len`)
 
-Status: revision 4, after three reviews. Each revision had one structural mistake of the same
+Status: revision 5, after four reviews. Reviewed GO for implementation. Each revision had one structural mistake of the same
 shape — a distinction placed where the code cannot see it — and §12 records all of them, because a
 design whose corrections are invisible invites them again.
 
@@ -152,10 +152,24 @@ upgrade. The new catalogue-based `selection()` would refuse it, and because Curs
 `settingsPersistNatively: false` (`provider-registry.ts:129`), `consumeSettingsIfNative` never
 clears it (`service.ts:438-439`) — so **every turn fails until someone sets the effort again**.
 That is this design's own failure mode arriving through the upgrade instead of through a tool.
-Resolved by a migration that re-resolves existing `effort` rows against the catalogue; where the
-catalogue is unreachable at migration time, `selection()` carries one release of tolerance
-(declared value first, else resolve the ladder) and that tolerance is removed in the release
-after.
+**Not resolved by a migration.** `Migration = string | ((db: DatabaseSync) => void)`
+(`migrations.ts:3`) is synchronous by type and runs at startup under the database lease, so a
+catalogue fetch there is impossible rather than merely misplaced — and forcing one would hold the
+DB lease on a network call during a startup with a <15s budget on an NFS-latency-sensitive
+database.
+
+Resolved instead by **permanent tolerance plus self-heal**:
+
+- `selection()` tries the model's declared values first and falls back to resolving through the
+  ladder. This is not a new concession — it is exactly what `selection()` does today
+  (`cursor-host/host.ts:178`) — and it is **permanent**, not "one release". Because Cursor never
+  clears a pending setting, a stale value lives for the life of the SESSION, not of a release;
+  retiring tolerance on a schedule would re-open the outage for every session nobody happened to
+  re-set.
+- `refreshSessionOptions` **re-resolves a non-declared stored `effort` and writes it back**. It
+  already holds the catalogue, is async, is backgrounded, and already runs for every managed
+  session at resume. Tolerance then becomes removable on evidence — no stale rows remain — rather
+  than on a calendar. Failure there is harmless, which a migration failure would not be.
 
 Cursor rows still carry `supportedReasoningEfforts` (the ladder, for the legacy validator at
 `service.ts:428`) alongside `parameters` (declared). Two vocabularies on one row is a real cost;
@@ -257,13 +271,20 @@ Two constraints that are not optional:
 option rows it already has values for and nothing else. "Unknown" is a state the panel displays,
 not an empty list pretending the model has no options.
 
-- **The projection needs its own storage, which revision 3 named a writer for but not a home.**
-  `session_dashboard_facts` has fixed columns (`migrations.ts:202-203`), `StoredSessionFacts` is
-  a fixed shape (`session-dashboard-store.ts:25`, `:343-370`), and every write goes through
-  `observeCurrentSettings`'s per-field merge under a monotonic sequence guard (`:232-256`). The
-  projection gets its own column, its own default in the no-row branch (`:346-352`), and does
-  **not** participate in that sequence guard: it is catalogue data, not an observation, and
-  ordering it against observations would be a category error.
+- **The projection is held IN MEMORY, not persisted.** There is no existing per-session
+  catalogue store to reuse — `endpoint_bindings` is a destination hash, `discovery_snapshots` an
+  expiring cache for another question, `session_controls` pending settings,
+  `session_dashboard_facts` observations — and both providers that have a catalogue already cache
+  it in memory (`cursor-host/host.ts:69`, `claude-runtime.ts:159`). The projection is a map
+  rebuilt by `refreshSessionOptions` at its two call sites and read synchronously by `snapshot()`.
+  A restart re-enters the "unknown" state this section already defines, and the call site that
+  clears it is the resume loop, which runs on restart anyway.
+
+  This is deliberately NOT a column on `session_dashboard_facts`: that is the observation table,
+  every write to it passes `observeCurrentSettings`'s monotonic sequence guard
+  (`session-dashboard-store.ts:232-256`), and catalogue data must not join that guard. Putting
+  non-observation data in the observation table under a different write discipline is how the next
+  reader gets it wrong. Keeping it in memory removes the question rather than answering it.
 - `AutoSessionInfoSchema` gains optional `options`, carrying `{ requested, applied, settable }`
   per option — **`values` is deliberately excluded**. `session-status.json` is rendered on every
   dirty render and read by the assistant; writing every declared value of every option of every
@@ -317,7 +338,11 @@ returns early for it.
   `supportedReasoningEfforts` object shape, because feeding that shape to the resolver unnormalized
   would refuse every effort on both providers.
 - **Upgrade**: a `session_controls` row holding a canonical value written before the change must
-  not fail the first turn after it.
+  not fail the first turn after it, and `refreshSessionOptions` must re-resolve it.
+
+**Write the legacy-proof test and the pre-upgrade-row test BEFORE the code they cover.** They are
+the two that would have caught revisions 3 and 4, and a test written after the fact tends to
+assert what the code does.
 - **Invalidation**: a model change drops a stale option, the notice names it, and the notice
   REBUILT BY RECOVERY names it too — the case a shared builder alone would not catch.
 - **Atomicity**: a crash between the model write and the drop must not let the proof declare
