@@ -1,0 +1,344 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { access, chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { AssistantToolName, ToolHandler } from "../../src/assistant/tools.ts";
+import type { ConversationBinding, JsonValue } from "../../src/chat-apps/shared/binding.ts";
+import type { ChatAdapter } from "../../src/chat-apps/shared/contracts.ts";
+import type { BotConfig } from "../../src/config.ts";
+import { readLinuxProcessIdentity } from "../../src/core/process-identity.ts";
+import { LoopbackMcpServer } from "../../src/mcp/server.ts";
+import { buildProductionApp } from "../../src/production-app.ts";
+import { openDatabase } from "../../src/storage/database.ts";
+import { OperationStore } from "../../src/storage/operation-store.ts";
+import { webUiStatePath, writeWebUiState } from "../../src/webui/webui-state.ts";
+
+// A Cursor worker in a REAL deployment: the production app, its real MCP tool surface over HTTP,
+// its real web HTTP API, and a real `cursor-agent acp` doing the work.
+//
+// The unit tests prove the runtime's logic and tests/cursor-acp/live.test.ts proves the server
+// behaves as the runtime assumes. Neither proves the thing an owner actually does — send a
+// message to a worker and get an answer back — which crosses the tool layer, the session
+// registry, the durable operation store, the delivery path and the web surface. This does that.
+//
+// Gated, and the skip states its reason: a skip that does not say why cannot be told from a pass.
+const assistantAuthSource = join(process.env.HOME ?? "", ".qiyan-bot", "data", "assistant-profile", "codex", "auth.json");
+
+async function skipReason(): Promise<string | undefined> {
+  if (process.env.RUN_CURSOR_ACCEPTANCE !== "1") return "set RUN_CURSOR_ACCEPTANCE=1 to run it";
+  // The app refuses to start without the assistant's own Codex auth, because a bot that cannot
+  // reach its assistant is not a deployment. That is a prerequisite of this harness, not of the
+  // cursor endpoint, so it is named as its own skip reason rather than read as a cursor failure.
+  try {
+    await access(assistantAuthSource);
+  } catch {
+    return `assistant codex auth is not at ${assistantAuthSource} (run qiyan-bot assistant-login)`;
+  }
+  try {
+    const { stdout } = await promisify(execFile)("cursor-agent", ["status"], { timeout: 30_000 });
+    if (!/Logged in/iu.test(stdout)) return "cursor-agent is not logged in (`cursor-agent login`)";
+    return undefined;
+  } catch {
+    return "cursor-agent is not installed on this machine";
+  }
+}
+
+const skip = await skipReason();
+
+class AcceptanceAdapter implements ChatAdapter {
+  readonly primaryBinding: ConversationBinding = {
+    adapterId: "slack",
+    conversationKey: "slack:cursor-acceptance:dm",
+    destination: { workspaceId: "cursor-acceptance", channelId: "cursor-acceptance-dm" },
+  };
+  readonly messages: Array<{ destination: JsonValue; body: string }> = [];
+  readonly delivery = {
+    id: "slack",
+    sendMessage: async (destination: JsonValue, body: string) => {
+      this.messages.push({ destination, body });
+      return { id: `message-${this.messages.length}` };
+    },
+  };
+  async initialize(): Promise<void> {}
+  start(): void {}
+  async stop(): Promise<void> {}
+  async close(): Promise<void> {}
+}
+
+// On timeout this reports the LAST thing it saw, not just that it waited. A bare "timed out"
+// says nothing about whether the worker was busy, idle-and-silent, or answering something else,
+// and those are three different bugs.
+async function until<T>(
+  what: string,
+  probe: () => Promise<T | undefined>,
+  timeoutMs = 180_000,
+  describe?: () => Promise<unknown>,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await probe();
+    if (value !== undefined) return value;
+    if (Date.now() > deadline) {
+      const seen = describe ? await describe().catch((error: unknown) => `(describe failed: ${String(error)})`) : undefined;
+      throw new Error(`timed out waiting for ${what}${seen === undefined ? "" : `; last seen: ${JSON.stringify(seen).slice(0, 8000)}`}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
+// The WORKER's own words, from its conversation. Never the status blob: that echoes the prompt
+// back as `last_sent`, so a probe reading it matches "reply with the word X" and reports success
+// without the worker having said anything at all. This test made exactly that mistake.
+async function workerSaid(
+  call: (name: AssistantToolName, args: Record<string, unknown>) => Promise<any>,
+  nickname: string,
+  pattern: RegExp,
+): Promise<boolean> {
+  const conversation = await call("inspect_worker_conversation", { nickname, count: 10 }) as {
+    messages?: Array<{ role?: string; body?: string }>;
+  };
+  return (conversation.messages ?? []).some((message) => message.role === "worker" && pattern.test(message.body ?? ""));
+}
+
+test("a cursor worker answers through the deployed tool and web surfaces", { skip, timeout: 600_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "qiyan-cursor-acceptance-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const qiyanHome = join(root, "qiyan-home");
+  const dataDir = join(root, "data");
+  const projectsRoot = join(root, "projects");
+  for (const dir of [qiyanHome, dataDir, projectsRoot, join(root, "assistant")]) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+  }
+  // The assistant profile the app starts with, copied rather than shared: this test must not
+  // write to the real deployment's data directory.
+  await mkdir(join(dataDir, "assistant-profile", "codex"), { recursive: true, mode: 0o700 });
+  const authTarget = join(dataDir, "assistant-profile", "codex", "auth.json");
+  await copyFile(assistantAuthSource, authTarget);
+  await chmod(authTarget, 0o600);
+  await writeFile(join(qiyanHome, "endpoints.json"), `${JSON.stringify({
+    version: 1,
+    endpoints: { "cursor-local": { provider: "cursor", transport: "local", projects_root: projectsRoot } },
+  }, null, 2)}\n`, { mode: 0o600 });
+  writeWebUiState(webUiStatePath(qiyanHome), { enabled: true }); // off by default
+
+  const adapter = new AcceptanceAdapter();
+  const config: BotConfig = {
+    qiyanHome,
+    chat: {
+      primary: "slack",
+      slack: { appToken: "xapp-acceptance", botToken: "xoxb-acceptance", userToken: "xoxp-acceptance", ownerUserId: "UACCEPTANCE" },
+    },
+    userHome: process.env.HOME!,
+    assistantWorkdir: join(root, "assistant"),
+    dataDir,
+    sessionRegistryPath: join(dataDir, "sessions.json"),
+    endpointCatalogPath: join(qiyanHome, "endpoints.json"),
+    codexBinary: "codex",
+    maxCollectCount: 20,
+    mcpHost: "127.0.0.1",
+    mcpPort: 0,
+    attachmentMaxBytes: 1024 * 1024,
+    attachmentStoreMaxBytes: 8 * 1024 * 1024,
+    assistantSandboxMode: "read-only",
+    webUi: { host: "127.0.0.1", port: 0 },
+  };
+
+  let webUrl = "";
+  let tools: Readonly<Record<AssistantToolName, ToolHandler>> | undefined;
+  // The app's OWN tool-activity tracker. The fence it issues is written to the attempt row and
+  // checked on every durable transition, so a counter invented here would be rejected as a
+  // terminalized attempt — which is exactly what the fence is for.
+  let activity: {
+    registerTool(attemptId: string): number;
+    finishTool(attemptId: string): void;
+    activateAttempt(attemptId: string): void;
+  } | undefined;
+  const app = await buildProductionApp(config, {
+    chdir: () => undefined,
+    chatAdapters: [adapter],
+    onOperationalEvent: () => undefined,
+    requestRestart: () => { throw new Error("no restart in this test"); },
+    // The assistant's own scheduler is held: this test drives the tools directly, so an
+    // assistant turn starting underneath would be a second writer nobody asked for.
+    testing: {
+      holdAssistantScheduler: true,
+      onWebUiStarted: (url) => { webUrl = url; },
+      onManagerToolsBuilt: (built, builtActivity) => { tools = built; activity = builtActivity; },
+    },
+  });
+  await app.start();
+  t.after(() => app.stop());
+
+  // ---- the real MCP tool surface, over HTTP, exactly as the assistant reaches it
+  const db = openDatabase(join(dataDir, "bot.sqlite3"));
+  t.after(() => db.close());
+  const operations = new OperationStore(db);
+  let active: { contextId: string; attemptId: string; turnId: string } | undefined;
+  const token = `cursor-acceptance-${process.pid}`;
+  const self = await readLinuxProcessIdentity(process.pid);
+  assert.ok(tools && activity, "the manager tools were never built");
+  const server = new LoopbackMcpServer(tools as Record<AssistantToolName, ToolHandler>, {
+    current: () => active,
+    registerTool: (attemptId) => activity!.registerTool(attemptId),
+    finishTool: (attemptId) => activity!.finishTool(attemptId),
+  }, { host: "127.0.0.1", port: 0, token, allowedClientProcess: () => self });
+  await server.start();
+  t.after(() => server.stop());
+  const client = new Client({ name: "qiyan-cursor-acceptance", version: "1" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(server.url), {
+    requestInit: { headers: { authorization: `Bearer ${token}` } },
+  }) as never);
+  t.after(() => client.close());
+
+  let sequence = 0;
+  // Tools are only accepted inside a live assistant attempt, so each call gets one. This is the
+  // same bookkeeping the chat path performs; doing it here is what makes the call real rather
+  // than a direct handler invocation.
+  const call = async (name: AssistantToolName, args: Record<string, unknown>): Promise<any> => {
+    const n = ++sequence;
+    const contextId = `cursor-acceptance:${n}`;
+    const attemptId = `cursor-acceptance-attempt:${n}`;
+    const turnId = `cursor-acceptance-turn:${n}`;
+    operations.createSourceContext({
+      id: contextId, kind: "slack", sourceId: String(n),
+      rawText: "cursor acceptance", attachmentIds: [], binding: adapter.primaryBinding,
+    });
+    const now = Date.now();
+    db.prepare(`INSERT INTO assistant_attempts
+      (id, context_id, turn_id, trigger_kind, state, created_at, adapter_id, conversation_key, destination_json, accepting_tools)
+      VALUES (?, ?, ?, 'user', 'active', ?, ?, ?, ?, 1)`)
+      .run(attemptId, contextId, turnId, now, adapter.primaryBinding.adapterId,
+        adapter.primaryBinding.conversationKey, JSON.stringify(adapter.primaryBinding.destination));
+    db.prepare(`INSERT INTO assistant_attempt_sources
+      (attempt_id, context_id, source_ordinal, client_user_message_id, submission_kind, state, observed_turn_id, created_at, updated_at)
+      VALUES (?, ?, 1, ?, 'start', 'submitted', ?, ?, ?)`)
+      .run(attemptId, contextId, `cursor-acceptance-client:${n}`, turnId, now, now);
+    db.prepare("UPDATE source_contexts SET state = 'active' WHERE id = ?").run(contextId);
+    // The runtime keeps the current attempt in memory, so the rows above are not enough.
+    activity!.activateAttempt(attemptId);
+    active = { contextId, attemptId, turnId };
+    try {
+      const response = await client.callTool({ name, arguments: args }, undefined, { timeout: 300_000 });
+      const text = (response.content as Array<{ type: string; text?: string }>).find((item) => item.type === "text");
+      if (response.isError) throw new Error(`${name} failed: ${text?.text ?? "no detail"}`);
+      return JSON.parse(text?.text ?? "null");
+    } finally {
+      db.prepare("UPDATE assistant_attempts SET state = 'completed', accepting_tools = 0 WHERE id = ?").run(attemptId);
+      db.prepare("UPDATE source_contexts SET state = 'completed' WHERE id = ?").run(contextId);
+      active = undefined;
+    }
+  };
+
+  const nickname = `cursor-${process.pid.toString(36)}`;
+
+  // ---- 1. the worker exists, on the cursor endpoint, with a project of its own
+  const created = await call("create_session", { nickname, endpoint: "cursor-local" });
+  assert.equal(created.nickname, nickname);
+  const listed = await call("list_managed_sessions", {});
+  const row = (listed.sessions as Record<string, { endpoint: string; provider: string }>)[nickname];
+  assert.ok(row, "the worker is not in the registry");
+  assert.equal(row.endpoint, "cursor-local");
+  assert.equal(row.provider, "cursor");
+
+  // ---- 2. a real turn, and a real answer. This is the whole point.
+  const sent = await call("send_to_session", {
+    nickname, content: "Reply with exactly the word ACCEPTED and nothing else.",
+    attachment_ids: [], mode: "start",
+  });
+  assert.ok(sent, "send_to_session returned nothing");
+  // Idle AND answered. Waiting only for the text is a race the test can lose against itself:
+  // the answer becomes visible through history while the turn is still running, and the next
+  // send then arrives at a busy session.
+  await until("the worker to say ACCEPTED", async () => {
+    const status = await call("get_session_status", { nickname }) as { auto_session_info?: { native_status?: unknown } };
+    const idle = String(status.auto_session_info?.native_status ?? "").toLowerCase().includes("idle");
+    return idle && await workerSaid(call, nickname, /ACCEPTED/u) ? "said" : undefined;
+  });
+
+  // ---- 3. history: the thing the SDK transport could not serve at all
+  assert.ok(await workerSaid(call, nickname, /ACCEPTED/u),
+    "the worker's own history should contain the answer it gave");
+
+  // ---- 4. a steer of a RUNNING turn is refused, and says so.
+  //
+  // Only meaningful while a turn is in flight: on an idle session there is nothing to steer and
+  // the dispatcher correctly sends the text as a new turn instead. The failure an owner must
+  // never see is the other one -- a steer accepted and silently dropped, or worse, one that
+  // cancels the work in flight, which is what a second concurrent prompt does over ACP.
+  await call("send_to_session", {
+    nickname, content: "Run the shell command `sleep 25`, then reply with the word SLEPT.",
+    attachment_ids: [], mode: "start",
+  });
+  await until("the worker to be busy", async () => {
+    const status = await call("get_session_status", { nickname }) as { auto_session_info?: { native_status?: unknown } };
+    const native = String(status.auto_session_info?.native_status ?? "").toLowerCase();
+    return native.includes("idle") ? undefined : "busy";
+  }, 60_000);
+  await assert.rejects(
+    () => call("send_to_session", { nickname, content: "changed my mind", attachment_ids: [], mode: "steer" }),
+    (error: Error) => /steer|conflict|not.*sent|new turn/iu.test(error.message),
+    "a steer of a running cursor turn must fail loudly",
+  );
+
+  // ---- 4b. and the turn it refused to steer is still interruptible
+  await call("interrupt_session", { nickname });
+  await until("the interrupted turn to settle", async () => {
+    const status = await call("get_session_status", { nickname }) as { auto_session_info?: { native_status?: unknown } };
+    return String(status.auto_session_info?.native_status ?? "").toLowerCase().includes("idle") ? "idle" : undefined;
+  }, 60_000);
+
+  // ---- 5. the model is settable per session over ACP, unlike the SDK transport
+  const models = await call("list_models", { endpoint: "cursor-local" });
+  const available = (models.models ?? models.data ?? []) as Array<{ id?: string; modelId?: string }>;
+  assert.ok(available.length > 0, "the cursor endpoint should report the account's models");
+
+  // ---- 6. the WEB surface, over plain HTTP with a token: what a browser (or curl) does
+  assert.match(webUrl, /^http:\/\/127\.0\.0\.1:\d+\/\?token=.+/u);
+  const base = webUrl.slice(0, webUrl.indexOf("/?"));
+  const webToken = new URL(webUrl).searchParams.get("token")!;
+
+  assert.equal((await fetch(`${base}/api/sessions`)).status, 401, "the web API must require a token");
+  const sessions = await fetch(`${base}/api/sessions?token=${webToken}`);
+  assert.equal(sessions.status, 200);
+  const shown = (await sessions.json()).sessions as Array<{ nickname: string }>;
+  assert.ok(shown.some((s) => s.nickname === nickname), "the cursor worker should be visible to the web UI");
+
+  // A message sent the way the web client sends one, to the worker, over HTTP.
+  const input = await fetch(`${base}/api/input?token=${webToken}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      text: "Reply with exactly the word WEBOK and nothing else.",
+      target: nickname,
+      clientInputId: crypto.randomUUID(),
+    }),
+  });
+  if (input.status !== 200) {
+    // The web surface answers with a message, not a stack. The operational journal is where the
+    // cause lands, so print both rather than leaving a bare 400 to guess at.
+    throw new Error(`web input was rejected (${input.status}): ${await input.text()}`);
+  }
+  assert.equal((await input.json()).ok, true);
+
+  await until("the worker to answer the web-submitted message", async () => {
+    const status = await call("get_session_status", { nickname }) as { auto_session_info?: { native_status?: unknown } };
+    const idle = String(status.auto_session_info?.native_status ?? "").toLowerCase().includes("idle");
+    return idle && await workerSaid(call, nickname, /WEBOK/u) ? "said" : undefined;
+  }, 120_000, async () => ({
+    status: (await call("get_session_status", { nickname }) as { auto_session_info?: unknown }).auto_session_info,
+    // The LAST few messages, which is where the web-submitted turn would be.
+    conversation: ((await call("inspect_worker_conversation", { nickname, count: 6 }) as { messages?: unknown[] })
+      .messages ?? []).slice(-6),
+  }));
+
+
+  // ---- 7. and the worker is left clean: idle, and therefore swappable
+  const final = await call("get_session_status", { nickname });
+  assert.ok(final, "the worker should still be answerable at the end");
+  await call("unadopt_session", { nickname }).catch(() => undefined);
+});

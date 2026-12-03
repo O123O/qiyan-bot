@@ -138,6 +138,22 @@ test("live: a cancel notification ends the running turn", { skip }, async (t) =>
   assert.equal(await running.prompt, "cancelled");
 });
 
+// A cancelled session must still take the next turn. If it did not, an interrupt would be a
+// one-way door: the worker would look idle and silently never answer again.
+test("live: a session accepts a new turn after a cancel", { skip }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "qiyan-acp-live-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { client, running } = await busySession(t, dir);
+  await running.started;
+  client.cancel(running.sessionId);
+  assert.equal(await running.prompt, "cancelled");
+
+  const after = await client.prompt(running.sessionId, [
+    { type: "text", text: "Reply with exactly the word AFTER and nothing else." },
+  ]);
+  assert.equal(after, "end_turn", "a cancelled session must still accept the next turn");
+});
+
 // End to end through the endpoint surface the dispatcher actually calls, rather than through
 // the client underneath it.
 test("live: the endpoint runs a turn and reports its terminal", { skip }, async (t) => {
