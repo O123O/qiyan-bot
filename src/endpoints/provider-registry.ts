@@ -44,6 +44,11 @@ export interface ProviderCapabilities {
   // how an existing goal behaves: a provider that answers false here has no goal surface, so
   // asking it for one is not a question it can decline politely -- it is a refusal that fails
   // whatever was asking, including the status read that every dashboard poll performs.
+  //
+  // A provider without goals answers a goal read with `known: false`, which for it is PERMANENT.
+  // For a provider that HAS goals the same `known: false` is transient -- a scan budget ran out
+  // and the next poll may resolve it. No consumer retries on unknown today; one that did would
+  // loop forever here, so it must bound itself by this flag rather than by the reading.
   readonly supportsGoals: boolean;
 }
 

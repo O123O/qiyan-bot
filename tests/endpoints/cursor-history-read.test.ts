@@ -32,6 +32,39 @@ class FakeAcp {
   emit(sessionId: string, update: Record<string, unknown>): void { this.onUpdate({ sessionId, update }); }
 }
 
+// The reader asks for 12 turns a time and walks older pages only while `nextCursor` is
+// non-null. A runtime that always answered null capped a worker's readable transcript at its
+// newest 12 turns: healthy-looking, and quietly missing everything before that.
+test("a transcript longer than one reader page is readable in full", async () => {
+  let acp!: FakeAcp;
+  const endpoint = new CursorRuntime({
+    id: "cursor-local",
+    createClient: (handlers) => { acp = new FakeAcp(handlers.onUpdate); return acp as unknown as AcpClient; },
+  });
+  await endpoint.start();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  for (let turn = 0; turn < 20; turn += 1) {
+    await endpoint.request("turn/start", {
+      threadId: "session-1", clientUserMessageId: `ctx:${turn}`,
+      input: [{ type: "text", text: `question ${turn}` }],
+    });
+    acp.emit("session-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `answer ${turn}` } });
+    acp.settle("session-1", "end_turn");
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  const page = await readReadyWorkerTurns(
+    {
+      withReadyWorkLease: async (_id, run) => await run(undefined as never),
+      request: (_id, method, params) => endpoint.request(method, params),
+    },
+    "cursor-local", "session-1", 50, undefined, new AbortController().signal,
+  );
+  const bodies = page.messages.map((message) => message.body);
+  assert.ok(bodies.includes("question 0"), "the oldest turn should still be reachable");
+  assert.ok(bodies.includes("answer 19"), "the newest turn should be present");
+});
+
 test("a cursor worker's turn reaches the reader as a question and an answer", async () => {
   let acp!: FakeAcp;
   const endpoint = new CursorRuntime({

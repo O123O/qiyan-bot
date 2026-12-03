@@ -26,6 +26,12 @@ import { webUiStatePath, writeWebUiState } from "../../src/webui/webui-state.ts"
 // message to a worker and get an answer back — which crosses the tool layer, the session
 // registry, the durable operation store, the delivery path and the web surface. This does that.
 //
+// Unlike tests/integration/mcp-production-actions.test.ts, this does NOT require the service to
+// be stopped. That guard exists because the other harness drives the REAL endpoints and home
+// directory; this one builds its whole deployment in a temp directory with its own data dir,
+// registry, database and ephemeral ports, so it contends with a running qiyan-bot for nothing.
+// It does create real Cursor sessions on the owner's account, in a temp project directory.
+//
 // Gated, and the skip states its reason: a skip that does not say why cannot be told from a pass.
 const assistantAuthSource = join(process.env.HOME ?? "", ".qiyan-bot", "data", "assistant-profile", "codex", "auth.json");
 

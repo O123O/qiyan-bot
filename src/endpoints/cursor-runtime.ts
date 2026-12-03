@@ -24,6 +24,9 @@ import type { EndpointLossKind, ManagedAppServerEndpoint } from "./types.ts";
 
 interface ReplayTurn {
   id: string;
+  // The turn's own terminal, not a blanket "completed": a turn is recorded the moment it starts,
+  // so the live one is in progress and an interrupted one must not read as having finished.
+  status: "inProgress" | "completed" | "interrupted";
   // `content` is present on a user message only; see the note where one is built.
   items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown }>;
 }
@@ -260,20 +263,29 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     return this.threadView(threadId, state.cwd);
   }
 
-  // History, from the replay `session/load` produced. Served as a single page: the replay is
-  // the whole conversation, so there is no later page to point a cursor at, and claiming one
-  // would invite a caller to ask for something that does not exist.
+  // The thread's conversation, PAGED. A single page is not enough even though the whole history
+  // is in memory: the shared reader asks for 12 turns at a time and walks older pages only while
+  // `nextCursor` is non-null, so returning null once capped a worker's readable transcript at
+  // its newest 12 turns — healthy-looking and quietly missing its past.
+  //
+  // The cursor is an index into this thread's history, which is stable because history is only
+  // ever appended to.
   private turnsList(params: Record<string, unknown>): Record<string, unknown> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
     const descending = params.sortDirection === "desc";
-    const turns = descending ? [...state.history].reverse() : [...state.history];
-    const limit = typeof params.limit === "number" && params.limit > 0 ? params.limit : turns.length;
+    const ordered = descending ? [...state.history].reverse() : [...state.history];
+    const limit = typeof params.limit === "number" && params.limit > 0 ? Math.trunc(params.limit) : ordered.length;
+    const offset = decodeHistoryCursor(params.cursor, ordered.length);
+    const page = ordered.slice(offset, offset + limit);
+    const next = offset + page.length;
     return {
-      data: turns.slice(0, limit).map((turn) => ({
-        id: turn.id, status: "completed", itemsView: "full", items: turn.items,
+      data: page.map((turn) => ({
+        id: turn.id, status: turn.status, itemsView: "full", items: turn.items,
       })),
-      nextCursor: null,
+      // Null only when this page reached the end. A cursor that points past the last turn would
+      // send the reader round again for nothing.
+      nextCursor: next < ordered.length ? String(next) : null,
     };
   }
 
@@ -336,6 +348,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const request = promptText(blocks);
     state.history.push({
       id: turnId,
+      status: "inProgress",
       items: request.length > 0
         ? [{ type: "userMessage", id: `${turnId}:request`, text: request, phase: "request",
             content: [{ type: "text", text: request }] }]
@@ -483,6 +496,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       const id = `replay:${state.history.length}`;
       state.history.push({
         id,
+        // A replayed turn is one the server already finished.
+        status: "completed",
         items: [{ type: "userMessage", id: `${id}:0`, text, phase: "request", content: [{ type: "text", text }] }],
       });
       return;
@@ -492,7 +507,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // An assistant message with no user message before it. Kept as its own turn rather than
       // dropped: it is something the thread actually contains.
       const id = `replay:${state.history.length}`;
-      state.history.push({ id, items: [{ type: "agentMessage", id: `${id}:0`, text, phase: "final_answer" }] });
+      state.history.push({ id, status: "completed", items: [{ type: "agentMessage", id: `${id}:0`, text, phase: "final_answer" }] });
       return;
     }
     turn.items.push({ type: "agentMessage", id: `${turn.id}:${turn.items.length}`, text, phase: "final_answer" });
@@ -516,6 +531,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // ran in this process and not only for one replayed from a previous one.
     const recorded = state.history.find((turn) => turn.id === turnId);
     if (recorded) {
+      recorded.status = status;
       for (const item of finalAnswer(items, status)) {
         recorded.items.push({ ...item, id: `${turnId}:history:${recorded.items.length}` });
       }
@@ -629,6 +645,17 @@ function inputToBlocks(input: unknown): Array<Record<string, unknown>> {
       `cursor endpoint cannot send an input item of type ${String(record.type ?? "unknown")}`);
   }
   return blocks;
+}
+
+// A history cursor is an index, and anything else is refused rather than quietly read as zero:
+// a caller handed back a cursor from another provider would otherwise silently re-read page one
+// forever, which looks like a transcript that will not advance.
+function decodeHistoryCursor(value: unknown, length: number): number {
+  if (value === undefined || value === null || value === "") return 0;
+  if (typeof value !== "string" || !/^\d+$/u.test(value)) {
+    throw new AppError("CONFIGURATION_ERROR", `cursor endpoint: invalid history cursor ${String(value)}`);
+  }
+  return Math.min(Number(value), length);
 }
 
 function requireString(value: unknown, field: string): string {
