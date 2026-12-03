@@ -258,8 +258,17 @@ export function assistantAccessWarning(mode: BotConfig["assistantSandboxMode"]):
 // to the local project workspace and in-process file handling; every other id is remote (ssh).
 // One predicate for the workspace router and worker file bridge so they
 // cannot diverge (they did — the local Claude endpoint was mis-sent through the ssh path).
-export function isLocalEndpointId(endpointId: string, localClaudeEndpointId?: string): boolean {
-  return endpointId === "local" || (localClaudeEndpointId !== undefined && endpointId === localClaudeEndpointId);
+// Every endpoint that runs ON THIS MACHINE, not just the two that existed when this was written.
+//
+// The Cursor endpoint is local by construction -- its plugin runs beside QiYan and dies with it,
+// and the catalogue refuses an ssh entry for it outright -- but it was not listed here, so the
+// web layer fell through to the "is it ssh?" branch, found a local transport, and answered
+// `undefined`. The file explorer renders that as "unknown session", and the host column fell
+// back to printing the endpoint id.
+export function isLocalEndpointId(endpointId: string, localClaudeEndpointId?: string, localCursorEndpointId?: string): boolean {
+  return endpointId === "local"
+    || (localClaudeEndpointId !== undefined && endpointId === localClaudeEndpointId)
+    || (localCursorEndpointId !== undefined && endpointId === localCursorEndpointId);
 }
 
 // The in-process host that runs local Claude sessions.
@@ -4102,7 +4111,7 @@ export async function buildProductionApp(
         // are THIS machine's. Without it the file bridge treated a Cursor worker as remote and
         // tried to ship attachments over ssh to a host that does not exist.
         const isLocalEndpoint = (id: string): boolean =>
-          isLocalEndpointId(id, localClaudeDef?.id) || (localCursorDef !== undefined && id === localCursorDef.id);
+          isLocalEndpointId(id, localClaudeDef?.id, localCursorDef?.id);
         // Reuse the ProjectWorkspacePolicy (and its SshHost + resolved-constant cache) while the
         // endpoint's remote context is unchanged. A new generation installs a fresh RemoteContext
         // (bindProjectEndpoint), so the `=== context` check rebuilds — never handing back a policy
@@ -4631,7 +4640,7 @@ export async function buildProductionApp(
             || codexRolloutLocations.get(endpointId, threadId) !== undefined;
         },
         host: (id) => {
-          if (isLocalEndpointId(id, localClaudeEndpointId)) return localHostName;
+          if (isLocalEndpointId(id, localClaudeEndpointId, localCursorEndpointId)) return localHostName;
           return endpointCatalog.definitions().find((definition) => definition.id === id)?.host ?? id;
         },
         // An endpoint that cannot be asked is not on some generation we failed to read: it is not
@@ -4653,13 +4662,13 @@ export async function buildProductionApp(
         userHome: homedir(),
         projectDir: (nickname) => {
           const session = registry.snapshot().sessions[nickname];
-          return session && isLocalEndpointId(session.endpoint, localClaudeEndpointId) ? session.project_dir : undefined;
+          return session && isLocalEndpointId(session.endpoint, localClaudeEndpointId, localCursorEndpointId) ? session.project_dir : undefined;
         },
         // Transport for a session: local (fs) or remote (ssh host from the endpoint catalog).
         fileTarget: (nickname) => {
           const session = registry.snapshot().sessions[nickname];
           if (!session) return undefined;
-          if (isLocalEndpointId(session.endpoint, localClaudeEndpointId)) return { transport: "local", projectDir: session.project_dir };
+          if (isLocalEndpointId(session.endpoint, localClaudeEndpointId, localCursorEndpointId)) return { transport: "local", projectDir: session.project_dir };
           const definition = endpointCatalog.definitions().find((d) => d.id === session.endpoint);
           return definition?.transport === "ssh" && definition.host ? { transport: "remote", projectDir: session.project_dir, host: definition.host } : undefined;
         },
@@ -4775,6 +4784,11 @@ export async function buildProductionApp(
           await renderDashboardSafely();
           const mapping = registry.get(args.nickname);
           if (!mapping || mapping.mapping_id !== mappingId) throw new AppError("OPERATION_UNCERTAIN", "created session mapping was not committed");
+          // A session that has just been created has no projection: the resume loop ran before it
+          // existed, no turn has happened, and nothing has been set. Without this the panel shows
+          // a brand new worker as unknown -- which is the first thing anyone looks at -- until its
+          // first turn. Backgrounded after the result, like every other refresh.
+          refreshOptionProjectionFor(endpointId);
           return { nickname: args.nickname, mapping_id: mapping.mapping_id };
         });
       },
@@ -4825,6 +4839,8 @@ export async function buildProductionApp(
         await renderDashboardSafely();
         const mapping = registry.get(args.nickname);
         if (!mapping || mapping.mapping_id !== mappingId) throw new AppError("OPERATION_UNCERTAIN", "adopted session mapping was not committed");
+        // Same as create: an adopted session is new to the registry, so nothing has projected it.
+        refreshOptionProjectionFor(endpointId);
         return { nickname: args.nickname, mapping_id: mapping.mapping_id };
       },
       rename_session: async (args, context) => {

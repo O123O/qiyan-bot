@@ -112,7 +112,15 @@ function requestText(events: ReadonlyArray<{ payload: unknown }>): string {
 // a result still said things, and reporting nothing would be a transcript that lies by omission.
 function answerTexts(result: string | null | undefined, events: ReadonlyArray<{ payload: unknown }>): string[] {
   if (typeof result === "string" && result.length > 0) return [result];
-  const texts: string[] = [];
+  // THE STREAMED PARTS ARE TOKEN-LEVEL DELTAS, NOT MESSAGES. Measured against a real stored run:
+  // one short answer arrived as 66 parts -- "No", " personal", " Git", "/de", "velopment". An
+  // earlier version pushed each part as its own turn item, so the owner's panel showed 66
+  // messages of a word or half a word each and a cancelled turn became a wall of fragments.
+  //
+  // `"/de"` + `"velopment"` is what settles the question: neither is a snapshot of the answer so
+  // far, so they CONCATENATE. Joining them yields the one message the owner actually received,
+  // which is also the shape the `result` branch above returns.
+  let text = "";
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null) continue;
@@ -125,11 +133,11 @@ function answerTexts(result: string | null | undefined, events: ReadonlyArray<{ 
     for (const part of content) {
       if (typeof part === "object" && part !== null && (part as { type?: unknown }).type === "text"
         && typeof (part as { text?: unknown }).text === "string") {
-        texts.push((part as { text: string }).text);
+        text += (part as { text: string }).text;
       }
     }
   }
-  return texts;
+  return text.length > 0 ? [text] : [];
 }
 
 // Oldest first, which is the order `thread/turns/list` pages over.

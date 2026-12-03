@@ -47,20 +47,27 @@ test("a turn is read as the owner's question and the worker's final answer", asy
 
 // A run that ended without a result still said things. Reporting nothing would be a transcript
 // that lies by omission.
-test("a run with no result falls back to what it streamed", async () => {
+//
+// The streamed parts are TOKEN-LEVEL DELTAS, not messages, measured against a real stored run:
+// one short answer arrived as 66 parts, among them `"/de"` followed by `"velovement"`-style
+// fragments that are plainly halves of a word. This test used to assert one transcript item per
+// part, so it agreed with a reader that turned a one-sentence answer into 66 messages of a word
+// each -- which is exactly what the owner saw in the panel. The fragments CONCATENATE.
+test("a run with no result joins the streamed deltas into the one message they spell", async () => {
   const history = await readAgentHistory(store(
     [{ runId: "run-1", turnNumber: 1, status: "error", result: null }],
     {
       "run-1": [
         sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "go" }] } }),
-        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "starting" }] } }),
-        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "failed here" }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "No" }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: " Git/de" }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "velopment" }] } }),
       ],
     },
   ), "agent-1");
 
   assert.deepEqual(history[0]!.items.map((item) => `${item.phase}:${item.text}`), [
-    "request:go", "response:starting", "final_answer:failed here",
+    "request:go", "final_answer:No Git/development",
   ]);
 });
 

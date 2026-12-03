@@ -150,7 +150,7 @@ function requestText(events) {
 }
 function answerTexts(result, events) {
   if (typeof result === "string" && result.length > 0) return [result];
-  const texts = [];
+  let text = "";
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null) continue;
@@ -162,11 +162,11 @@ function answerTexts(result, events) {
     if (!Array.isArray(content)) continue;
     for (const part of content) {
       if (typeof part === "object" && part !== null && part.type === "text" && typeof part.text === "string") {
-        texts.push(part.text);
+        text += part.text;
       }
     }
   }
-  return texts;
+  return text.length > 0 ? [text] : [];
 }
 async function readAgentHistory(store, agentId, options = {}) {
   let runs;
