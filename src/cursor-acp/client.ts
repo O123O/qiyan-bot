@@ -46,10 +46,17 @@ export interface AcpClientOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly onUpdate: (update: AcpUpdate) => void;
   readonly onExit: (reason: string) => void;
-  // Answered for every tool the agent asks permission for. `allow_once` is chosen over
-  // `allow_always` on purpose: `allow_always` writes a lasting rule into the OWNER's Cursor
-  // configuration, which is state outside QiYan that QiYan would be changing on their behalf.
-  readonly onPermission?: (request: Record<string, unknown>) => void;
+  // Called for every tool the agent asks permission for, so an approval QiYan made on the
+  // owner's behalf is answerable from the operational log rather than invisible.
+  readonly onPermission?: (request: Record<string, unknown>, decision: "approved" | "refused") => void;
+  // Whether to approve tool permission requests. True for an ordinary worker: the alternatives
+  // are hanging an unattended turn forever or killing useful work. FALSE for Cursor's read-only
+  // modes, where approving would make `plan` and `ask` do the opposite of what their names say
+  // — an owner who chose a read-only mode did not ask QiYan to approve edits for them.
+  //
+  // When it approves it picks `allow_once`, never `allow_always`: `allow_always` writes a
+  // lasting rule into the OWNER's own Cursor configuration, which is state outside QiYan.
+  readonly approveTools?: boolean;
   // How long an ORDINARY request may take. Overridable so a test can prove that a prompt
   // outlives it rather than asserting the exemption against a two-minute wall clock.
   readonly requestTimeoutMs?: number;
@@ -135,6 +142,14 @@ export class AcpClient {
     this.pending.clear();
     child.stdin.end();
     child.kill("SIGTERM");
+    // Escalated rather than assumed. A `cursor-agent` that ignores SIGTERM would otherwise be
+    // leaked, and this codebase does not take a stop on trust anywhere else.
+    await new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
+      const timer = setTimeout(() => { child.kill("SIGKILL"); resolve(); }, 5000);
+      timer.unref?.();
+      child.once("exit", () => { clearTimeout(timer); resolve(); });
+    });
   }
 
   async newSession(cwd: string): Promise<AcpSession> {
@@ -268,15 +283,17 @@ export class AcpClient {
       this.send({ jsonrpc: "2.0", id, error: { code: -32601, message: `qiyan does not implement ${method}` } });
       return;
     }
-    this.options.onPermission?.(params);
     const options = Array.isArray(params.options) ? params.options as AcpPermissionOption[] : [];
-    // `allow_once` is preferred over `allow_always` deliberately: `allow_always` persists a rule
-    // into the owner's own Cursor configuration, which is state outside QiYan.
-    const allow = options.find((option) => option.kind === "allow_once")
-      ?? options.find((option) => option.kind === "allow_always");
+    const allow = this.options.approveTools === false
+      ? undefined
+      // `allow_once` before `allow_always` deliberately; see `approveTools`.
+      : options.find((option) => option.kind === "allow_once")
+        ?? options.find((option) => option.kind === "allow_always");
+    this.options.onPermission?.(params, allow ? "approved" : "refused");
     if (!allow) {
-      // No allow option offered. Cancelling is the honest answer: selecting a reject option
-      // QiYan was not offered would be inventing one, and never answering would hang the turn.
+      // Either this endpoint does not approve tools, or no allow option was offered. Answering
+      // `cancelled` ends the request honestly: selecting a reject option QiYan was not offered
+      // would be inventing one, and never answering would hang the turn forever.
       this.send({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
       return;
     }

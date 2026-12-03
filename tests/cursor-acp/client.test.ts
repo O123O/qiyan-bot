@@ -78,9 +78,9 @@ process.stdin.on("data", (chunk) => {
 if (process.env.FAKE_EXIT === "1") setTimeout(() => process.exit(3), 50);
 `;
 
-async function fakeServer(t: test.TestContext, env: NodeJS.ProcessEnv = {}, requestTimeoutMs?: number): Promise<{
-  client: AcpClient; updates: AcpUpdate[]; exits: string[];
-}> {
+async function fakeServer(
+  t: test.TestContext, env: NodeJS.ProcessEnv = {}, requestTimeoutMs?: number, approveTools?: boolean,
+): Promise<{ client: AcpClient; updates: AcpUpdate[]; exits: string[]; decisions: string[] }> {
   const dir = await mkdtemp(join(tmpdir(), "qiyan-acp-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const script = join(dir, "fake-acp.mjs");
@@ -90,14 +90,17 @@ async function fakeServer(t: test.TestContext, env: NodeJS.ProcessEnv = {}, requ
   await writeFile(command, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "fake-1.0"; exit 0; fi\nexec "${process.execPath}" "${script}"\n`, { mode: 0o700 });
   const updates: AcpUpdate[] = [];
   const exits: string[] = [];
+  const decisions: string[] = [];
   const client = new AcpClient({
     command, cwd: dir, env: { ...process.env, ...env },
     ...(requestTimeoutMs === undefined ? {} : { requestTimeoutMs }),
+    ...(approveTools === undefined ? {} : { approveTools }),
     onUpdate: (update) => { updates.push(update); },
     onExit: (reason) => { exits.push(reason); },
+    onPermission: (_request, decision) => { decisions.push(decision); },
   });
   t.after(() => client.stop());
-  return { client, updates, exits };
+  return { client, updates, exits, decisions };
 }
 
 test("the handshake succeeds and the digest identifies the cli that answered", async (t) => {
@@ -119,12 +122,26 @@ test("a build without loadSession is refused at the handshake, by name", async (
 // `allow_always` would write a lasting rule into the OWNER's Cursor configuration — state
 // outside QiYan. The client must pick `allow_once` even when `allow_always` is offered first.
 test("a tool permission is answered with allow_once, never allow_always", async (t) => {
-  const { client, updates } = await fakeServer(t);
+  const { client, updates, decisions } = await fakeServer(t);
   await client.start();
   const stopReason = await client.prompt("s-1", [{ type: "text", text: "go" }]);
   assert.equal(stopReason, "end_turn");
   const echoed = updates.map((update) => String((update.update.content as { text?: string } | undefined)?.text ?? ""));
   assert.deepEqual(JSON.parse(echoed[0]!), { outcome: { outcome: "selected", optionId: "once" } });
+  // Every approval QiYan makes on the owner's behalf is reported, not silent.
+  assert.deepEqual(decisions, ["approved"]);
+});
+
+// An owner who configured `plan` or `ask` chose a read-only session. Approving a tool there
+// would make the setting do the opposite of what its name promises.
+test("a read-only mode refuses the tool instead of approving it, and still answers", async (t) => {
+  const { client, updates, decisions } = await fakeServer(t, {}, undefined, false);
+  await client.start();
+  const stopReason = await client.prompt("s-1", [{ type: "text", text: "go" }]);
+  assert.equal(stopReason, "end_turn");
+  assert.deepEqual(decisions, ["refused"]);
+  const echoed = updates.map((update) => String((update.update.content as { text?: string } | undefined)?.text ?? ""));
+  assert.deepEqual(JSON.parse(echoed[0]!), { outcome: { outcome: "cancelled" } });
 });
 
 test("a method the server does not have becomes UNSUPPORTED_CAPABILITY, not a generic failure", async (t) => {

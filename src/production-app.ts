@@ -3807,11 +3807,14 @@ export async function buildProductionApp(
             env: cursorAgentEnv(process.env),
             onUpdate: (update) => { handlers.onUpdate(update); },
             onExit: (reason) => { handlers.onExit(reason); },
-            // Observability only: the permission is answered inside the client, which picks
-            // `allow_once` so nothing is written into the owner's own Cursor configuration.
-            onPermission: (request) => reportOperationalSafely(report, {
+            // Cursor's own read-only modes are honoured rather than overridden: approving a
+            // tool in `plan` or `ask` would make the setting do the opposite of its name.
+            approveTools: localCursorDef.mode !== "plan" && localCursorDef.mode !== "ask",
+            // Every decision QiYan makes on the owner's behalf is answerable from the log. The
+            // choice itself is made inside the client, which never picks `allow_always`.
+            onPermission: (request, decision) => reportOperationalSafely(report, {
               level: "info", code: "cursor_tool_permission", component: "cursor_acp",
-              reason: String((request.toolCall as { title?: unknown } | undefined)?.title ?? "tool call"),
+              reason: `${decision}: ${String((request.toolCall as { title?: unknown } | undefined)?.title ?? "tool call")}`,
             }),
           }),
         });
