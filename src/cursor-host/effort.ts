@@ -124,9 +124,14 @@ export function resolveStoredEffort(parameter: EffortParameter, stored: string):
 // different vocabulary (`300k`, `1m`) and no cross-provider ladder: QiYan reports the declared
 // values and sets one of them, and never ranks them.
 //
-// NOTE for the owner, not for the code: every `1m` variant the catalogue declares is
-// `isMaxMode: true`, which is a PRICING change, not only a size one.
-const CONTEXT_PARAMETER_IDS = new Set(["context", "context_length", "context_len"]);
+// Values differ per model -- `300k|1m` on one, `256k|500k` on grok-4.7 -- so nothing here may
+// assume a pair. NOTE for the owner, not for the code: every `1m` variant the catalogue declares
+// is `isMaxMode: true`, which is a PRICING change, not only a size one.
+// One id, because one id is what the catalogue declares. Verified against the live catalogue on
+// 2026-12-03: the complete parameter set across 53 models is `context`, `effort`, `fast`,
+// `optimize_for`, `reasoning`, `reasoning_effort`, `thinking`. Listing spellings Cursor does not
+// use would be inventing a contract rather than reading one.
+const CONTEXT_PARAMETER_IDS = new Set(["context"]);
 
 export function contextParameter(parameters: unknown): EffortParameter | undefined {
   if (!Array.isArray(parameters)) return undefined;

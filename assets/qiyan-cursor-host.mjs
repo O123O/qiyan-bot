@@ -99,7 +99,7 @@ function resolveStoredEffort(parameter, stored) {
   }
   return resolveEffort(parameter, stored);
 }
-var CONTEXT_PARAMETER_IDS = /* @__PURE__ */ new Set(["context", "context_length", "context_len"]);
+var CONTEXT_PARAMETER_IDS = /* @__PURE__ */ new Set(["context"]);
 function contextParameter(parameters) {
   if (!Array.isArray(parameters)) return void 0;
   for (const raw of parameters) {
