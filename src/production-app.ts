@@ -4849,6 +4849,16 @@ export async function buildProductionApp(
             // from a message the owner sent directly, which is the one case that must stay
             // silent. QiYan then had to reason about why a completion it was waiting for never
             // arrived.
+            //
+            // CONSEQUENCE, because it looks like a bug otherwise: on a provider whose steer
+            // FOLDS INTO the running turn (Cursor), this record is a no-op -- the turn already
+            // has a supervisor, and `record` leaves the first operation owning it. So the
+            // steering operation ends up with NO delegated-turn row and nothing ever wakes it.
+            // That is correct and deliberate. Its tool call already returned when the steer was
+            // accepted, one turn produces one answer, and the owner route is a singleton, so the
+            // answer reaches the owner through the first operation's wake whichever context
+            // asked. Do NOT "fix" the missing row by giving the steer one: that puts two
+            // supervisors on one answer, which is the thing the table's primary key prevents.
             onTurnAccepted: ({ session, turnId }: { session: RegistrySession; turnId: string }) => {
               assistantDelegatedTurns.record({
                 endpointId: session.endpoint,
@@ -6262,6 +6272,16 @@ export async function buildProductionApp(
           const expectedThread = args.thread_id as string | undefined ?? (operation.kind === "create_session" ? checkpoint?.threadId : undefined);
           const expectedDir = project?.path;
           if (!session && operation.kind === "create_session" && checkpoint?.dispatchStarted === true && !checkpoint.threadId && project) {
+            // A provider whose threads cannot be found again by creation source cannot answer
+            // this question, and an empty list from it is not evidence of anything. Claiming it
+            // proved the thread was not created is a claim QiYan is not entitled to make -- and
+            // it is actively harmful: it reported a Cursor startup defect as a fact about
+            // discovery and sent debugging at the wrong layer entirely.
+            if (!providerRegistry.describe(recoveryEndpointId)?.capabilities.threadsDiscoverableBySource) {
+              failRecoveredNoEffect(operation.id,
+                `QiYan cannot determine whether the worker thread was created: a ${providerRegistry.providerId(recoveryEndpointId)} endpoint cannot find a thread by its creation source. If a thread was created it is now unmanaged.`);
+              return;
+            }
             const candidates = (await discovery.list({ endpointId: recoveryEndpointId, cwd: project.path, limit: 100 }, lease)).sessions
               .filter((candidate) => candidate.threadSource === operation.id && !candidate.archived);
             if (candidates.length === 0) {

@@ -44,6 +44,16 @@ export interface ProviderCapabilities {
   // the owner it "will use" it on the next turn, and then failed that turn. A refusal the owner
   // reads at the moment they ask is the whole point.
   readonly supportsReasoningEffort: boolean;
+  // Whether a thread this provider created can be FOUND AGAIN by the creation source QiYan
+  // stamped on it. Recovery uses this to decide whether an empty discovery result is evidence.
+  //
+  // False for Cursor: it has nowhere to persist caller metadata on an agent, so `threadSource`
+  // lives in the runtime's memory and `thread/list` answers an empty page. An empty result
+  // therefore means "this provider cannot answer", not "no such thread exists" -- and recovery
+  // used to read it as the second. That false proof is not harmless: it dressed an unrelated
+  // defect (an agent id read as undefined) up as "worker discovery proved the requested thread
+  // was not created", and sent a whole debugging session at discovery instead of at the cause.
+  readonly threadsDiscoverableBySource: boolean;
   // A goal is advanced by the runtime's own end-of-turn hook inside a live session, so a
   // restart leaves the worker idle with an active goal and nothing to advance it. A goal that
   // lives in a backend which drives its own continuations does not need this.
@@ -80,6 +90,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
     turnIdIsClientMessageId: false,
     settingsSettablePerSession: true,
     supportsReasoningEffort: true,
+    threadsDiscoverableBySource: true,
     goalNeedsRestartResume: false,
   },
 };
@@ -96,6 +107,7 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
     turnIdIsClientMessageId: true,
     supportsReasoningEffort: true,
     settingsSettablePerSession: true,
+    threadsDiscoverableBySource: true,
     goalNeedsRestartResume: true,
   },
 };
@@ -137,6 +149,9 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     settingsSettablePerSession: true,
     // Cursor has no separate reasoning effort; it is part of the model id.
     supportsReasoningEffort: false,
+    // The SDK has nowhere to persist a creation source on an agent, so `thread/list` cannot
+    // answer "which thread did operation X create" and returns an empty page.
+    threadsDiscoverableBySource: false,
     // Moot: `supportsGoals` is false, so no goal of Cursor's ever needs resuming. The goal
     // machinery exists inside Cursor — `CreateGoalToolCall` / `UpdateGoalToolCall` are tools the
     // MODEL calls — but no client, over any transport QiYan uses, can set, read or clear one.

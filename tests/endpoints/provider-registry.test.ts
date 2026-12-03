@@ -25,6 +25,7 @@ test("the built-in providers answer every capability question", () => {
     settingsPersistNatively: true,
     settingsSettablePerSession: true,
     supportsReasoningEffort: true,
+    threadsDiscoverableBySource: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
     recoveryNeedsBaselineTurn: false,
@@ -37,6 +38,7 @@ test("the built-in providers answer every capability question", () => {
     settingsPersistNatively: false,
     settingsSettablePerSession: true,
     supportsReasoningEffort: true,
+    threadsDiscoverableBySource: true,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,
@@ -53,6 +55,9 @@ test("the built-in providers answer every capability question", () => {
     // False, and NOT implied by the line above — the two were once conflated, and Cursor then
     // accepted a reasoning effort it had nowhere to put and failed the turn that used it.
     supportsReasoningEffort: false,
+    // False: Cursor cannot persist a creation source, so an empty thread list from it means
+    // "cannot answer", never "no such thread". Recovery must not read it as proof.
+    threadsDiscoverableBySource: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,
