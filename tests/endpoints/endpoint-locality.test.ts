@@ -17,3 +17,13 @@ test("isLocalEndpointId degrades to the Codex local id when no local Claude endp
   assert.equal(isLocalEndpointId("local", undefined), true);
   assert.equal(isLocalEndpointId("claude-local", undefined), false); // a real id never equals undefined
 });
+
+// The local Cursor endpoint is local by construction -- its plugin runs beside QiYan and the
+// catalogue refuses an ssh entry for it -- but the web layer did not know that, so the file
+// explorer answered `undefined` for a Cursor session and rendered "unknown session".
+test("isLocalEndpointId treats the configured local Cursor endpoint as local", () => {
+  assert.equal(isLocalEndpointId("cursor-local", "claude-local", "cursor-local"), true);
+  assert.equal(isLocalEndpointId("cursor-local", "claude-local"), false); // the bug, pinned
+  assert.equal(isLocalEndpointId("devbox", "claude-local", "cursor-local"), false);
+  assert.equal(isLocalEndpointId("cursor-local", undefined, undefined), false);
+});
