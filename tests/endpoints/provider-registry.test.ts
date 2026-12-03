@@ -21,6 +21,7 @@ const resolver = (endpointId: string): string | undefined => ({
 test("the built-in providers answer every capability question", () => {
   assert.deepEqual(CODEX_PROVIDER.capabilities, {
     historySource: "rollout",
+    supportsGoals: true,
     settingsPersistNatively: true,
     settingsSettablePerSession: true,
     requiresThreadMaterialization: true,
@@ -31,6 +32,7 @@ test("the built-in providers answer every capability question", () => {
   });
   assert.deepEqual(CLAUDE_PROVIDER.capabilities, {
     historySource: "ready-work",
+    supportsGoals: true,
     settingsPersistNatively: false,
     settingsSettablePerSession: true,
     requiresThreadMaterialization: false,
@@ -41,6 +43,8 @@ test("the built-in providers answer every capability question", () => {
   });
   assert.deepEqual(CURSOR_PROVIDER.capabilities, {
     historySource: "plugin",
+    // Cursor has no goal surface over ACP, and underneath, goals are tools the MODEL calls.
+    supportsGoals: false,
     settingsPersistNatively: false,
     // True over ACP: `session/set_model` and `session/set_mode` apply to a session that already
     // exists. The `@cursor/sdk` transport this replaced fixed the model at agent creation.

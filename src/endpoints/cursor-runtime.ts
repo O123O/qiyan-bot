@@ -24,11 +24,17 @@ import type { EndpointLossKind, ManagedAppServerEndpoint } from "./types.ts";
 
 interface ReplayTurn {
   id: string;
-  items: Array<{ type: string; id: string; text: string; phase: string }>;
+  // `content` is present on a user message only; see the note where one is built.
+  items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown }>;
 }
 
 interface ThreadState {
   cwd: string;
+  // The caller's creation nonce, echoed back on every view of this thread. `thread/start`
+  // always carries one and `requireFreshThread` rejects a thread that does not return it, so a
+  // runtime that ignored it could never create a session at all. Held in memory because ACP has
+  // nowhere to persist caller metadata on a session.
+  threadSource?: string;
   // The last turn to settle, so an event that arrives between turns still has an item to hang
   // off rather than being unreportable.
   lastTurnId?: string;
@@ -37,7 +43,10 @@ interface ThreadState {
   // Live subagents, keyed by their own session id. Counted by `quiesce`, because a swap that
   // retires a process with a subagent still working would strand it.
   subagents: Map<string, string>;
-  // Replayed history from `session/load`, in order. Serves `thread/turns/list`.
+  // This thread's conversation, in order, serving `thread/turns/list`. Two sources, and both
+  // are needed: the replay `session/load` produces for a thread resumed from a previous process,
+  // and the turns that happen HERE. Recording only the replay would leave a worker's history
+  // empty until QiYan restarted, which is the opposite of when it is wanted.
   history: ReplayTurn[];
   // True only while THIS thread's `session/load` is replaying. Per-thread rather than one field
   // on the runtime: nothing serializes two loads — work leases are per-RPC — and a single field
@@ -195,9 +204,11 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // provider. There is no window in which the thread is nameable but not durable.
   private async threadStart(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const cwd = requireString(params.cwd, "cwd");
+    const threadSource = typeof params.threadSource === "string" ? params.threadSource : undefined;
     const session = await this.requireClient().newSession(cwd);
     const state: ThreadState = {
       cwd, running: [], items: new Map(), subagents: new Map(), history: [],
+      ...(threadSource === undefined ? {} : { threadSource }),
       ...(session.models?.availableModels ? { models: session.models.availableModels } : {}),
       ...(session.models?.currentModelId ? { currentModelId: session.models.currentModelId } : {}),
     };
@@ -315,6 +326,21 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       state.currentModelId = params.model;
     }
     state.running.push(turnId);
+    // The owner's own words enter the history now, not when the turn settles: an interrupted or
+    // failed turn still happened, and a transcript that omits the question but keeps the answer
+    // is worse than one that shows both.
+    // A userMessage carries `content`, as an array of typed parts — NOT a bare `text` field.
+    // The conversation reader reads `item.content` for a user message and `item.text` for an
+    // agent one, and an item in the wrong shape is dropped without a word: the transcript simply
+    // shows the answer with no question above it.
+    const request = promptText(blocks);
+    state.history.push({
+      id: turnId,
+      items: request.length > 0
+        ? [{ type: "userMessage", id: `${turnId}:request`, text: request, phase: "request",
+            content: [{ type: "text", text: request }] }]
+        : [],
+    });
     this.emitter.emit("notification", "turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
     // Not awaited: `session/prompt` resolves only when the turn reaches a terminal state, while
     // `turn/start` has to answer now with the id the caller will track. The terminal is
@@ -381,6 +407,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       thread: {
         id: threadId,
         cwd,
+        // Echoed, not invented: the caller compares it to the nonce it sent.
+        threadSource: state?.threadSource ?? null,
         itemsView: "full",
         status: { type: busy ? "active" : "idle" },
         ...(busy ? { activeTurnId: state?.running[0] } : {}),
@@ -453,7 +481,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   private recordHistory(state: ThreadState, kind: string, text: string): void {
     if (kind === "user_message_chunk") {
       const id = `replay:${state.history.length}`;
-      state.history.push({ id, items: [{ type: "userMessage", id: `${id}:0`, text, phase: "request" }] });
+      state.history.push({
+        id,
+        items: [{ type: "userMessage", id: `${id}:0`, text, phase: "request", content: [{ type: "text", text }] }],
+      });
       return;
     }
     const turn = state.history.at(-1);
@@ -481,6 +512,14 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     state.lastTurnId = turnId;
     const items = state.items.get(turnId) ?? [];
     state.items.delete(turnId);
+    // What the worker said joins its own history, so `thread/turns/list` answers for a turn that
+    // ran in this process and not only for one replayed from a previous one.
+    const recorded = state.history.find((turn) => turn.id === turnId);
+    if (recorded) {
+      for (const item of finalAnswer(items, status)) {
+        recorded.items.push({ ...item, id: `${turnId}:history:${recorded.items.length}` });
+      }
+    }
     // A subagent is spawned inside the turn that started it, so the turn ending ends them.
     // Clearing here means one dropped state update cannot leave a session unswappable forever.
     if (state.subagents.size > 0) {
@@ -541,6 +580,12 @@ function finalAnswer(
   const last = items.map((item, index) => ({ item, index })).filter(({ item }) => item.type === "agentMessage").at(-1);
   if (!last) return [...items];
   return items.map((item, index) => (index === last.index ? { ...item, phase: "final_answer" } : item));
+}
+
+// The text of a prompt as the owner sent it. Attachment blocks carry no text of their own, so a
+// prompt that is only an attachment records an empty request rather than a misleading one.
+function promptText(blocks: ReadonlyArray<Record<string, unknown>>): string {
+  return blocks.map((block) => (typeof block.text === "string" ? block.text : "")).join("");
 }
 
 function chunkText(content: unknown): string {

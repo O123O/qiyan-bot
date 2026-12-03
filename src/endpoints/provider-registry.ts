@@ -40,6 +40,11 @@ export interface ProviderCapabilities {
   // restart leaves the worker idle with an active goal and nothing to advance it. A goal that
   // lives in a backend which drives its own continuations does not need this.
   readonly goalNeedsRestartResume: boolean;
+  // Whether this provider has goals AT ALL. Distinct from `goalNeedsRestartResume`, which asks
+  // how an existing goal behaves: a provider that answers false here has no goal surface, so
+  // asking it for one is not a question it can decline politely -- it is a refusal that fails
+  // whatever was asking, including the status read that every dashboard poll performs.
+  readonly supportsGoals: boolean;
 }
 
 export interface ProviderDescriptor {
@@ -54,6 +59,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
   id: "codex",
   capabilities: {
     historySource: "rollout",
+    supportsGoals: true,
     settingsPersistNatively: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
@@ -68,6 +74,7 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
   id: "claude",
   capabilities: {
     historySource: "ready-work",
+    supportsGoals: true,
     settingsPersistNatively: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
@@ -87,6 +94,11 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // Served by the endpoint itself, from the conversation `session/load` replays into it when
     // a thread is resumed.
     historySource: "plugin",
+    // No goal method exists on the ACP surface, and underneath, goals are created and cleared by
+    // TOOLS THE MODEL CALLS with no client entry point. QiYan can neither read nor set one, so
+    // it must not ask -- and must not report "no goal", which would be a claim it cannot make:
+    // a Cursor session may well carry a goal the model set and QiYan cannot see.
+    supportsGoals: false,
     // ACP applies a model to a live session, but nothing on the far side remembers a setting
     // QiYan asked for and has not yet applied; the runtime applies it or reports that it could
     // not.

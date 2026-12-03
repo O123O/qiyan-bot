@@ -2835,7 +2835,16 @@ export async function buildProductionApp(
       holdAssistantScheduler?: boolean;
       onManagerToolsBuilt?(
         tools: Readonly<Record<AssistantToolName, ToolHandler>>,
-        activity: { registerTool(attemptId: string): number; finishTool(attemptId: string): void },
+        activity: {
+          registerTool(attemptId: string): number;
+          finishTool(attemptId: string): void;
+          // Which attempt this PROCESS considers current. An acceptance harness writes its
+          // attempt rows directly, and the runtime keeps that choice in memory rather than
+          // reading it back from the database on every call — so without this a harness-made
+          // attempt is rejected as "not active in this process", which is the fence working
+          // correctly rather than a bug to route around.
+          activateAttempt(attemptId: string): void;
+        },
       ): void;
       onWebUiStarted?(url: string): void;
       onOperationRecoveryReady?(hooks: {
@@ -3166,15 +3175,12 @@ export async function buildProductionApp(
     signal: AbortSignal,
   ) => {
     const historySource = providerRegistry.require(endpointId).capabilities.historySource;
-    if (historySource === "plugin") {
-      // Named rather than quietly routed into another provider's reader. A plugin owns its own
-      // history and is asked for it over the protocol; until that path exists, saying so is the
-      // only honest answer — a Cursor thread read through Claude's reader would return another
-      // runtime's idea of this thread, or nothing, with no way to tell which.
-      throw new AppError("UNSUPPORTED_CAPABILITY",
-        `history for ${endpointId} is owned by its plugin, which QiYan cannot yet read`);
-    }
-    if (historySource === "ready-work") {
+    // "plugin" and "ready-work" share this reader, which asks the ENDPOINT for `thread/turns/list`
+    // rather than reaching into a transcript behind it. That is not two providers sharing a
+    // convenience: a plugin-owned history is served BY the plugin over the same method, so the
+    // reader is the same and only the source of the answer differs. (Cursor fills it from the
+    // conversation `session/load` replays into the endpoint when a thread is resumed.)
+    if (historySource === "plugin" || historySource === "ready-work") {
       return readReadyWorkerTurns({
         withReadyWorkLease: (id, run) => endpointManager.withReadyWorkLease(id, run),
         request: (id, method, params, requestSignal, lease) => pool.request(id, method, params, requestSignal, lease),
@@ -3505,6 +3511,7 @@ export async function buildProductionApp(
         options.testing?.onManagerToolsBuilt?.(tools, {
           registerTool: (attemptId) => assistant.registerTool(attemptId),
           finishTool: (attemptId) => assistant.finishTool(attemptId),
+          activateAttempt: (attemptId) => { assistant.activateAttempt(attemptId); },
         });
         mcp = new LoopbackMcpServer(tools, assistant, {
           host: config.mcpHost,
@@ -4120,6 +4127,7 @@ export async function buildProductionApp(
           (endpointId, threadId, mappingId) => mappingId === assistantMappingId
             ? assistantCurrentSettings
             : dashboardStore.facts({ endpointId, threadId }).currentSettings,
+          (id: string) => providerRegistry.require(id).capabilities.supportsGoals,
         );
         // An upstream failure that produced nothing is worth trying again; the worker used to be
         // finished for the day instead. Bounded, because a provider at capacity is not helped by
@@ -4172,7 +4180,12 @@ export async function buildProductionApp(
         });
         observations = new SessionObservationProcessor(dashboardStore, registry, sessionControls, {
           now: () => Date.now(),
-          readGoal: (endpointId, threadId) => pool.request(endpointId, "thread/goal/get", { threadId }),
+          // A provider with no goal surface is not asked; its refusal would be reported as an
+          // observation failure on every poll. `known: false` says QiYan has no reading, which
+          // is the truth: a goal its own model set is not visible to any client.
+          readGoal: (endpointId, threadId) => providerRegistry.require(endpointId).capabilities.supportsGoals
+            ? pool.request(endpointId, "thread/goal/get", { threadId })
+            : Promise.resolve({ goal: null, known: false }),
           onChanged: () => runBackground(() => renderDashboardSafely(), () => recordBackgroundFailure("dashboard rendering")),
           classifyFailure: (error) => error instanceof RpcRequestTimeoutError
             ? "retry"
@@ -4531,9 +4544,6 @@ export async function buildProductionApp(
         historyReadable: (endpointId, threadId) => {
           const capabilities = providerRegistry.describe(endpointId)?.capabilities;
           if (!capabilities) return false;
-          // A plugin-owned history is not readable from here yet, and reporting it as readable
-          // would make the Web UI offer a view that cannot be filled.
-          if (capabilities.historySource === "plugin") return false;
           return capabilities.historySource !== "rollout"
             || codexRolloutLocations.get(endpointId, threadId) !== undefined;
         },

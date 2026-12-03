@@ -97,6 +97,33 @@ test("a thread is an acp session: start returns its id and the configured model 
   assert.deepEqual(acp.calls.map((call) => call.method), ["newSession", "setModel", "setMode"]);
 });
 
+// Found by the deployment test, not by this file: `thread/start` always carries a creation
+// nonce and `requireFreshThread` rejects a thread that does not echo it, so a runtime that
+// ignored it could not create a single session in a real deployment -- while every stand-in
+// test passed, because the stand-in never asked for it.
+test("a thread echoes the creation nonce it was started with", async () => {
+  const { endpoint } = await started();
+  const view = await endpoint.request<{ thread: { threadSource: string | null } }>(
+    "thread/start", { cwd: "/work/repo", ephemeral: false, threadSource: "operation-42" },
+  );
+  assert.equal(view.thread.threadSource, "operation-42");
+  const read = await endpoint.request<{ thread: { threadSource: string | null } }>(
+    "thread/read", { threadId: "session-1" },
+  );
+  assert.equal(read.thread.threadSource, "operation-42");
+});
+
+// A thread this process did not create has no nonce to echo, and `null` says exactly that
+// rather than implying it was created by someone whose nonce happens not to match.
+test("a resumed thread reports no creation nonce rather than a wrong one", async () => {
+  const { endpoint } = await started();
+  await endpoint.request("thread/resume", { threadId: "session-old", cwd: "/work/repo" });
+  const read = await endpoint.request<{ thread: { threadSource: string | null } }>(
+    "thread/read", { threadId: "session-old" },
+  );
+  assert.equal(read.thread.threadSource, null);
+});
+
 test("an endpoint with no configured model leaves the account default alone", async () => {
   const { endpoint, acp } = await started();
   await endpoint.request("thread/start", { cwd: "/work/repo" });
@@ -186,6 +213,41 @@ test("no_progress_resume_guard settles as completed, not interrupted", async () 
 });
 
 // The finding that decided the whole transport: a second concurrent prompt CANCELS the first.
+// Found by the deployment test: history served ONLY the session/load replay, so a worker that
+// had just answered reported an empty transcript until QiYan restarted and resumed it.
+test("a turn that runs here joins the thread's own history", async () => {
+  const { endpoint, acp } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await endpoint.request("turn/start", {
+    threadId: "session-1", clientUserMessageId: "ctx:1",
+    input: [{ type: "text", text: "what is the answer" }],
+  });
+  acp.emit("session-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "forty-two" } });
+  acp.settle("session-1", "end_turn");
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const page = await endpoint.request<{ data: Array<{ id: string; items: Array<{ text: string; phase: string }> }> }>(
+    "thread/turns/list", { threadId: "session-1" },
+  );
+  assert.deepEqual(page.data.map((turn) => turn.items.map((item) => `${item.phase}:${item.text}`)), [
+    ["request:what is the answer", "final_answer:forty-two"],
+  ]);
+});
+
+// An interrupted turn still happened. A transcript that keeps the answer but drops the question
+// is worse than one that shows both.
+test("an interrupted turn still records what was asked", async () => {
+  const { endpoint, acp } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await endpoint.request("turn/start", { threadId: "session-1", clientUserMessageId: "ctx:1", input: "a question" });
+  await endpoint.request("turn/interrupt", { threadId: "session-1", turnId: "ctx:1" });
+  await new Promise((resolve) => setImmediate(resolve));
+  const page = await endpoint.request<{ data: Array<{ items: Array<{ text: string }> }> }>(
+    "thread/turns/list", { threadId: "session-1" },
+  );
+  assert.deepEqual(page.data.map((turn) => turn.items.map((item) => item.text)), [["a question"]]);
+});
+
 test("a second turn is refused rather than queued, because a concurrent prompt cancels the first", async () => {
   const { endpoint, acp } = await started();
   await endpoint.request("thread/start", { cwd: "/work/repo" });
@@ -216,6 +278,27 @@ test("interrupt cancels, and the running prompt's own cancelled result settles t
   const terminals = notes.filter((note) => note.method === "turn/completed");
   assert.equal(terminals.length, 1);
   assert.equal((terminals[0]!.params as { turn: { status: string } }).turn.status, "interrupted");
+});
+
+// The sequence the deployment test exercises and nothing else did: a turn, an interrupt, then
+// the NEXT turn. The second turn's words must be its own.
+test("the turn after an interrupt keeps its own answer", async () => {
+  const { endpoint, acp, notes } = await started();
+  await endpoint.request("thread/start", { cwd: "/work/repo" });
+  await endpoint.request("turn/start", { threadId: "session-1", clientUserMessageId: "ctx:1", input: "first" });
+  await endpoint.request("turn/interrupt", { threadId: "session-1", turnId: "ctx:1" });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  await endpoint.request("turn/start", { threadId: "session-1", clientUserMessageId: "ctx:2", input: "second" });
+  acp.emit("session-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "WEBOK" } });
+  acp.settle("session-1", "end_turn");
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const terminals = notes.filter((note) => note.method === "turn/completed")
+    .map((note) => note.params as { turn: { id: string; status: string; items?: Array<{ text: string }> } });
+  assert.deepEqual(terminals.map((terminal) => terminal.turn.id), ["ctx:1", "ctx:2"]);
+  assert.equal(terminals[1]!.turn.status, "completed");
+  assert.deepEqual(terminals[1]!.turn.items?.map((item) => item.text), ["WEBOK"]);
 });
 
 test("subagents are counted by quiesce and cleared when the turn that spawned them settles", async () => {
