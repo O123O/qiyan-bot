@@ -8,7 +8,9 @@ import type { CursorAgent, CursorRun, CursorRunResult, CursorSdk } from "../../s
 // nothing before this needed one; everything here turns on what the catalogue declares.
 
 class StubRun implements CursorRun {
-  async *[Symbol.asyncIterator](): AsyncIterator<Record<string, unknown>> {}
+  readonly id = "run-1";
+  // eslint-disable-next-line require-yield
+  stream(): AsyncIterable<never> { return (async function* () {})(); }
   async steer(): Promise<never> { throw new Error("unused"); }
   async cancel(): Promise<void> {}
   async wait(): Promise<CursorRunResult> { return { status: "finished" }; }
@@ -17,10 +19,11 @@ class StubRun implements CursorRun {
 class StubAgent implements CursorAgent {
   readonly selections: Array<unknown> = [];
   constructor(readonly agentId: string) {}
-  async send(_input: unknown, options?: { model?: unknown }): Promise<CursorRun> {
+  async send(_input: never, options?: { model?: unknown }): Promise<CursorRun> {
     this.selections.push(options?.model);
     return new StubRun();
   }
+  async summarize(): Promise<CursorRun> { return new StubRun(); }
 }
 
 function sdkWith(parameters: unknown, id = "kimi-k3"): { sdk: CursorSdk; agents: StubAgent[] } {

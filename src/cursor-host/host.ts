@@ -1,7 +1,7 @@
 import { AppError } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorModelSelection, CursorSdk } from "./sdk.ts";
-import { CANONICAL_EFFORTS, effortParameter, resolveStoredEffort } from "./effort.ts";
+import { CANONICAL_EFFORTS, contextParameter, effortParameter, resolveStoredEffort } from "./effort.ts";
 import { readAgentHistory, type CursorHistoryTurn, type LocalAgentStoreLike } from "./history.ts";
 import {
   CursorSession, type CursorSessionEvent, type CursorSessionStatus, type CursorSteerResult,
@@ -43,6 +43,12 @@ export interface CursorModelView {
   readonly id: string;
   readonly displayName?: string;
   readonly supportedReasoningEfforts: ReadonlyArray<{ reasoningEffort: string }>;
+  // What the model ITSELF declares, carried on the row so the option surface and the set-time
+  // resolver can read it without a second catalogue fetch. `supportedReasoningEfforts` beside it
+  // is QiYan's ladder, which the legacy tool validates against; two vocabularies on one row is a
+  // real cost, and it buys that tool's unchanged behaviour.
+  readonly effortParameter?: { readonly id: string; readonly values: readonly string[] };
+  readonly contextLengths?: readonly string[];
 }
 
 interface CursorCatalogueEntry {
@@ -135,6 +141,10 @@ export class LocalCursorHost {
         supportedReasoningEfforts: parameter === undefined
           ? []
           : CANONICAL_EFFORTS.map((reasoningEffort) => ({ reasoningEffort })),
+        ...(parameter === undefined ? {} : { effortParameter: parameter }),
+        ...(contextParameter(item.parameters) === undefined
+          ? {}
+          : { contextLengths: contextParameter(item.parameters)!.values }),
       };
     });
   }

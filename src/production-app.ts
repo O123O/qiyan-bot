@@ -5105,17 +5105,31 @@ export async function buildProductionApp(
       },
       set_reasoning_effort: async (args, context) => {
         assertReasoningEffortSupported(args.nickname);
-        if (args.nickname === "assistant") {
-          const identity = registry.snapshot().assistant;
-          await sessions.setEffortForIdentity(identity.endpoint, identity.thread_id, assistantMappingId, args.effort);
-        } else {
-          await sessions.setEffort(args.nickname, args.effort);
+        // Resolve, CHECKPOINT, then write. The checkpoint has to precede the write: it is what
+        // the recovery proof compares the store against, and a crash between a write of `low`
+        // and a receipt still saying `medium` would make a setting that committed read as
+        // having had no effect.
+        const identity = args.nickname === "assistant"
+          ? (() => { const it = registry.snapshot().assistant; return { endpoint: it.endpoint, thread_id: it.thread_id, mapping_id: assistantMappingId }; })()
+          : undefined;
+        const resolved = identity
+          ? await sessions.resolveEffortForIdentity(identity.endpoint, identity.thread_id, identity.mapping_id, args.effort)
+          : await sessions.resolveEffort(args.nickname, args.effort);
+        context.checkpoint({ resolved });
+        if (identity) sessions.commitEffortForIdentity(identity.endpoint, identity.thread_id, identity.mapping_id, resolved);
+        else {
+          sessions.commitEffort(args.nickname, resolved);
           dashboardStore.markDirty();
           await renderDashboardSafely();
         }
-        const body = `${args.nickname} will use reasoning effort ${args.effort} on its next turn`;
+        // The notice names what will actually run. Reporting `medium` while running `low` -- the
+        // case on a model that offers neither -- is the kind of confident wrong answer this
+        // codebase refuses elsewhere.
+        const body = resolved === args.effort
+          ? `${args.nickname} will use reasoning effort ${args.effort} on its next turn`
+          : `${args.nickname} will use reasoning effort ${resolved} on its next turn (${args.effort} is not offered by its model)`;
         prepareToolSystemNotice(context.operationId, context.attemptId, body);
-        return { pending: true };
+        return { pending: true, resolved };
       },
       get_goal: async (args) => {
         const result = await sessions.getGoal(args.nickname);
@@ -6271,9 +6285,13 @@ export async function buildProductionApp(
           const proven = provenPendingSetting(operation.kind, settings, args, operation.receipt);
           if (proven) await succeedRecovered(operation, { pending: true }, () => {
             if (args.nickname !== "assistant") dashboardStore.markDirty();
+            const recoveredEffort = (operation.receipt as { resolved?: unknown } | undefined)?.resolved;
+            const effortBody = typeof recoveredEffort === "string" && recoveredEffort !== args.effort
+              ? `${args.nickname} will use reasoning effort ${recoveredEffort} on its next turn (${args.effort} is not offered by its model)`
+              : `${args.nickname} will use reasoning effort ${args.effort} on its next turn`;
             const body = operation.kind === "set_session_model"
               ? `${args.nickname} will use model ${args.model} on its next turn`
-              : `${args.nickname} will use reasoning effort ${args.effort} on its next turn`;
+              : effortBody;
             prepareToolSystemNotice(operation.id, operation.attemptId, body);
           });
           else failRecoveredNoEffect(operation.id, "pending session setting was not committed");

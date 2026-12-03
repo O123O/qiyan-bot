@@ -119,3 +119,26 @@ export function resolveStoredEffort(parameter: EffortParameter, stored: string):
   }
   return resolveEffort(parameter, stored);
 }
+
+// Cursor's other settable dial. Separate from effort because it is a different question with a
+// different vocabulary (`300k`, `1m`) and no cross-provider ladder: QiYan reports the declared
+// values and sets one of them, and never ranks them.
+//
+// NOTE for the owner, not for the code: every `1m` variant the catalogue declares is
+// `isMaxMode: true`, which is a PRICING change, not only a size one.
+const CONTEXT_PARAMETER_IDS = new Set(["context", "context_length", "context_len"]);
+
+export function contextParameter(parameters: unknown): EffortParameter | undefined {
+  if (!Array.isArray(parameters)) return undefined;
+  for (const raw of parameters as CursorModelParameter[]) {
+    const id = typeof raw?.id === "string" ? raw.id : undefined;
+    if (id === undefined || !CONTEXT_PARAMETER_IDS.has(id)) continue;
+    const values = Array.isArray(raw.values)
+      ? (raw.values as Array<{ value?: unknown }>).flatMap((entry) =>
+        typeof entry?.value === "string" && entry.value.length > 0 ? [entry.value] : [])
+      : [];
+    if (values.length === 0) return undefined;
+    return { id, values };
+  }
+  return undefined;
+}

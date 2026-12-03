@@ -15,6 +15,7 @@ import { NativeSessionState } from "./native-session-state.ts";
 import { repairActiveTurnIdentity } from "./native-session-probe.ts";
 import { createHistoryScanBudget } from "../app-server/thread-history.ts";
 import { waitForCompactionEvidence } from "./compaction.ts";
+import { declaredEffortValues, isCanonicalEffort, resolveEffort } from "../cursor-host/effort.ts";
 
 export class SessionService {
   constructor(
@@ -402,9 +403,19 @@ export class SessionService {
     await this.setModelForIdentity(session.endpoint, session.thread_id, session.mapping_id, model);
   }
 
-  async setEffort(nickname: string, effort: string): Promise<void> {
+  async setEffort(nickname: string, effort: string): Promise<string> {
     const session = this.managed(nickname);
-    await this.setEffortForIdentity(session.endpoint, session.thread_id, session.mapping_id, effort);
+    return await this.setEffortForIdentity(session.endpoint, session.thread_id, session.mapping_id, effort);
+  }
+
+  async resolveEffort(nickname: string, effort: string): Promise<string> {
+    const session = this.managed(nickname);
+    return await this.resolveEffortForIdentity(session.endpoint, session.thread_id, session.mapping_id, effort);
+  }
+
+  commitEffort(nickname: string, resolved: string): void {
+    const session = this.managed(nickname);
+    this.commitEffortForIdentity(session.endpoint, session.thread_id, session.mapping_id, resolved);
   }
 
   async setModelForIdentity(endpointId: string, threadId: string, mappingId: string, model: string): Promise<void> {
@@ -413,7 +424,31 @@ export class SessionService {
     this.controls.setModel(endpointId, threadId, mappingId, model);
   }
 
-  async setEffortForIdentity(endpointId: string, threadId: string, mappingId: string, effort: string): Promise<void> {
+  async setEffortForIdentity(endpointId: string, threadId: string, mappingId: string, effort: string): Promise<string> {
+    const resolved = await this.resolveEffortForIdentity(endpointId, threadId, mappingId, effort);
+    this.commitEffortForIdentity(endpointId, threadId, mappingId, resolved);
+    return resolved;
+  }
+
+  /** Write an effort that has ALREADY been resolved, so a caller can checkpoint it first. */
+  commitEffortForIdentity(endpointId: string, threadId: string, mappingId: string, resolved: string): void {
+    this.controls.setEffort(endpointId, threadId, mappingId, resolved);
+  }
+
+  // Validate the owner's effort against the session's current model, and return THE VALUE TO
+  // STORE.
+  //
+  // Validation is unchanged: it is the same `supportedReasoningEfforts` check, so Claude and
+  // Codex -- which declare the whole ladder and carry no per-model effort parameter -- refuse
+  // exactly what they refused before and store exactly the word they were given.
+  //
+  // What is new applies only where a model declares its OWN effort parameter (Cursor): the
+  // canonical word is resolved to one of that model's declared values HERE, at set time, so
+  // storage holds one vocabulary -- the provider's. An earlier design left the canonical word in
+  // storage and put a second validator on the per-turn send path, which has no way to know who
+  // wrote the value: `set_option('effort','extra-high')` would store exactly and then fail the
+  // next turn.
+  async resolveEffortForIdentity(endpointId: string, threadId: string, mappingId: string, effort: string): Promise<string> {
     const available = await this.listModels(endpointId);
     const pendingModel = this.controls.settings(endpointId, threadId, mappingId).model;
     const configuredModel = pendingModel ?? this.observedSettings(endpointId, threadId, mappingId).model;
@@ -428,7 +463,9 @@ export class SessionService {
     if (model?.supportedReasoningEfforts && !model.supportedReasoningEfforts.some((candidate: any) => candidate.reasoningEffort === effort || candidate === effort)) {
       throw new AppError("UNSUPPORTED_CAPABILITY", `reasoning effort ${effort} is not supported by ${model.id ?? model.model}`);
     }
-    this.controls.setEffort(endpointId, threadId, mappingId, effort);
+    const parameter = model?.effortParameter;
+    if (!parameter || !isCanonicalEffort(effort)) return effort;
+    return resolveEffort({ id: parameter.id, values: declaredEffortValues(parameter.values) }, effort);
   }
 
   // Consume the pending model/effort ONLY when the endpoint's backend persists them itself
