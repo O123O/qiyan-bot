@@ -57,8 +57,37 @@ export class AssistantDelegatedTurnStore {
         && existing.operation_id === value.operationId) {
         return { inserted: false, reactivatedTerminalEvent: false };
       }
+      // A SECOND operation asking about a turn another already supervises is not an identity
+      // change -- it is a steer that joined a turn in flight. One turn produces one answer, and
+      // the row that already exists is what wakes on it, so the later operation simply does not
+      // take ownership. The table's primary key is (endpoint, thread, turn) precisely because a
+      // turn has one supervisor; throwing here instead refused the steer outright.
+      //
+      // This only arises on a provider whose steer FOLDS INTO the running turn, as Cursor's
+      // does. Claude's steer starts a turn of its own, so it brings its own id and never lands
+      // here -- which is why this went unnoticed until a real Cursor steer ran.
+      //
+      // The mapping must still match. A different mapping on the same turn means the session
+      // identity moved underneath us, which is the thing this error was written for.
+      if (existing
+        && existing.endpoint_id === value.endpointId
+        && existing.thread_id === value.threadId
+        && existing.turn_id === value.turnId
+        && existing.mapping_id === value.mappingId
+        && existing.operation_id !== value.operationId
+        && this.operationHasNoOtherTurn(value.operationId)) {
+        return { inserted: false, reactivatedTerminalEvent: false };
+      }
       throw new AppError("OPERATION_CONFLICT", "QiYan worker-turn delegation identity changed");
     });
+  }
+
+  // True when this operation does not already supervise a DIFFERENT turn. An operation that
+  // moved from one turn to another is a real identity change and must still be refused; only an
+  // operation with no row of its own is joining a turn someone else supervises.
+  private operationHasNoOtherTurn(operationId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM assistant_delegated_turns WHERE operation_id = ?")
+      .get(operationId) === undefined;
   }
 
   backfillLastSentStarts(mappings: readonly CurrentMapping[]): number {
