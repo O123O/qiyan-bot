@@ -112,9 +112,9 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
   },
 };
 
-// Cursor runs as a `cursor-agent acp` child process (design §8). Its history is the replay that
-// `session/load` produces, which is neither a rollout nor ready-work — the reason
-// `historySource` is not a boolean.
+// Cursor runs on `@cursor/sdk` inside the `qiyan-cursor-host` plugin process (design §8). Its
+// history is served by that plugin from the SDK's own local agent store, which is neither a
+// rollout nor ready-work — the reason `historySource` is not a boolean.
 export const CURSOR_PROVIDER: ProviderDescriptor = {
   id: "cursor",
   capabilities: {
