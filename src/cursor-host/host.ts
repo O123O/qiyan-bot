@@ -16,6 +16,20 @@ export interface OpenCursorSessionRequest {
   agentId?: string;
 }
 
+// What `sessions` reports for one agent: the SDK's own row, narrowed to the fields that survive
+// a type check, so a shape change shows up as a missing field rather than as `undefined` leaking
+// into a thread row.
+export interface CursorAgentSummary {
+  readonly agentId: string;
+  readonly cwd?: string;
+  readonly name?: string;
+  readonly summary?: string;
+  readonly lastModified?: number;
+  readonly createdAt?: number;
+  readonly status?: string;
+  readonly archived: boolean;
+}
+
 export interface CursorHostOptions {
   readonly apiKey: string;
   // Opens the SDK's local agent store for a workspace. Injected so this host can be driven by a
@@ -93,6 +107,56 @@ export class LocalCursorHost {
     return items.flatMap((item) => (typeof item.id === "string" && item.id.length > 0
       ? [{ id: item.id, ...(typeof item.displayName === "string" ? { displayName: item.displayName } : {}) }]
       : []));
+  }
+
+  // The agents the SDK's own local store holds for a workspace. This answers "what Cursor
+  // sessions exist here", which is what adoption needs; it does NOT answer "which agent did
+  // operation X create", because the SDK records no creation source on an agent. The capability
+  // `threadsDiscoverableBySource` stays false for exactly that reason, and recovery still
+  // refuses rather than reading this list as proof.
+  async listAgents(request: { cwd?: string; archived?: boolean; limit?: number; cursor?: string }):
+  Promise<{ items: CursorAgentSummary[]; nextCursor?: string }> {
+    const list = this.sdk.Agent.list;
+    if (!list) throw new AppError("UNSUPPORTED_CAPABILITY", "this @cursor/sdk cannot list agents");
+    const page = await list.call(this.sdk.Agent, {
+      runtime: "local",
+      ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
+      ...(request.limit === undefined ? {} : { limit: request.limit }),
+      ...(request.cursor === undefined ? {} : { cursor: request.cursor }),
+    });
+    const wantArchived = request.archived === true;
+    const items: CursorAgentSummary[] = [];
+    for (const raw of page.items ?? []) {
+      const agentId = typeof raw.agentId === "string" ? raw.agentId : undefined;
+      if (agentId === undefined || agentId.length === 0) continue;
+      if ((raw.archived === true) !== wantArchived) continue;
+      items.push({
+        agentId,
+        ...(typeof raw.cwd === "string" ? { cwd: raw.cwd } : {}),
+        ...(typeof raw.name === "string" ? { name: raw.name } : {}),
+        ...(typeof raw.summary === "string" ? { summary: raw.summary } : {}),
+        ...(typeof raw.lastModified === "number" ? { lastModified: raw.lastModified } : {}),
+        ...(typeof raw.createdAt === "number" ? { createdAt: raw.createdAt } : {}),
+        ...(typeof raw.status === "string" ? { status: raw.status } : {}),
+        archived: raw.archived === true,
+      });
+    }
+    return { items, ...(typeof page.nextCursor === "string" ? { nextCursor: page.nextCursor } : {}) };
+  }
+
+  // Archiving is a store operation on an agent, not on a live session, so it does not require one
+  // to be open. A session QiYan still holds open is closed first: leaving it open would let a
+  // later send resurrect an agent the owner just archived.
+  async setArchived(agentId: string, archived: boolean, cwd?: string): Promise<void> {
+    const call = archived ? this.sdk.Agent.archive : this.sdk.Agent.unarchive;
+    if (!call) {
+      throw new AppError("UNSUPPORTED_CAPABILITY",
+        `this @cursor/sdk cannot ${archived ? "archive" : "unarchive"} an agent`);
+    }
+    for (const [sessionId, session] of this.sessions) {
+      if (session.agentId === agentId) await this.close(sessionId);
+    }
+    await call.call(this.sdk.Agent, agentId, ...(cwd === undefined ? [] : [{ cwd }]));
   }
 
   async send(sessionId: string, uuid: string, text: string, options?: CursorSendOptions): Promise<boolean> {

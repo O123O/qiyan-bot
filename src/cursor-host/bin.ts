@@ -115,6 +115,10 @@ async function invoke(host: LocalCursorHost, method: string, params: readonly un
     );
     case "history": return await host.history(params[0] as string, params[1] as string);
     case "models": return await host.models();
+    case "agents": return await host.listAgents(params[0] as Parameters<typeof host.listAgents>[0]);
+    case "setArchived": return await host.setArchived(
+      params[0] as string, params[1] as boolean, params[2] as string | undefined,
+    );
     case "steer": return await host.steer(params[0] as string, params[1] as string);
     case "interrupt": return await host.interrupt(params[0] as string);
     case "compact": return await host.compact(params[0] as string);

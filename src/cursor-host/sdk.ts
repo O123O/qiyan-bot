@@ -90,6 +90,19 @@ export interface CursorLocalAgentOptions {
   settingSources?: readonly string[];
 }
 
+// One row of `Agent.list`. `archived` is documented as "undefined on older shapes", so an
+// absent value means NOT archived rather than unknown -- the SDK has no third state here.
+export interface CursorAgentInfo {
+  readonly agentId?: unknown;
+  readonly name?: unknown;
+  readonly summary?: unknown;
+  readonly lastModified?: unknown;
+  readonly createdAt?: unknown;
+  readonly status?: unknown;
+  readonly archived?: unknown;
+  readonly cwd?: unknown;
+}
+
 export interface CursorAgentFactory {
   create(options: {
     apiKey: string;
@@ -105,6 +118,16 @@ export interface CursorAgentFactory {
     local?: CursorLocalAgentOptions;
     mcpServers?: Record<string, unknown>;
   }): Promise<CursorAgent>;
+  // Optional, like the model catalogue: the host pins no SDK version, so a build without these
+  // must refuse by name rather than crash on an undefined call.
+  list?(options: {
+    runtime: "local";
+    cwd?: string;
+    limit?: number;
+    cursor?: string;
+  }): Promise<{ items?: ReadonlyArray<CursorAgentInfo>; nextCursor?: string }>;
+  archive?(agentId: string, options?: { cwd?: string }): Promise<unknown>;
+  unarchive?(agentId: string, options?: { cwd?: string }): Promise<unknown>;
 }
 
 export interface CursorSdk {

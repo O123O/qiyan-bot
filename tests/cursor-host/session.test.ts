@@ -432,3 +432,50 @@ test("a session loads every ambient Cursor settings layer, on create and on resu
   assert.deepEqual(resumedLocal?.settingSources, ["all"]);
   assert.equal(resumedLocal?.cwd, "/repo");
 });
+
+// Archiving must not leave a session open on the archived agent: a later send through that
+// session would resurrect it, and the owner would have no way to tell that their archive had
+// been undone by a race rather than by someone asking.
+test("archiving an agent closes the session QiYan still holds open on it", async () => {
+  const fake = sdk();
+  const archived: Array<[string, unknown]> = [];
+  (fake.sdk.Agent as unknown as Record<string, unknown>).archive = async (id: string, options: unknown) => {
+    archived.push([id, options]);
+  };
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await cursor.open({ sessionId: "s-1", cwd: "/repo", model: "composer-2.5" });
+
+  await cursor.setArchived("agent-1", true, "/repo");
+
+  assert.deepEqual(archived, [["agent-1", { cwd: "/repo" }]]);
+  // Asserted as the host's own observable effect: the session is gone, so nothing can send
+  // through it any more. That is the property that matters, not which SDK call closed it.
+  await assert.rejects(() => cursor.send("s-1", crypto.randomUUID(), "resurrect"), /s-1/u);
+});
+
+// A build without these statics must refuse BY NAME. The host pins no SDK version, so the
+// alternative is a TypeError from calling undefined, which reads as a QiYan crash rather than
+// as a capability this SDK does not have.
+test("an SDK that cannot list or archive is refused by name, not by crashing", async () => {
+  const cursor = new LocalCursorHost(sdk().sdk, { apiKey: "key-1" });
+  await assert.rejects(() => cursor.listAgents({}), /cannot list agents/u);
+  await assert.rejects(() => cursor.setArchived("agent-1", true), /cannot archive an agent/u);
+  await assert.rejects(() => cursor.setArchived("agent-1", false), /cannot unarchive an agent/u);
+});
+
+// The SDK documents `archived` as "undefined on older shapes", so an absent value means NOT
+// archived. Reading it as unknown would hide every pre-existing agent from the default list.
+test("agents with no archived field are listed as live, not hidden", async () => {
+  const fake = sdk();
+  (fake.sdk.Agent as unknown as Record<string, unknown>).list = async () => ({
+    items: [
+      { agentId: "a-live" },
+      { agentId: "a-gone", archived: true },
+      { agentId: "" },
+    ],
+  });
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+
+  assert.deepEqual((await cursor.listAgents({})).items.map((a) => a.agentId), ["a-live"]);
+  assert.deepEqual((await cursor.listAgents({ archived: true })).items.map((a) => a.agentId), ["a-gone"]);
+});

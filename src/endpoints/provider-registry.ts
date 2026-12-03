@@ -150,7 +150,10 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // Cursor has no separate reasoning effort; it is part of the model id.
     supportsReasoningEffort: false,
     // The SDK has nowhere to persist a creation source on an agent, so `thread/list` cannot
-    // answer "which thread did operation X create" and returns an empty page.
+    // answer "which thread did operation X create". It DOES list the agents this machine holds,
+    // which is what adoption needs -- the two are different claims, and only the second is
+    // answerable. Recovery therefore still refuses rather than reading an unfiltered list as
+    // proof that its thread is or is not among them.
     threadsDiscoverableBySource: false,
     // Moot: `supportsGoals` is false, so no goal of Cursor's ever needs resuming. The goal
     // machinery exists inside Cursor — `CreateGoalToolCall` / `UpdateGoalToolCall` are tools the

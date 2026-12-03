@@ -5,6 +5,7 @@ import test from "node:test";
 import { cursorSqliteSpecifier } from "../../src/cursor-host/requirements.ts";
 import { readAgentHistory } from "../../src/cursor-host/history.ts";
 import { CursorSession, CURSOR_SETTING_SOURCES } from "../../src/cursor-host/session.ts";
+import { LocalCursorHost } from "../../src/cursor-host/host.ts";
 
 // The spellings this host reads off @cursor/sdk, checked against the SDK'S OWN DECLARATIONS
 // rather than against a stand-in written from the same assumption.
@@ -163,3 +164,38 @@ test("the settings layers this host asks for are layers the SDK declares", { ski
     assert.ok(declared.includes(source), `the SDK does not declare the settings layer ${source}`);
   }
 });
+
+// Both sides: a row spelled the way `SDKAgentInfo` declares it, driven through the host's own
+// list. Three defects in this provider came from reading a field the SDK does not have
+// (`id` for `agentId`), each confirmed by a fake that agreed with the mistake. `lastModified`
+// and `summary` are the same shape of risk, and a list that silently produced `updatedAt: 0`
+// and an empty preview would look like a machine with old, nameless sessions rather than a bug.
+test("the agent-list fields this host reads are the fields the SDK declares", { skip }, async () => {
+  const text = await declaration("agent.d.ts");
+  const info = /export type SDKAgentInfo = \{([^}]*)\}/u.exec(text);
+  assert.ok(info, "SDKAgentInfo should be declared");
+  const fields = [...info[1]!.matchAll(/^\s*(\w+)\??:/gmu)].map((match) => match[1]!);
+  for (const field of ["agentId", "summary", "lastModified", "archived"]) {
+    assert.ok(fields.includes(field), `SDKAgentInfo should declare ${field}`);
+  }
+
+  const host = new LocalCursorHost({
+    Agent: {
+      create: async () => { throw new Error("unused"); },
+      resume: async () => { throw new Error("unused"); },
+      list: async () => ({ items: [Object.fromEntries(fields.map((field) => [field, declaredValue(field)]))] }),
+    },
+  } as never, { apiKey: "key" });
+
+  const [row] = (await host.listAgents({})).items;
+  assert.equal(row?.agentId, "agent-from-declaration");
+  assert.equal(row?.lastModified, 1234);
+  assert.equal(row?.summary, "summary-from-declaration");
+});
+
+function declaredValue(field: string): unknown {
+  if (field === "archived") return false;
+  if (field === "lastModified" || field === "createdAt") return 1234;
+  if (field === "agentId") return "agent-from-declaration";
+  return `${field}-from-declaration`;
+}

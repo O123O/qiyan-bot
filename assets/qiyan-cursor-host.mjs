@@ -439,6 +439,55 @@ var LocalCursorHost = class {
     const items = await list.call(this.sdk.Cursor.models);
     return items.flatMap((item) => typeof item.id === "string" && item.id.length > 0 ? [{ id: item.id, ...typeof item.displayName === "string" ? { displayName: item.displayName } : {} }] : []);
   }
+  // The agents the SDK's own local store holds for a workspace. This answers "what Cursor
+  // sessions exist here", which is what adoption needs; it does NOT answer "which agent did
+  // operation X create", because the SDK records no creation source on an agent. The capability
+  // `threadsDiscoverableBySource` stays false for exactly that reason, and recovery still
+  // refuses rather than reading this list as proof.
+  async listAgents(request) {
+    const list = this.sdk.Agent.list;
+    if (!list) throw new AppError("UNSUPPORTED_CAPABILITY", "this @cursor/sdk cannot list agents");
+    const page = await list.call(this.sdk.Agent, {
+      runtime: "local",
+      ...request.cwd === void 0 ? {} : { cwd: request.cwd },
+      ...request.limit === void 0 ? {} : { limit: request.limit },
+      ...request.cursor === void 0 ? {} : { cursor: request.cursor }
+    });
+    const wantArchived = request.archived === true;
+    const items = [];
+    for (const raw of page.items ?? []) {
+      const agentId = typeof raw.agentId === "string" ? raw.agentId : void 0;
+      if (agentId === void 0 || agentId.length === 0) continue;
+      if (raw.archived === true !== wantArchived) continue;
+      items.push({
+        agentId,
+        ...typeof raw.cwd === "string" ? { cwd: raw.cwd } : {},
+        ...typeof raw.name === "string" ? { name: raw.name } : {},
+        ...typeof raw.summary === "string" ? { summary: raw.summary } : {},
+        ...typeof raw.lastModified === "number" ? { lastModified: raw.lastModified } : {},
+        ...typeof raw.createdAt === "number" ? { createdAt: raw.createdAt } : {},
+        ...typeof raw.status === "string" ? { status: raw.status } : {},
+        archived: raw.archived === true
+      });
+    }
+    return { items, ...typeof page.nextCursor === "string" ? { nextCursor: page.nextCursor } : {} };
+  }
+  // Archiving is a store operation on an agent, not on a live session, so it does not require one
+  // to be open. A session QiYan still holds open is closed first: leaving it open would let a
+  // later send resurrect an agent the owner just archived.
+  async setArchived(agentId, archived, cwd) {
+    const call = archived ? this.sdk.Agent.archive : this.sdk.Agent.unarchive;
+    if (!call) {
+      throw new AppError(
+        "UNSUPPORTED_CAPABILITY",
+        `this @cursor/sdk cannot ${archived ? "archive" : "unarchive"} an agent`
+      );
+    }
+    for (const [sessionId, session] of this.sessions) {
+      if (session.agentId === agentId) await this.close(sessionId);
+    }
+    await call.call(this.sdk.Agent, agentId, ...cwd === void 0 ? [] : [{ cwd }]);
+  }
   async send(sessionId, uuid, text, options) {
     return await this.require(sessionId).send(uuid, text, options ?? {});
   }
@@ -645,6 +694,14 @@ async function invoke(host, method, params) {
       return await host.history(params[0], params[1]);
     case "models":
       return await host.models();
+    case "agents":
+      return await host.listAgents(params[0]);
+    case "setArchived":
+      return await host.setArchived(
+        params[0],
+        params[1],
+        params[2]
+      );
     case "steer":
       return await host.steer(params[0], params[1]);
     case "interrupt":

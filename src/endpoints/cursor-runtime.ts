@@ -75,6 +75,16 @@ export interface CursorRuntimeOptions {
   readonly now?: () => number;
 }
 
+interface CursorAgentRow {
+  readonly agentId: string;
+  readonly cwd?: string;
+  readonly name?: string;
+  readonly summary?: string;
+  readonly lastModified?: number;
+  readonly createdAt?: number;
+  readonly archived: boolean;
+}
+
 export class CursorRuntime implements ManagedAppServerEndpoint {
   readonly id: string;
   // The plugin is a child of this process and dies with it, exactly as the local Claude host
@@ -159,10 +169,9 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       case "thread/unsubscribe": return this.threadUnsubscribe(args) as T;
       case "thread/compact/start": return await this.compactStart(args) as T;
       case "model/list": return await this.modelList() as T;
-      // A Cursor agent list is not reachable from the SDK surface this host uses. Empty, not an
-      // error: discovery asks every endpoint, and a throw would degrade the endpoint for a
-      // question it merely cannot answer.
-      case "thread/list": return { data: [], nextCursor: null } as T;
+      case "thread/list": return await this.threadList(args) as T;
+      case "thread/archive": return await this.threadSetArchived(args, true) as T;
+      case "thread/unarchive": return await this.threadSetArchived(args, false) as T;
       // NOT IMPLEMENTED, which is different from unsupported by Cursor — and several of these
       // ARE supported by the SDK, so the refusal is QiYan's gap, not Cursor's limit:
       //   thread/goal/*      — goals exist; the SDK exposes CONTINUING one but no way to read
@@ -172,7 +181,6 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // Each refuses by name rather than answering emptily, so nothing reads a gap as a fact
       // about the session.
       case "thread/turns/list": return await this.turnsList(args) as T;
-      case "thread/archive":
       case "thread/name/set":
       case "thread/goal/get":
       case "thread/goal/set":
@@ -366,6 +374,47 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // configured model, which made every configuration self-consistent: an invented model id read
   // back as "the one model this endpoint has" and was only refused later, by a real turn, at a
   // layer that reported the failure as a thread that was never created.
+  // The Cursor agents this machine's store holds, in the thread shape adoption reads.
+  //
+  // What this DOES answer: which sessions exist, so an owner can adopt one. What it does NOT
+  // answer: `sourceKinds`. The SDK records no creation source on an agent, so this endpoint
+  // cannot filter by one and does not pretend to -- `threadsDiscoverableBySource` stays false,
+  // and recovery refuses rather than reading an unfiltered list as proof that its thread is or
+  // is not here. Returning rows while that capability is false is deliberate, not an oversight:
+  // "these sessions exist" and "operation X created none" are different claims, and only the
+  // first is answerable.
+  //
+  // `status` is idle-with-no-turns for the same reason Claude's is: a discovery row carries no
+  // live state, the real status is re-read on resume, and adoption reads `status.type` on this
+  // row -- so omitting it is a TypeError, and inventing one would be a lie.
+  private async threadList(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const page = await this.pluginRequest<{ items: CursorAgentRow[]; nextCursor?: string }>("agents", [{
+      ...(typeof params.cwd === "string" ? { cwd: params.cwd } : {}),
+      archived: params.archived === true,
+      ...(typeof params.limit === "number" ? { limit: params.limit } : {}),
+      ...(typeof params.cursor === "string" ? { cursor: params.cursor } : {}),
+    }]);
+    const data = page.items.map((item) => ({
+      id: item.agentId,
+      cwd: item.cwd ?? "",
+      updatedAt: item.lastModified ?? item.createdAt ?? 0,
+      preview: item.summary ?? item.name ?? "",
+      status: { type: "idle" as const },
+      turns: [],
+    }));
+    return { data, nextCursor: page.nextCursor ?? null };
+  }
+
+  private async threadSetArchived(params: Record<string, unknown>, archived: boolean): Promise<Record<string, unknown>> {
+    const threadId = typeof params.threadId === "string" ? params.threadId : undefined;
+    if (threadId === undefined || threadId.length === 0) {
+      throw new AppError("THREAD_NOT_FOUND", `cursor ${archived ? "archive" : "unarchive"} requires a threadId`);
+    }
+    const cwd = this.threads.get(threadId)?.cwd ?? (typeof params.cwd === "string" ? params.cwd : undefined);
+    await this.pluginRequest("setArchived", [threadId, archived, cwd]);
+    return {};
+  }
+
   private async modelList(): Promise<Record<string, unknown>> {
     const models = await this.pluginRequest<Array<{ id: string; displayName?: string }>>("models");
     return { data: models, nextCursor: null };

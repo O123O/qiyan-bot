@@ -18,6 +18,7 @@ class FakePlugin implements CursorPluginClient {
   // is the only case the runtime is allowed to answer from its in-memory record.
   historyTurns: unknown[] | undefined;
   historyError: Error | undefined;
+  agentPage: { items: unknown[]; nextCursor?: string } = { items: [] };
   private agents = 0;
 
   constructor(private readonly emit: (event: CursorSessionEvent) => void) {}
@@ -42,6 +43,7 @@ class FakePlugin implements CursorPluginClient {
         return this.historyTurns as T;
       }
       case "models": return this.models as unknown as T;
+      case "agents": return this.agentPage as unknown as T;
       case "steer": return this.steerOutcome as unknown as T;
       case "interrupt": return undefined as T;
       case "close": return undefined as T;
@@ -279,7 +281,10 @@ test("a thread this process never opened must be resumed, not silently created",
 test("the capabilities this provider lacks are refused by name", async () => {
   const { endpoint } = await runtime();
 
-  for (const method of ["thread/goal/get", "thread/archive", "thread/tasks/stop"]) {
+  // `thread/archive` used to be here. It is implemented now, so listing it would assert the
+  // opposite of the truth; what still refuses are the capabilities Cursor genuinely lacks a
+  // client entry point for.
+  for (const method of ["thread/goal/get", "thread/goal/set", "thread/tasks/stop", "thread/name/set"]) {
     await assert.rejects(() => endpoint.request(method, { threadId: "agent-1" }), (error: AppError) => {
       assert.equal(error.code, "UNSUPPORTED_CAPABILITY");
       assert.match(error.message, new RegExp(method.replace("/", "\\/"), "u"));
@@ -496,4 +501,40 @@ test("a queued steer Cursor did not name is uncertain, not a success with no tur
     }),
     (error: AppError) => error.code === "OPERATION_UNCERTAIN" && /cannot correlate/u.test(error.message),
   );
+});
+
+// Listing and archiving are store operations on agents, not on live sessions, so neither needs
+// one open. The list is mapped into the thread shape adoption reads -- `status.type` in
+// particular, which adoption dereferences before it resumes anything.
+test("the cursor endpoint lists the agents this machine holds, and archives one", async () => {
+  const { endpoint, plugin } = await runtime();
+  plugin.agentPage = {
+    items: [
+      { agentId: "a-1", cwd: "/repo", summary: "first", lastModified: 20, archived: false },
+      { agentId: "a-2", cwd: "/repo", name: "named", createdAt: 10, archived: false },
+    ],
+    nextCursor: "page-2",
+  };
+
+  const page = await endpoint.request<{ data: Array<Record<string, unknown>>; nextCursor: string | null }>(
+    "thread/list", { cwd: "/repo", archived: false, limit: 50 },
+  );
+
+  assert.equal(page.nextCursor, "page-2");
+  assert.deepEqual(page.data[0], {
+    id: "a-1", cwd: "/repo", updatedAt: 20, preview: "first", status: { type: "idle" }, turns: [],
+  });
+  // `createdAt` stands in when a row has never been modified, and `name` when it has no summary:
+  // an adoption row with updatedAt 0 and an empty preview sorts as the oldest thread on the
+  // machine, which is a claim about order the SDK never made.
+  assert.equal(page.data[1]?.updatedAt, 10);
+  assert.equal(page.data[1]?.preview, "named");
+  assert.deepEqual(plugin.calls.at(-1), {
+    method: "agents", params: [{ cwd: "/repo", archived: false, limit: 50 }],
+  });
+
+  await endpoint.request("thread/archive", { threadId: "a-1", cwd: "/repo" });
+  assert.deepEqual(plugin.calls.at(-1), { method: "setArchived", params: ["a-1", true, "/repo"] });
+  await endpoint.request("thread/unarchive", { threadId: "a-1", cwd: "/repo" });
+  assert.deepEqual(plugin.calls.at(-1), { method: "setArchived", params: ["a-1", false, "/repo"] });
 });
