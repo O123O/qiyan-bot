@@ -50,6 +50,9 @@ export interface AcpClientOptions {
   // `allow_always` on purpose: `allow_always` writes a lasting rule into the OWNER's Cursor
   // configuration, which is state outside QiYan that QiYan would be changing on their behalf.
   readonly onPermission?: (request: Record<string, unknown>) => void;
+  // How long an ORDINARY request may take. Overridable so a test can prove that a prompt
+  // outlives it rather than asserting the exemption against a two-minute wall clock.
+  readonly requestTimeoutMs?: number;
 }
 
 interface Pending {
@@ -57,7 +60,8 @@ interface Pending {
   reject(error: Error): void;
 }
 
-const REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
+// For ordinary requests only — never for `session/prompt`, which is a turn. See `prompt()`.
+const DEFAULT_REQUEST_TIMEOUT_MS = 2 * 60 * 1000;
 
 export class AcpClient {
   private child: ChildProcessWithoutNullStreams | undefined;
@@ -166,8 +170,16 @@ export class AcpClient {
   // Resolves when the turn reaches a terminal state. `cancelled` is a terminal like any other
   // here: it is what a cancel notification produces, and also what a SECOND concurrent prompt
   // does to the first, which is why the runtime above never sends two.
+  //
+  // NOT timed out, unlike every other call. `session/prompt` is a TURN, not a request: it is
+  // outstanding for exactly as long as the agent is working, which for real work is routinely
+  // longer than any request bound worth having. Timing it out would reject a promise whose turn
+  // is still running — the runtime would report it interrupted, drop it from `running`, and the
+  // next send would then start a second concurrent prompt that genuinely cancels the first. A
+  // turn already has three terminals: the server resolving, a cancel, and the process dying.
+  // A timeout would be a fourth, and the only one that can be wrong.
   async prompt(sessionId: string, blocks: ReadonlyArray<Record<string, unknown>>): Promise<string> {
-    const result = await this.request<Record<string, unknown>>("session/prompt", { sessionId, prompt: blocks });
+    const result = await this.request<Record<string, unknown>>("session/prompt", { sessionId, prompt: blocks }, { timeout: false });
     const stopReason = result.stopReason;
     return typeof stopReason === "string" ? stopReason : "unknown";
   }
@@ -271,17 +283,18 @@ export class AcpClient {
     this.send({ jsonrpc: "2.0", id, result: { outcome: { outcome: "selected", optionId: allow.optionId } } });
   }
 
-  private request<T>(method: string, params: unknown): Promise<T> {
+  private request<T>(method: string, params: unknown, options: { timeout?: false } = {}): Promise<T> {
     if (!this.running) {
       return Promise.reject(new AppError("ENDPOINT_UNAVAILABLE", `cursor-agent is not running${this.exited ? ` (${this.exited})` : ""}`));
     }
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const bound = this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+      const timer = options.timeout === false ? undefined : setTimeout(() => {
         if (!this.pending.delete(id)) return;
-        reject(new AppError("OPERATION_UNCERTAIN", `cursor-agent did not answer ${method} within ${REQUEST_TIMEOUT_MS}ms`));
-      }, REQUEST_TIMEOUT_MS);
-      timer.unref?.();
+        reject(new AppError("OPERATION_UNCERTAIN", `cursor-agent did not answer ${method} within ${bound}ms`));
+      }, bound);
+      timer?.unref?.();
       this.pending.set(id, {
         resolve: (value) => { clearTimeout(timer); resolve(value as T); },
         reject: (error) => { clearTimeout(timer); reject(error); },

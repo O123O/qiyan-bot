@@ -38,6 +38,10 @@ process.stdin.on("data", (chunk) => {
       // When this fake is about to die, it deliberately never answers: that is the in-flight
       // request the exit has to fail rather than leave hanging.
       if (process.env.FAKE_EXIT === "1") continue;
+      if (process.env.FAKE_SLOW_PROMPT === "1") {
+        setTimeout(() => send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } }), 400);
+        continue;
+      }
       // Ask for permission first, then finish once the client has answered.
       send({ jsonrpc: "2.0", id: 9001, method: "session/request_permission", params: {
         sessionId: "s-1",
@@ -74,7 +78,7 @@ process.stdin.on("data", (chunk) => {
 if (process.env.FAKE_EXIT === "1") setTimeout(() => process.exit(3), 50);
 `;
 
-async function fakeServer(t: test.TestContext, env: NodeJS.ProcessEnv = {}): Promise<{
+async function fakeServer(t: test.TestContext, env: NodeJS.ProcessEnv = {}, requestTimeoutMs?: number): Promise<{
   client: AcpClient; updates: AcpUpdate[]; exits: string[];
 }> {
   const dir = await mkdtemp(join(tmpdir(), "qiyan-acp-"));
@@ -88,6 +92,7 @@ async function fakeServer(t: test.TestContext, env: NodeJS.ProcessEnv = {}): Pro
   const exits: string[] = [];
   const client = new AcpClient({
     command, cwd: dir, env: { ...process.env, ...env },
+    ...(requestTimeoutMs === undefined ? {} : { requestTimeoutMs }),
     onUpdate: (update) => { updates.push(update); },
     onExit: (reason) => { exits.push(reason); },
   });
@@ -138,6 +143,20 @@ test("an exit reports why, and fails every in-flight request instead of hanging"
   await assert.rejects(() => pending, (error: AppError) => error.code === "ENDPOINT_UNAVAILABLE");
   assert.equal(client.running, false);
   assert.match(exits[0] ?? "", /exit_3/u);
+});
+
+// A turn is not a request. The first version of this client armed the ordinary request timeout
+// on `session/prompt`, which for any turn longer than the bound would have rejected a promise
+// whose turn was STILL RUNNING: the runtime reports it interrupted, drops it from `running`, and
+// the next send starts a second concurrent prompt that genuinely cancels the first. A long task
+// would have been falsely reported interrupted and then destroyed.
+test("a prompt outlives the request timeout, because it is a turn and not a request", async (t) => {
+  // The bound is 100ms here and the fake takes 400ms, so a prompt that went through the
+  // ordinary request path would be rejected well before it answered.
+  const { client } = await fakeServer(t, { FAKE_SLOW_PROMPT: "1" }, 100);
+  await client.start();
+  const stopReason = await client.prompt("s-1", [{ type: "text", text: "go" }]);
+  assert.equal(stopReason, "end_turn");
 });
 
 test("a non-json line on the protocol channel is dropped rather than read as a frame", async (t) => {
