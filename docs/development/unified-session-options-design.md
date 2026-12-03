@@ -1,182 +1,255 @@
 # Design: unified session options (`model`, `effort`, `context_len`)
 
-Status: draft for review. No code written against it yet.
+Status: revision 2, after review. Revision 1's layering was wrong in two load-bearing ways; §9
+records what changed and why, because a design whose corrections are invisible invites the same
+mistakes again.
 
-Goal: one way to ask what a worker's session can be configured with, and one way to set it —
-replacing two single-purpose tools that each know one setting, and extending the worker panel to
-show every setting that is actually settable on that session's model.
+Goal: one way to ask what a worker's session can be configured with, and one way to set it, plus
+a worker panel that shows every setting that is actually settable on that session's model.
 
 Non-goals: changing what a setting MEANS to a provider; adding settings no provider has; a
-general config system. This is a surface over options the providers already declare.
+general config system.
 
 ## 1. Why
 
-Three separate pressures, one shape:
+- **Cursor models declare a parameter space, not a single effort.** Each model carries its own
+  parameters: `effort` / `reasoning` / `reasoning_effort` (the id differs per model), `context`
+  (`300k`/`1m`, or `272k`/`1m`), `thinking`, `fast`. Value sets differ — `kimi-k3` offers
+  `low|high|max` with no `medium`, `glm-5.2` only `high|max`, `gemini-4-carbon` stops at `high`,
+  and the Gemini 3.x line declares none.
+- **Context length has no QiYan concept at all**, so a second single-purpose tool would repeat
+  the problem the moment a fourth option appears.
+- **The owner cannot currently see what a worker is configured with.** The panel shows model and
+  effort; nothing shows context length, and nothing says which settings this model even has.
 
-- **Cursor models declare a parameter space, not a single effort.** The catalogue gives each
-  model its own parameters: `effort` / `reasoning` / `reasoning_effort` (ids differ per model),
-  `context` (`300k` / `1m`, or `272k` / `1m`), `thinking`, `fast`. The levels differ too —
-  `kimi-k3` offers `low|high|max` with no `medium`, `glm-5.2` offers only `high|max`,
-  `gemini-4-carbon` tops out at `high`, and `gemini-3.1-pro` declares none at all.
-- **A canonical ladder would have to lie.** Mapping QiYan's `low|medium|high|xhigh|max` onto each
-  model means rounding — `medium` becomes `low` on `kimi-k3` — and then reporting "will use
-  reasoning effort medium", which is not what the turn will do. Enumerating the model's real
-  values removes the lie instead of documenting it.
-- **Context length has no QiYan concept at all.** Codex and Claude have no such knob, so there is
-  nowhere to put Cursor's. A second single-purpose tool (`set_context_length`) would repeat the
-  problem the moment a fourth option appears.
+## 2. Facts this starts from (verified against the code, with the review's corrections)
 
-## 2. Facts this starts from (verified, not assumed)
-
-- `set_session_model` and `set_reasoning_effort` are assistant tools
-  (`src/assistant/tools.ts:43-44`), each with its own operation kind, its own proof branch
-  (`production-app.ts:6242-6250`) and its own capability gate.
-- `SessionService.setEffortForIdentity` (`src/sessions/service.ts:416`) validates against
-  `list_models` → `model.supportedReasoningEfforts`, and refuses when the current model is
-  unknown. `setModelForIdentity` validates against the same catalogue. **Both already resolve an
-  option against the session's CURRENT model**, which is the behaviour this design generalizes.
-- The panel reads `auto_session_info.model.current` and
-  `auto_session_info.reasoning_effort.current` (`src/webui/web-reads.ts:122`), each a
-  `{ current, pending }` pair declared in `AutoSessionInfoSchema`
-  (`src/assistant/dashboard-schema.ts:62-63`). The schema is `.strict()`, so an unknown key is a
-  parse failure, and any new field must be added there and be optional to keep stored documents
-  readable.
-- `ProviderCapabilities.supportsReasoningEffort` exists and is now true for all three providers.
-  It is a PROVIDER-level fact; which values a given model accepts is a MODEL-level fact that only
-  the runtime can answer.
-- Cursor applies options through `ModelSelection.params` on `send`, verified against the real SDK:
+- `set_session_model` / `set_reasoning_effort` are assistant tools (`src/assistant/tools.ts:43-44`).
+  They do **not** have a capability gate each: `assertSettingsSettable`
+  (`production-app.ts:5429`) gates both, and only `set_reasoning_effort` adds
+  `assertReasoningEffortSupported` (`:5444`), whose single read of `supportsReasoningEffort`
+  (`:5449`) is now dead code because all three providers answer true.
+- **There is no `codex-runtime.ts`.** `src/endpoints/` has `claude-runtime.ts` and
+  `cursor-runtime.ts`, both QiYan-authored dispatchers. A Codex endpoint's requests go to the real
+  Codex app-server, whose method set is generated and closed
+  (`src/app-server/generated/ClientRequest.ts:124`). **No new protocol method can be added for
+  Codex**, which kills revision 1's `options/list`.
+- **`current` is OBSERVED, `pending` is what QiYan set.** `auto_session_info.model.current` is
+  `facts.currentSettings.model` (`src/assistant/session-dashboard.ts:64`), backed by
+  `session_dashboard_facts.current_model` / `current_effort` (`migrations.ts:202-203`), written by
+  `observeCurrentSettings` from `thread/settings/updated` notifications
+  (`session-observer.ts:241-245`) and `thread/resume` responses (`:138-141`). Revision 1 claimed
+  the opposite.
+- **`session_controls` has literal `model TEXT, effort TEXT` columns** (`migrations.ts:725-734`),
+  with hand-written `setModel`/`setEffort`/`settings`/`consumeSettings`
+  (`src/storage/session-control-store.ts:4-45`). `PendingSessionSettings { model?; effort? }`
+  flows through `consumeSettingsIfNative` (`service.ts:437`), the live send path
+  (`production-app.ts:5665`), crashed-send recovery (`:5942`) and the recovery proof (`:6247`).
+  There is no slot for a third option.
+- **The panel snapshot is synchronous and lease-free.** `SessionDashboard.snapshot()`
+  (`session-dashboard.ts:51-73`) runs on every dirty render; `listSessions`
+  (`web-reads.ts:85`) is documented "reads only the registry + dashboard snapshots (never the
+  pool / thread-read)". Nothing async can be added to that path.
+- **The panel already shows `effort ?? "default"`** (`webui-client/src/App.tsx:1353`), and that
+  file hand-duplicates the `Session` interface (`:117`) and is only typechecked by
+  `npm run check`, never by `npm test`.
+- **The assistant is not in `registry.sessions`.** Both gates do `if (!session) return`
+  (`:5431-5432`, `:5448-5449`), so neither fires for `assistant`; the tool bodies branch on
+  `nickname === "assistant"` and use `registry.snapshot().assistant` (`:5069-5072`, `:5083-5086`).
+- **Cursor applies options through `ModelSelection.params`**, verified live:
   `{ id, params: [{ id: "reasoning_effort", value: "low" }] }` finishes and `agent.model` reads
-  the parameters back, while a bare string throws `Cannot use this model: undefined`.
+  them back; a bare string throws `Cannot use this model: undefined`.
+- **Cursor's defaults are invisible.** Creating an agent with only `{ id }` and running a turn
+  leaves `agent.model` as `{"id":"gemini-4-carbon"}` — no params, before the turn, after it, and
+  after `reload()`. The catalogue's `isDefault` variant is what the Cursor client preselects, not
+  something the SDK applies or reports. **So a fresh worker has no readable effort or context
+  length**, and QiYan must say "not set" rather than name a value.
 
 ## 3. The option surface
 
 An **option** is a named setting with a declared value set, scoped to a session's current model.
-QiYan knows three names; the list is closed, like the provider union, and grows by editing it:
+The names are a closed union, like the provider union:
 
-| option | meaning | Codex | Claude | Cursor |
-| --- | --- | --- | --- | --- |
-| `model` | which model runs the turn | yes | yes | yes |
-| `effort` | reasoning effort | yes | yes | per model |
-| `context_len` | context window | no | no | per model |
-
-Two new assistant tools:
+| option | Codex | Claude | Cursor |
+| --- | --- | --- | --- |
+| `model` | yes | yes | yes |
+| `effort` | yes | yes | per model |
+| `context_len` | no | no | per model |
 
 ```
 get_options(nickname, option?)
-  -> { options: [ { name, values: string[], current: string|null, pending: string|null } ] }
+  -> { options: [ { name, settable, values: string[], set: string|null,
+                    observed: string|null, note?: string } ] }
 
-set_option(nickname, option, value)
-  -> { pending: true }
+set_option(nickname, option, value)  -> { pending: true }
 ```
 
-`get_options` with no `option` returns every option settable on that session right now. With one,
-it returns just that option, and **refuses by name** when the provider has no such option at all.
+`set` is what QiYan recorded; `observed` is what the provider reported. They are reported
+SEPARATELY rather than collapsed into one "current", because for `context_len` there is no
+observation source at all (§5) and collapsing them would show a set value as confirmed.
 
-### Why refusing beats an empty list
+Refusal rules, unchanged from revision 1 because the review did not fault them:
 
-`get_options('context_len')` on Codex returns no values under either design. The difference is
-what that absence claims. An empty list says "this model offers no context lengths", which is a
-statement about the model. A refusal says "this provider has no context length", which is the
-truth. This is the same distinction `thread/list` got wrong for Cursor: answering emptily where
-the honest answer was "that cannot be asked here". So:
+- provider has no such option → `UNSUPPORTED_CAPABILITY`, naming option and provider
+- provider has it, this model does not → `settable: false`, empty `values`
+- provider has it and this model does → the model's declared values
 
-- provider has no such option → `UNSUPPORTED_CAPABILITY`, naming the option and the provider
-- provider has it, this model does not → empty `values`, `settable: false`
-- provider has it and this model does → the model's own values
+## 4. No new protocol method
 
-### Back-compat
+Revision 1 put `options/list` on each runtime. Codex has no runtime to put it on. So:
 
-`set_session_model` and `set_reasoning_effort` stay, as thin aliases over `set_option`. They are
-tools the assistant already calls and that appear in its prompt; removing them would change
-behaviour for a reason the owner never asked for. They keep their operation kinds and their proof
-branches, so the durable-operation path is untouched. `list_models` also stays: it answers a
-catalogue question (what models exist on an endpoint), not a session question.
+**Options are a `SessionService` projection over `model/list`,** which every provider already
+answers. `SessionService.options(endpoint, thread, mapping)`:
 
-## 4. Where each layer does its work
+1. reads the session's model (pending, else observed) — the logic `setEffortForIdentity` already
+   has (`service.ts:416-432`);
+2. calls `listModels(endpoint)` and finds that model's row;
+3. projects the row into options:
+   - `model` — the catalogue's ids;
+   - `effort` — `supportedReasoningEfforts` (Claude/Codex) or the model's effort parameter
+     (Cursor, carried on the same row, see below);
+   - `context_len` — the model's `context` parameter, Cursor only.
 
-```
-assistant tool          get_options / set_option          validates the NAME is one QiYan knows
-  -> SessionService     options(endpoint, thread, mapping)  resolves against the CURRENT model
-    -> endpoint runtime "options/list"                     per-provider, per-model values
-      -> provider        catalogue / declared efforts
-```
+The only change below `SessionService` is that **Cursor's `model/list` carries each model's
+parameters**, which `CursorHost.models()` already has in hand. Claude and Codex rows are read
+exactly as they are today. No generated protocol is touched, and nothing new is asked of the
+Codex app-server.
 
-- **Tool layer** owns the closed option-name union and the provider-level refusal, read from a new
-  capability `settableOptions: readonly OptionName[]` that replaces `supportsReasoningEffort`.
-  One capability for one question, rather than a boolean per option as options are added.
-- **`SessionService`** keeps doing what `setEffortForIdentity` already does: find the session's
-  current (or pending) model, ask the endpoint what that model allows, reject a value outside it.
-  Exactly one new method, `options()`, plus `setOption()` replacing the two setters' bodies.
-- **Each runtime** answers `options/list` for a thread:
-  - **Cursor** — from the catalogue entry for the session's model: `model` from the catalogue
-    ids, `effort` from whichever of `effort` / `reasoning` / `reasoning_effort` that model
-    declares, `context_len` from `context`. Values are passed through EXACTLY as declared, so
-    `extra-high` stays `extra-high` and nothing is rounded.
-  - **Claude / Codex** — `model` and `effort` from the existing `list_models` shape
-    (`supportedReasoningEfforts`); `context_len` is absent from `settableOptions`, so the tool
-    layer refuses before reaching them.
+`listModels` is an uncached paginated `pool.request` (`service.ts:600-609`), so `options()` caches
+per endpoint for the duration of a tool call rather than re-fetching the catalogue per option.
 
-### Applying a Cursor option
+## 5. Storage, and what cannot be observed
 
-`set_option` records the value in the existing controls store; the next `turn/start` carries it;
-the host turns the recorded options into `ModelSelection.params` for the session's model. Options
-are carried as `{ name: value }` and resolved to the model's own parameter id at send time, since
-that id is a property of the model, not of the setting.
+**Pending options** need a slot. `session_controls` gains an `options TEXT` column holding a JSON
+object, and `PendingSessionSettings` gains `options?: Record<string, string>`. `model` and
+`effort` KEEP their existing columns — they are read by the live send path, two recovery paths and
+the recovery proof, and moving them would put a migration under the crash-recovery path for no
+gain. `consumeSettings` returns all three; a provider that is handed an option it does not
+understand is a bug in `options()`, not something the send path silently drops.
 
-**A model change invalidates the other options.** `effort: xhigh` is meaningless on a model whose
-dial stops at `high`, and `context_len: 1m` is meaningless on a model with no `context`. When
-`model` is set, any recorded option the new model does not declare is DROPPED and reported in the
-tool's notice, rather than silently carried and rejected at send time — the owner finds out when
-they made the change, not when the next turn fails.
+**Observed options** are a different matter. `session_dashboard_facts` has fixed `current_model` /
+`current_effort` columns, merged per-field under a sequence guard
+(`session-dashboard-store.ts:232-246`). **There is no observation source for `context_len`** —
+no notification carries it, and Cursor has no `thread/settings/updated` at all. So:
 
-### `maxMode` is not an option
+- No observed column is added for `context_len`. Inventing one that nothing writes would produce
+  a field that is permanently null and indistinguishable from "not yet seen".
+- `get_options` and the panel report `set` and `observed` separately, and an option with no
+  observation source carries `note: "QiYan cannot read this back from the provider"`.
 
-Every Cursor `1m` context variant carries `isMaxMode: true`, and the SDK sets `maxMode` when all
-variants consistent with the chosen params require it. So selecting `context_len: 1m` moves the
-turn into max mode, which is a PRICING change. It is not exposed as a separate option (nothing
-would set it independently), but `get_options` reports it on the value: `1m` is labelled as max
-mode so the owner is not surprised by a bill.
+This is the honest shape, and it is also what Cursor's own measurement demands: a fresh worker
+genuinely has no effort or context length that anyone can read.
 
-## 5. The panel
+## 6. Operations, proof and recovery
 
-`AutoSessionInfoSchema` gains one optional field:
+Revision 1 said the old tools keep their kinds and proof branches "untouched". That is not
+achievable; the review is right. Revised:
 
-```
-options: z.record(z.string(), z.object({ current: nullable, pending: nullable })).optional()
-```
+- `set_session_model` and `set_reasoning_effort` keep their kinds, their proof branches and their
+  notices, and are **not** thin aliases — they call the same `SessionService` method but remain
+  their own entry points. They keep today's behaviour exactly, including the canonical-ladder
+  mapping for Cursor (§7).
+- `set_option` is a **new** operation kind with its own proof branch, reading the option back out
+  of the controls store: `settings.options?.[args.option] === args.value` for a new option, and
+  the existing column for `model` / `effort`. It needs a `recoverableOperationTarget` case
+  (`production-app.ts:766-768`) alongside the two existing kinds.
+- **The notice is built by one function**, taking the operation and the settings that resulted,
+  and called from both the live path and the recovery path (`:6250-6252`). Revision 1 would have
+  let a recovered notice contradict the live one when a model change dropped an option; a shared
+  builder makes that impossible by construction rather than by matching two strings by hand.
+- `get_options` goes in `READ_ONLY_TOOLS` (`tools.ts:117-119`). Missing that classifies it
+  `side_effecting` (`:178`), gives it `markDispatched`, and on a crash leaves a row no branch can
+  settle — uncertain forever, which is the failure this project refuses on principle.
 
-Optional because the schema is `.strict()` and stored dashboard documents predate it. `model` and
-`reasoning_effort` stay as they are — same values, now derived from the same source — so nothing
-that reads them breaks while the panel moves over.
+**Invalidation on a model change** moves into `SessionService.setOption`, so both entry points get
+it. Options the new model does not declare are dropped, and the dropped names are returned so the
+shared notice builder can name them. A dropped option is reported when the owner makes the change,
+not when the next turn fails.
 
-`WebSessionSummary` gains `options`, and the worker panel renders every option the session
-reports, in a fixed order (`model`, `effort`, `context_len`), showing only what is settable on
-that session's model. An option the model does not have is **absent from the panel**, not shown
-empty: a blank "Effort:" beside a Gemini 3.1 Pro worker reads as "QiYan does not know", when the
-truth is "this model has no effort to set".
+## 7. Cursor's two validators, stated explicitly
 
-## 6. What this does NOT fix
+Today `CursorHost.models()` advertises **every canonical level** for any model with a dial
+(`cursor-host/host.ts:131-137`) and `selection()` rejects a non-canonical value
+(`:168-170`) then rounds down (`effort.ts:69-81`). A pure pass-through would make
+`set_reasoning_effort('medium')` on `kimi-k3` — which works today by rounding to `low` — invalid.
 
-- **`thinking` and `fast`** are Cursor parameters this design leaves alone. They are booleans
-  rather than levels and have no cross-provider meaning; adding them later is editing one table.
-- **Cursor's `last_sent` defects** (§11 of the harness design) are untouched; they are a chat
-  surface problem and get their own branch.
-- **Nothing reads the options back from the provider.** `current` is what QiYan set, not what the
-  provider confirms, exactly as `model.current` works today. Cursor's `agent.model` DOES report
-  the applied selection, so a later change could make `current` observed rather than remembered —
-  recorded here as a known gap, not closed by this design.
+So both are kept, and the difference is deliberate and documented:
 
-## 7. Test plan
+- `set_reasoning_effort` (legacy) takes QiYan's ladder `low|medium|high|xhigh|max` and resolves it
+  against the model, rounding down. Unchanged behaviour, for a tool already in the assistant's
+  prompt.
+- `set_option('effort', …)` takes a value the model **declares**, exactly. `extra-high` stays
+  `extra-high`; `medium` on `kimi-k3` is refused, with the model's real values listed.
 
-- **Seam test, per provider**: drive the REAL runtime's `options/list` and assert the values
-  against what that provider declares — the pairing that caught three defects in the Cursor
-  provider when acceptance tests did not.
-- **Contract test**: Cursor's option values read from the live catalogue, asserting the parameter
-  ids this code looks for (`effort` / `reasoning` / `reasoning_effort` / `context`) are ids the
-  catalogue actually uses. A rename would otherwise silently make every option unsettable.
-- **Refusal tests**: `get_options('context_len')` on Codex and Claude refuses BY NAME;
-  `get_options('effort')` on `gemini-3.1-pro` returns `settable: false` with empty values.
-- **Invalidation test**: setting a model that lacks the recorded effort drops it and says so.
-- **Acceptance**: a Cursor worker's effort set through `set_option` is carried into a real turn,
-  asserted through `agent.model` reading the parameters back — the effect, not the tool's return.
-- **Panel test**: a session on a model with no effort shows no effort row, rather than a blank one.
+`get_options` reports the declared values, so the exact path is discoverable and the lossy one
+stays available. `CANONICAL_EFFORTS`, `resolveEffort` and `isCanonicalEffort` remain, used only by
+the legacy path, and `models().supportedReasoningEfforts` keeps advertising the ladder so the
+legacy validator in `setEffortForIdentity` (`service.ts:428`) still passes.
+
+## 8. The panel
+
+The panel cannot call `options()` — its snapshot is synchronous and lease-free. So:
+
+- `AutoSessionInfoSchema` gains optional `options: z.record(...)` carrying `{ set, observed }` per
+  option, written on the **dashboard write path** where settings are already recorded, not read at
+  render time.
+- `model` and `reasoning_effort` stay exactly as they are. They are the same values, and three
+  readers plus a hand-duplicated client interface depend on them.
+- `WebSessionSummary` gains `options`. `assistantSessionSummary()` (`production-app.ts:5272-5283`)
+  is **pending-first** while worker rows are `current`-only; the new field follows the worker
+  semantics in both, and that divergence is noted as a pre-existing inconsistency this design does
+  not fix.
+- `webui-client/src/App.tsx` renders options in a fixed order, omitting any the model does not
+  have. Today it shows `effort ?? "default"` (`:1353`) — which asserts a default QiYan cannot see
+  (§2) — so that is replaced by "not set" for an option with no value, and the row is absent for
+  an option the model does not declare.
+- **Downgrade is not free**: `SessionDashboard.init` hard-fails on a schema mismatch
+  (`session-dashboard.ts:44-45`), and `version` stays `z.literal(3)`, so a rolled-back binary
+  cannot tell a new document from an old one and will refuse to start until the file is removed.
+  Stated here rather than discovered during a rollback.
+
+## 9. Capabilities
+
+`supportsReasoningEffort` is replaced by `settableOptions: readonly OptionName[]`. It has exactly
+one reader today (`production-app.ts:5449`) and is true everywhere, so the swap is low risk.
+
+It does **not** subsume `settingsSettablePerSession`, read by `assertSettingsSettable`
+(`:5435`), which answers a different question: whether this session takes settings at all.
+Order: `settingsSettablePerSession` first (can this session be configured), then `settableOptions`
+(does this provider have this option), then the model's declared values (does this model). The
+registry comment at `provider-registry.ts:151-155` claiming the tool layer refuses an effortless
+model by name is **wrong** and is corrected: that refusal comes from `setEffortForIdentity`
+(`service.ts:427-429`).
+
+**The assistant identity is resolved explicitly.** Both gates return early when the nickname is
+not in `registry.sessions`, which the assistant never is, so the capability check silently does
+not apply to it today. `options()` and `setOption()` get `*ForIdentity` variants, and the gates
+resolve `assistant` through `registry.snapshot().assistant` instead of returning early.
+
+## 10. What this does NOT fix
+
+- `thinking` and `fast` — Cursor booleans with no cross-provider meaning. Adding them later is
+  editing one table.
+- Cursor's `last_sent` defects (harness design §11) — a chat-surface problem, its own branch.
+- `assistantSessionSummary()`'s pending-first/current-only divergence from worker rows.
+- Reading options back from Cursor. `agent.model` echoes only what was set, so it cannot confirm
+  a server-side default; `observed` stays null for Cursor options.
+
+## 11. Test plan
+
+- **Seam test**: drive the REAL `SessionService.options()` against the REAL Cursor runtime and
+  assert the projection — the pairing that caught three defects when acceptance tests did not.
+- **Contract test**: Cursor's parameter ids (`EFFORT_PARAMETER_IDS`, `cursor-host/effort.ts:19`)
+  checked against the live catalogue, since a rename would silently make every option unsettable.
+- **Refusals**: `get_options('context_len')` on Codex and Claude refuses by name;
+  `get_options('effort')` on `gemini-3.1-pro` returns `settable: false`.
+- **Two validators**: `set_reasoning_effort('medium')` on `kimi-k3` still resolves to `low`;
+  `set_option('effort','medium')` on the same model is refused and lists `low|high|max`.
+- **Invalidation**: setting a model that lacks the recorded option drops it, and the notice names
+  it — asserted on BOTH the live notice and the one recovery rebuilds.
+- **Effect class**: `get_options` is in `READ_ONLY_TOOLS`, asserted directly, because the failure
+  it prevents is invisible until a crash.
+- **Acceptance**: an option set through `set_option` is carried into a real Cursor turn and read
+  back from `agent.model` — the effect, not the tool's return.
+- **Panel**: a session on a model with no effort shows no effort row; one with an unset effort
+  shows "not set", never "default". `npm run check`, since `App.tsx` is not typechecked by tests.
