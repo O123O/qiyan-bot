@@ -36,6 +36,9 @@ export interface CursorHistoryTurn {
 
 interface RunDocument {
   readonly runId: string;
+  // `LocalAgentRunDocument.agentId`, required on every row both built-in backends return.
+  // Optional here only so a stand-in store may omit it; see `listRuns` for what that means.
+  readonly agentId?: string;
   readonly turnNumber: number;
   readonly status: string;
   readonly result?: string | null;
@@ -50,12 +53,27 @@ interface RunDocument {
   readonly error?: string | null;
 }
 
+// Quoted from `@cursor/sdk/store/local-agent-store.d.ts`, field for field. The previous
+// declaration invented `filter: { agentId }`, which the SDK has no such field for -- so the wrong
+// call typechecked against QiYan's own wrong copy of the surface, matched nothing, and returned
+// the whole workspace. Both lists are PAGED, and neither page token is optional to follow: `runs`
+// defaults to 50 rows and `runEvents` to 100.
 export interface LocalAgentStoreLike {
   readonly runs: {
-    list(input?: { filter?: { agentId?: string } }): Promise<{ items: readonly RunDocument[] }>;
+    list(input?: {
+      filter?: {
+        agentIds?: readonly string[];
+        runIds?: readonly string[];
+        cursor?: string;
+        limit?: number;
+      };
+    }): Promise<{ items: readonly RunDocument[]; nextCursor?: string }>;
   };
   readonly runEvents: {
-    list(input: { runId: string; limit?: number }): Promise<{ items: ReadonlyArray<{ payload: unknown }> }>;
+    list(input: { runId: string; afterOffset?: string | null; limit?: number }): Promise<{
+      items: ReadonlyArray<{ payload: unknown; offset?: string }>;
+      nextOffset?: string;
+    }>;
   };
   dispose?(): Promise<void>;
 }
@@ -443,19 +461,84 @@ function epochMs(value: number | null | undefined): number | undefined {
 }
 
 // Oldest first, which is the order `thread/turns/list` pages over.
+// Every page, not the first 50. `runs.list` pages with an opaque `filter.cursor` and reports
+// `nextCursor` while more remain; stopping at the default page silently truncated a worker's
+// history, and the owner saw a conversation that ends mid-way with nothing saying why.
+//
+// The attribution is re-applied over the result as well. The query is correct now, but this
+// function's whole job is to answer "what did THIS worker say", and a row belonging to another
+// agent is the one answer that must never come out of it.
+async function listRuns(store: LocalAgentStoreLike, agentId: string): Promise<readonly RunDocument[]> {
+  const collected: RunDocument[] = [];
+  let cursor: string | undefined;
+  const seen = new Set<string>();
+  const visited = new Set<string>();
+  for (;;) {
+    const page = await store.runs.list({ filter: { agentIds: [agentId], ...(cursor === undefined ? {} : { cursor }) } });
+    for (const run of page.items) {
+      // Per row: a row attributed to another agent is dropped, and an UNATTRIBUTED row is kept.
+      // The query is already scoped, so this is a backstop, and refusing a row because a
+      // stand-in store records no attribution would answer "this worker has said nothing" --
+      // the one answer this reader never invents.
+      if (run.agentId !== undefined && run.agentId !== agentId) continue;
+      if (seen.has(run.runId)) continue;
+      seen.add(run.runId);
+      collected.push(run);
+    }
+    // The walk ends on the TOKEN, never on what the filter above kept: a page whose rows all
+    // belong to another agent still has to be paged past, or a store that ignores `agentIds`
+    // would stop the walk on its first foreign page and report a worker with nothing to say.
+    // A token already followed ends it, so a repeating or cycling cursor cannot page forever.
+    if (page.nextCursor === undefined || page.items.length === 0 || visited.has(page.nextCursor)) return collected;
+    visited.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+}
+
+// Same again for one run's events, which page on `afterOffset`/`nextOffset` and default to 100.
+// An answer of any length arrives as hundreds of token-level deltas, so the first page is not the
+// turn: a truncated stream cuts off the answer that `answerTexts` falls back to when a run has no
+// `result`, and can hide the `summary` message that marks a compaction as one. No page size is
+// passed -- the store's own default is as good as any, and every page is read either way.
+async function listRunEvents(
+  store: LocalAgentStoreLike,
+  runId: string,
+): Promise<ReadonlyArray<{ payload: unknown }>> {
+  const collected: Array<{ payload: unknown; offset?: string }> = [];
+  let afterOffset: string | undefined;
+  const walked = new Set<string>();
+  for (;;) {
+    const page = await store.runEvents.list({
+      runId,
+      ...(afterOffset === undefined ? {} : { afterOffset }),
+    });
+    collected.push(...page.items);
+    const next = page.nextOffset;
+    // An offset already walked ends it, so a repeating or cycling token cannot page forever.
+    if (next === undefined || page.items.length === 0 || walked.has(next)) return collected;
+    walked.add(next);
+    afterOffset = next;
+  }
+}
+
 export async function readAgentHistory(
   store: LocalAgentStoreLike,
   agentId: string,
   options: {
-    readonly eventLimit?: number;
     // Cursor's own transcript for this agent, already parsed. Injected rather than read here so
     // this function stays free of the filesystem and the pairing stays testable.
     readonly transcript?: readonly CursorTranscriptExchange[];
   } = {},
 ): Promise<CursorHistoryTurn[]> {
-  let runs;
+  let runs: readonly RunDocument[];
   try {
-    runs = (await store.runs.list({ filter: { agentId } })).items;
+    // The store is scoped to the WORKSPACE, not to the agent: every agent that has ever run in
+    // this cwd has its runs in here. `agentIds` is what scopes the query to one of them --
+    // measured, with two agents in one cwd: `{ agentIds: [id] }` returned that agent's run alone
+    // where the old `{ agentId: id }` returned both agents'. An unrecognised filter field matches
+    // everything, which is how a wrong field name became the previous worker's conversation in
+    // the next worker's panel.
+    runs = await listRuns(store, agentId);
   } catch (error) {
     // A store that cannot be read is reported, never treated as an empty conversation: "this
     // worker has said nothing" and "QiYan could not find out" are different answers, and only
@@ -477,10 +560,7 @@ export async function readAgentHistory(
   // can see them.
   const read = new Map<string, { request: string; answers: string[]; summarized: boolean; completed: boolean }>();
   for (const run of ordered) {
-    const events = (await store.runEvents.list({
-      runId: run.runId,
-      ...(options.eventLimit === undefined ? {} : { limit: options.eventLimit }),
-    })).items;
+    const events = await listRunEvents(store, run.runId);
     const outcome = summaryOutcome(events);
     read.set(run.runId, {
       request: outcome.summarized ? "" : requestText(events),

@@ -13,13 +13,50 @@ function sdkMessage(message: Record<string, unknown>): { payload: unknown } {
   return { payload: { schemaVersion: 1, type: "sdk_message", agentId: "agent-1", runId: "run-1", message } };
 }
 
+// Models the real store: scoped to the WORKSPACE, filtering on `filter.agentIds`, and paging --
+// `runs` 50 rows at a time with an opaque `nextCursor`, `runEvents` 100 at a time on
+// `afterOffset`/`nextOffset`. Matching those defaults matters: a stub that returns everything in
+// one page cannot see a reader that stops at the first one.
+const RUNS_PAGE = 50;
+const EVENTS_PAGE = 100;
+
+type StoreRun = {
+  runId: string;
+  agentId?: string;
+  turnNumber: number;
+  status: string;
+  result?: string | null;
+  error?: string | null;
+};
+
 function store(
-  runs: ReadonlyArray<{ runId: string; turnNumber: number; status: string; result?: string | null; error?: string | null }>,
+  runs: ReadonlyArray<StoreRun>,
   events: Record<string, Array<{ payload: unknown }>>,
 ): LocalAgentStoreLike {
+  // Rows default to the agent under test, so a fixture says who owns a run only when that is the
+  // point of the fixture.
+  const rows = runs.map((run) => ({ agentId: "agent-1", ...run }));
   return {
-    runs: { list: async () => ({ items: runs }) },
-    runEvents: { list: async ({ runId }) => ({ items: events[runId] ?? [] }) },
+    runs: { list: async (input) => {
+      const ids = input?.filter?.agentIds;
+      // An unrecognised or empty filter matches everything, exactly as the SDK's matcher does.
+      // The SDK's matcher is `!filter.agentIds.includes(row.agentId)`, so a row with no agentId
+      // is DROPPED by a set filter, not kept. The stub must not be laxer than the store it models.
+      const matched = ids === undefined || ids.length === 0
+        ? rows
+        : rows.filter((run) => run.agentId !== undefined && ids.includes(run.agentId));
+      const from = input?.filter?.cursor === undefined ? 0 : Number(input.filter.cursor);
+      const page = matched.slice(from, from + (input?.filter?.limit ?? RUNS_PAGE));
+      const end = from + page.length;
+      return { items: page, ...(end >= matched.length ? {} : { nextCursor: String(end) }) };
+    } },
+    runEvents: { list: async ({ runId, afterOffset, limit }) => {
+      const all = events[runId] ?? [];
+      const from = afterOffset === undefined || afterOffset === null ? 0 : Number(afterOffset);
+      const page = all.slice(from, from + (limit ?? EVENTS_PAGE));
+      const end = from + page.length;
+      return { items: page, ...(end >= all.length ? {} : { nextOffset: String(end) }) };
+    } },
   };
 }
 
@@ -666,4 +703,134 @@ test("a failed summarization does not take a prompt out of Cursor's transcript",
 
   assert.deepEqual(history.map((turn) => turn.items.map((item) => `${item.type}:${item.text}`)),
     [[], ["userMessage:the question", "agentMessage:the answer"]]);
+});
+
+// Two Cursor workers in one project directory is ordinary, and the store they share is scoped to
+// that directory, not to either of them. QiYan asked it for one agent's runs with a field the SDK
+// does not have (`filter: { agentId }`); an unrecognised filter matches everything, so the panel
+// of every worker showed every worker that had ever run there. Measured against @cursor/sdk
+// 1.5.4: `{ agentIds: [id] }` returns that agent's run alone where `{ agentId: id }` returned both.
+test("a worker's history holds only its own runs, not those of a neighbour in the same project", async () => {
+  const seen: unknown[] = [];
+  const shared = store(
+    [
+      { runId: "run-theirs", agentId: "agent-2", turnNumber: 1, status: "completed", result: "theirs" },
+      { runId: "run-mine", agentId: "agent-1", turnNumber: 1, status: "completed", result: "mine" },
+    ],
+    {
+      "run-mine": [sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "my question" }] } })],
+      "run-theirs": [sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "their question" }] } })],
+    },
+  );
+  const watched: LocalAgentStoreLike = {
+    runs: { list: async (input) => { seen.push(input?.filter); return shared.runs.list(input); } },
+    runEvents: shared.runEvents,
+  };
+
+  const history = await readAgentHistory(watched, "agent-1");
+
+  assert.equal(history.length, 1);
+  assert.equal(JSON.stringify(history).includes("my question"), true);
+  assert.equal(JSON.stringify(history).includes("their"), false,
+    "the neighbour's conversation reached this worker's history");
+  // The query itself must be scoped, not just the result: filtering only after the fact would
+  // leave the neighbour's rows eating this worker's page and truncating its own history.
+  assert.deepEqual(seen, [{ agentIds: ["agent-1"] }]);
+});
+
+test("a history longer than one page is read whole, not cut off at the store's default", async () => {
+  // `runs.list` serves 50 rows at a time. Stopping at the first page showed the owner a
+  // conversation that ends mid-way with nothing saying why -- and in a shared directory, after
+  // the neighbour's rows had already taken part of that page.
+  const runs = Array.from({ length: 120 }, (_, index) => ({
+    runId: `run-${index}`, turnNumber: index + 1, status: "completed", result: `answer ${index}`,
+  }));
+  const events = Object.fromEntries(runs.map((run, index) =>
+    [run.runId, [sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: `question ${index}` }] } })]]));
+
+  const history = await readAgentHistory(store(runs, events), "agent-1");
+
+  assert.equal(history.length, 120);
+  assert.equal(JSON.stringify(history[119]!.items).includes("question 119"), true);
+});
+
+test("a turn longer than one event page keeps the whole answer", async () => {
+  // Events page at 100, and a single answer arrives as hundreds of token deltas. The first page
+  // is not the turn: `answerTexts` falls back to the deltas whenever a run has no `result`, which
+  // is exactly the cancelled and failed turns where the text has no other source.
+  const deltas = Array.from({ length: 260 }, (_, index) =>
+    sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: `${index} ` }] } }));
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "error", result: null, error: "cancelled" }],
+    { "run-1": [sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "long one" }] } }), ...deltas] },
+  ), "agent-1");
+
+  assert.equal(history.length, 1);
+  const text = JSON.stringify(history[0]!.items);
+  assert.equal(text.includes("long one"), true);
+  // The LAST delta, past the first page of 100, has to be in the answer too.
+  assert.equal(text.includes("259"), true, "the answer was cut off at the first page of events");
+});
+
+test("a store that attributes no run at all is still read rather than reported as empty", async () => {
+  // A row with no agentId cannot be shown to be anyone's. The query is already scoped, so these
+  // are kept: dropping them would answer "this worker has said nothing", which is the one answer
+  // this reader refuses to invent.
+  const history = await readAgentHistory({
+    runs: { list: async () => ({ items: [{ runId: "run-1", turnNumber: 1, status: "completed", result: "answer" }] }) },
+    runEvents: { list: async () => ({ items: [sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "question" }] } })] }) },
+  }, "agent-1");
+
+  assert.equal(history.length, 1);
+  assert.equal(JSON.stringify(history[0]!.items).includes("question"), true);
+});
+
+test("pages past a whole page of a neighbour's runs to reach its own", async () => {
+  // The two defences must not cancel each other. The attribution filter exists for a store that
+  // does NOT honour `agentIds`; under exactly that store, a first page of nothing but the
+  // neighbour's runs must not end the walk -- or the worker's own turn, one page further on,
+  // reads as "this worker has said nothing".
+  const theirs = Array.from({ length: 50 }, (_, index) => ({
+    runId: `run-theirs-${index}`, agentId: "agent-2", turnNumber: index + 1, status: "completed", result: "theirs",
+  }));
+  const mine = { runId: "run-mine", agentId: "agent-1", turnNumber: 51, status: "completed", result: "mine" };
+  const rows = [...theirs, mine];
+  const ignoresFilter: LocalAgentStoreLike = {
+    // Ignores `agentIds` entirely, which is the case the backstop is for.
+    runs: { list: async (input) => {
+      const from = input?.filter?.cursor === undefined ? 0 : Number(input.filter.cursor);
+      const page = rows.slice(from, from + 50);
+      const end = from + page.length;
+      return { items: page, ...(end >= rows.length ? {} : { nextCursor: String(end) }) };
+    } },
+    runEvents: { list: async ({ runId }) => ({ items: runId === "run-mine"
+      ? [sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "my question" }] } })]
+      : [sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "their question" }] } })] }) },
+  };
+
+  const history = await readAgentHistory(ignoresFilter, "agent-1");
+
+  assert.equal(history.length, 1);
+  assert.equal(JSON.stringify(history).includes("their"), false);
+  assert.equal(JSON.stringify(history).includes("my question"), true);
+});
+
+test("a cursor that cycles ends the walk instead of paging forever", async () => {
+  let calls = 0;
+  const looping: LocalAgentStoreLike = {
+    // A->B->A->B... with non-empty pages: only a record of the tokens already followed ends it.
+    runs: { list: async (input) => {
+      calls += 1;
+      const at = input?.filter?.cursor;
+      return {
+        items: [{ runId: `run-${at ?? "start"}`, agentId: "agent-1", turnNumber: 1, status: "completed", result: "r" }],
+        nextCursor: at === "a" ? "b" : "a",
+      };
+    } },
+    runEvents: { list: async () => ({ items: [] }) },
+  };
+
+  await readAgentHistory(looping, "agent-1");
+
+  assert.ok(calls <= 4, `the walk did not terminate: ${calls} pages read`);
 });
