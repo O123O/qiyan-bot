@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { LocalCursorHost } from "../../src/cursor-host/host.ts";
 import {
-  declaredEffortValues, effortParameter, maxModeContextValues, resolveEffort,
+  declaredEffortValues, defaultSelection, effortParameter, maxModeContextValues, resolveEffort, resolveSelection,
 } from "../../src/cursor-host/effort.ts";
 import type { CursorAgent, CursorRun, CursorRunResult, CursorSdk } from "../../src/cursor-host/sdk.ts";
 
@@ -198,4 +198,164 @@ test("a catalogue that declares no variants claims no max mode", () => {
   const parameters = [{ id: "context", values: [{ value: "1m" }] }];
   assert.deepEqual(maxModeContextValues(parameters, undefined), []);
   assert.deepEqual(maxModeContextValues(undefined, [{ params: [{ id: "context", value: "1m" }], isMaxMode: true }]), []);
+});
+
+// What a worker runs when its owner has set nothing is the provider's business, and the
+// provider says so: every model in the catalogue marks exactly one variant `isDefault` and
+// names a value for each parameter on it. QiYan reads that and sends it, so "what is this
+// worker running" has an answer -- rather than the panel reporting "not set" because the
+// backend chose unseen. No value below is written into QiYan; all of them come from the
+// fixture, which is shaped like the catalogue.
+test("the default selection is the variant the provider marks as its default", () => {
+  const parameters = [
+    { id: "context", values: [{ value: "a" }, { value: "b" }] },
+    { id: "reasoning", values: [{ value: "low" }, { value: "high" }] },
+  ];
+  const variants = [
+    { params: [{ id: "context", value: "a" }, { id: "reasoning", value: "low" }] },
+    { params: [{ id: "context", value: "a" }, { id: "reasoning", value: "high" }], isDefault: true },
+  ];
+
+  assert.deepEqual(defaultSelection(parameters, variants), {
+    params: [{ id: "context", value: "a" }, { id: "reasoning", value: "high" }],
+    declared: true,
+    maxMode: false,
+  });
+});
+
+test("a default that is also a max-mode variant is swapped for the ordinary one beside it", () => {
+  // Measured against the live catalogue: most models' declared default is a max-mode variant.
+  // Sending it verbatim would put every worker on the dearer tier, chosen by QiYan on the
+  // owner's behalf and never mentioned. The replacement is still the provider's own variant.
+  const parameters = [
+    { id: "context", values: [{ value: "small" }, { value: "large" }] },
+    { id: "reasoning", values: [{ value: "medium" }] },
+  ];
+  const variants = [
+    { params: [{ id: "context", value: "small" }, { id: "reasoning", value: "medium" }] },
+    { params: [{ id: "context", value: "large" }, { id: "reasoning", value: "medium" }], isDefault: true, isMaxMode: true },
+  ];
+
+  assert.deepEqual(defaultSelection(parameters, variants), {
+    params: [{ id: "context", value: "small" }, { id: "reasoning", value: "medium" }],
+    declared: true,
+    maxMode: false,
+    downgraded: [{ id: "context", from: "large", to: "small" }],
+  });
+});
+
+test("a model that offers no ordinary variant is sent nothing, and says why", () => {
+  // Sending the provider's max-mode default here would move the worker onto the dearer tier --
+  // a tier QiYan would have bought on the owner's behalf. Sending nothing leaves the bill where
+  // it was before QiYan sent anything, which is the one outcome that costs them nothing.
+  const parameters = [{ id: "context", values: [{ value: "large" }] }];
+  const variants = [{ params: [{ id: "context", value: "large" }], isDefault: true, isMaxMode: true }];
+
+  assert.deepEqual(defaultSelection(parameters, variants), {
+    params: [], declared: false, maxMode: false, everyVariantMaxMode: true,
+  });
+});
+
+test("a parameter the model does not declare is not sent, even when its default names one", () => {
+  // Measured on a real model, whose default variant carries a parameter absent from its own
+  // `parameters` list. Passing a parameter the catalogue does not declare is not something to
+  // do on the provider's behalf.
+  const parameters = [{ id: "reasoning", values: [{ value: "high" }] }];
+  const variants = [{
+    params: [{ id: "reasoning", value: "high" }, { id: "undeclared", value: "true" }],
+    isDefault: true,
+  }];
+
+  assert.deepEqual(defaultSelection(parameters, variants), {
+    params: [{ id: "reasoning", value: "high" }], declared: true, maxMode: false,
+  });
+});
+
+test("a catalogue that marks no default still yields an ordinary variant, never a guess", () => {
+  const parameters = [{ id: "reasoning", values: [{ value: "low" }, { value: "high" }] }];
+  const variants = [{ params: [{ id: "reasoning", value: "low" }] }];
+
+  // Nothing is marked, so the one ordinary variant stands; its value is the provider's, not QiYan's.
+  assert.deepEqual(defaultSelection(parameters, variants), {
+    params: [{ id: "reasoning", value: "low" }], declared: true, maxMode: false,
+  });
+  assert.equal(defaultSelection(parameters, undefined), undefined);
+});
+
+// Max mode is a property of the COMBINATION, not of any one value: the SDK matches variants
+// against EVERY parameter sent and calls it max mode when all of those are max-mode variants.
+// So a default attached to the owner's ordinary-tier choice can narrow the match onto a
+// max-mode variant and buy the dearer tier with nobody asking for it. Choosing a whole declared
+// variant is what makes that impossible.
+test("an owner's ordinary-tier choice is not turned into max mode by the default beside it", () => {
+  const parameters = [
+    { id: "context", values: [{ value: "small" }, { value: "large" }] },
+    { id: "reasoning", values: [{ value: "low" }, { value: "medium" }] },
+  ];
+  const variants = [
+    { params: [{ id: "context", value: "small" }, { id: "reasoning", value: "low" }] },
+    { params: [{ id: "context", value: "small" }, { id: "reasoning", value: "medium" }], isMaxMode: true },
+    { params: [{ id: "context", value: "large" }, { id: "reasoning", value: "medium" }], isDefault: true, isMaxMode: true },
+  ];
+
+  // `small` with the default `medium` beside it matches only a max-mode variant. The ordinary
+  // variant carrying `small` is the one chosen, so the owner gets the tier they were shown.
+  const choice = resolveSelection(parameters, variants, [{ id: "context", value: "small" }]);
+  assert.equal(choice!.maxMode, false);
+  assert.deepEqual(choice!.params, [{ id: "context", value: "small" }, { id: "reasoning", value: "low" }]);
+});
+
+test("an owner who asks for a max-mode value gets it, with nothing added to it", () => {
+  const parameters = [
+    { id: "context", values: [{ value: "small" }, { value: "large" }] },
+    { id: "reasoning", values: [{ value: "low" }, { value: "high" }] },
+  ];
+  const variants = [
+    { params: [{ id: "context", value: "small" }, { id: "reasoning", value: "low" }] },
+    { params: [{ id: "context", value: "large" }, { id: "reasoning", value: "high" }], isDefault: true, isMaxMode: true },
+  ];
+
+  // Their choice stands -- they were shown the tier beside it -- but QiYan adds no parameter of
+  // its own to a combination it cannot offer an ordinary variant for.
+  const choice = resolveSelection(parameters, variants, [{ id: "context", value: "large" }]);
+  assert.deepEqual(choice!.params, [{ id: "context", value: "large" }]);
+  // The model HAS an ordinary variant; it just does not carry `large`. That is a statement about
+  // their choice, not about the model, and the two are reported separately.
+  assert.equal(choice!.noOrdinaryVariantForChoice, true);
+  assert.equal(choice!.everyVariantMaxMode, undefined);
+  assert.equal(choice!.declared, false);
+});
+
+test("a combination the catalogue does not describe is sent as the owner's values alone", () => {
+  const parameters = [
+    { id: "context", values: [{ value: "small" }, { value: "large" }] },
+    { id: "reasoning", values: [{ value: "low" }, { value: "high" }] },
+  ];
+  const variants = [{ params: [{ id: "context", value: "small" }, { id: "reasoning", value: "low" }], isDefault: true }];
+
+  // No variant carries `large`. QiYan does not invent one, and does not attach the default's
+  // `low` to it either -- which would be a combination the provider never declared.
+  const choice = resolveSelection(parameters, variants, [{ id: "context", value: "large" }]);
+  assert.deepEqual(choice!.params, [{ id: "context", value: "large" }]);
+  assert.equal(choice!.declared, false);
+});
+
+test("an owner who sets one dial gets the provider's own values on the others", () => {
+  const parameters = [
+    { id: "context", values: [{ value: "small" }, { value: "large" }] },
+    { id: "reasoning", values: [{ value: "low" }, { value: "high" }] },
+    { id: "fast", values: [{ value: "true" }, { value: "false" }] },
+  ];
+  const variants = [
+    { params: [{ id: "context", value: "small" }, { id: "reasoning", value: "high" }, { id: "fast", value: "true" }] },
+    { params: [{ id: "context", value: "small" }, { id: "reasoning", value: "high" }, { id: "fast", value: "false" }], isDefault: true },
+    { params: [{ id: "context", value: "small" }, { id: "reasoning", value: "low" }, { id: "fast", value: "true" }] },
+  ];
+
+  // Three variants carry the owner's `high` on one dial and differ on the others. The one chosen
+  // is the one nearest the provider's default, not whichever happened to come first.
+  const choice = resolveSelection(parameters, variants, [{ id: "reasoning", value: "high" }]);
+  assert.deepEqual(choice!.params, [
+    { id: "context", value: "small" }, { id: "reasoning", value: "high" }, { id: "fast", value: "false" },
+  ]);
 });

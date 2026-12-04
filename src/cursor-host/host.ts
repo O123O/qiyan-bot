@@ -2,7 +2,8 @@ import { AppError } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorModelSelection, CursorSdk } from "./sdk.ts";
 import {
-  CANONICAL_EFFORTS, contextParameter, effortParameter, maxModeContextValues, resolveStoredEffort,
+  CANONICAL_EFFORTS, contextParameter, defaultSelection, effortParameter, maxModeContextValues,
+  resolveSelection, resolveStoredEffort, type CursorSelectionChoice,
 } from "./effort.ts";
 import {
   cursorTranscriptPath, parseCursorTranscript, readAgentHistory,
@@ -59,6 +60,31 @@ export interface CursorModelView {
   // The subset of `contextLengths` that switches the model into max mode -- a billing tier, not
   // only a bigger window. Reported so the owner choosing one is told what it costs.
   readonly maxModeContextLengths?: readonly string[];
+  // What a turn with no owner setting actually sends: the SDK's own default variant, or -- when
+  // that default is a max-mode one -- the ordinary variant nearest to it, which can differ on
+  // either dial. The panel reports these as the values in effect, because they are the ones
+  // QiYan sends.
+  readonly defaultEffort?: string;
+  readonly defaultContextLength?: string;
+  // Set when the SDK's declared default for this model was a max-mode variant, so the panel can
+  // say which tier the worker is on and why it is not the one Cursor's own UI would pick. The
+  // effort has its own, because avoiding max mode can move that dial too.
+  readonly defaultContextDowngradedFrom?: string;
+  readonly defaultEffortDowngradedFrom?: string;
+  // What the OTHER dial carries when the owner sets this one, keyed by the value they set. The
+  // panel needs these because a whole-variant choice couples the two: reporting the no-setting
+  // pair beside an owner's own setting would name a value no turn carried.
+  readonly defaultContextByEffort?: Readonly<Record<string, string>>;
+  readonly defaultEffortByContext?: Readonly<Record<string, string>>;
+  // Set when EVERY variant this model declares is a max-mode one, so there is no ordinary tier
+  // to fall back to. QiYan then sends nothing of its own and the dials read "not set" -- which
+  // is true, and the panel says why rather than leaving the owner to guess.
+  readonly defaultsAllMaxMode?: true;
+  // Parameters OTHER than effort and context that a turn now carries, because the selection is
+  // one whole declared variant rather than two dials. These are the provider's own values for
+  // this model, but the owner is told they are being sent: a dial the panel does not show is
+  // still a dial.
+  readonly defaultOtherParams?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
 }
 
 interface CursorCatalogueEntry {
@@ -186,8 +212,67 @@ export class LocalCursorHost {
         ...(maxModeContextValues(item.parameters, item.variants).length === 0
           ? {}
           : { maxModeContextLengths: maxModeContextValues(item.parameters, item.variants) }),
+        ...LocalCursorHost.defaults(item),
       };
     });
+  }
+
+  // The same selection a send would carry, split into the two dials the panel shows. Built from
+  // `resolveSelection` on the same catalogue entry the send resolves against, so a report and a
+  // send agree for as long as both call it with the same owner settings -- which is why the
+  // per-value maps below exist: the panel has no catalogue of its own to resolve against.
+  private static defaults(item: CursorCatalogueEntry): {
+    defaultEffort?: string; defaultContextLength?: string; defaultContextDowngradedFrom?: string;
+    defaultEffortDowngradedFrom?: string;
+    defaultsAllMaxMode?: true; defaultOtherParams?: ReadonlyArray<{ id: string; value: string }>;
+    defaultContextByEffort?: Record<string, string>; defaultEffortByContext?: Record<string, string>;
+  } {
+    const effort = effortParameter(item.parameters);
+    const context = contextParameter(item.parameters);
+    const selection = defaultSelection(item.parameters, item.variants);
+    if (selection === undefined) return {};
+    const valueOf = (
+      chosen: CursorSelectionChoice | undefined, id: string | undefined,
+    ): string | undefined => (id === undefined ? undefined : chosen?.params.find((param) => param.id === id)?.value);
+    const chosenEffort = valueOf(selection, effort?.id);
+    const chosenContext = valueOf(selection, context?.id);
+    // By id, never "the first difference": the nearest ordinary variant can differ on both
+    // dials, and reporting an effort level as a context length is a sentence about nothing.
+    const movedOn = (id: string | undefined): string | undefined =>
+      id === undefined ? undefined : selection.downgraded?.find((entry) => entry.id === id)?.from;
+    const others = selection.params.filter((param) => param.id !== effort?.id && param.id !== context?.id);
+    // What a turn carries when the owner sets ONE dial. The whole-variant choice means setting
+    // either dial can move the other, so a panel that reported only the no-setting pair would
+    // name a value the turn did not carry -- the same failure as reporting a default over an
+    // owner's own setting, arriving by the other door. Few values on each dial, so this is a
+    // handful of resolutions per model rather than a combinatorial one.
+    const pairs = (
+      set: { id: string; values: readonly string[] } | undefined, read: string | undefined,
+    ): Record<string, string> | undefined => {
+      if (set === undefined || read === undefined) return undefined;
+      const map: Record<string, string> = {};
+      for (const value of set.values) {
+        const resolved = resolveSelection(item.parameters, item.variants, [{ id: set.id, value }]);
+        const paired = valueOf(resolved, read);
+        if (paired !== undefined) map[value] = paired;
+      }
+      return Object.keys(map).length === 0 ? undefined : map;
+    };
+    const contextByEffort = pairs(effort, context?.id);
+    const effortByContext = pairs(context, effort?.id);
+    return {
+      ...(chosenEffort === undefined ? {} : { defaultEffort: chosenEffort }),
+      ...(chosenContext === undefined ? {} : { defaultContextLength: chosenContext }),
+      ...(movedOn(context?.id) === undefined ? {} : { defaultContextDowngradedFrom: movedOn(context?.id)! }),
+      // The effort moves too when the nearest ordinary variant carries a different one. QiYan
+      // choosing the owner's effort level is a real trade -- cost over reasoning -- and the only
+      // honest thing to do with it is say so, rather than report the substitute as the default.
+      ...(movedOn(effort?.id) === undefined ? {} : { defaultEffortDowngradedFrom: movedOn(effort?.id)! }),
+      ...(selection.everyVariantMaxMode === undefined ? {} : { defaultsAllMaxMode: true as const }),
+      ...(others.length === 0 ? {} : { defaultOtherParams: others.map((param) => ({ ...param })) }),
+      ...(contextByEffort === undefined ? {} : { defaultContextByEffort: contextByEffort }),
+      ...(effortByContext === undefined ? {} : { defaultEffortByContext: effortByContext }),
+    };
   }
 
   // The catalogue, fetched once per host. It names which parameter carries effort on each model
@@ -228,17 +313,31 @@ export class LocalCursorHost {
   // calendar.
   private async selection(model: string | undefined, effort: string | undefined, sessionModel: string, contextLen?: string):
   Promise<CursorModelSelection | undefined> {
-    if (model === undefined && effort === undefined && contextLen === undefined) return undefined;
     const id = model ?? sessionModel;
-    if (effort === undefined && contextLen === undefined) return { id };
-    const entry = (await this.catalogue()).find((candidate) => candidate.id === id);
-    const params: Array<{ id: string; value: string }> = [];
+    let entry: CursorCatalogueEntry | undefined;
+    try {
+      entry = (await this.catalogue()).find((candidate) => candidate.id === id);
+    } catch (error) {
+      // An SDK build that exposes NO catalogue cannot answer this, ever, and a turn on such a
+      // build should still run: it carries no selection, exactly as every turn did before this
+      // host asked for defaults. That is a property of the build, not a passing failure.
+      //
+      // Anything else -- an expired key, a refused request, a network failure -- is passing, and
+      // it is deliberately NOT swallowed. Swallowing it would run the turn on a selection QiYan
+      // cannot name while reporting a default it did not send, which is the silent state this
+      // whole change exists to end. The turn fails with the catalogue's own reason instead.
+      if (!(error instanceof AppError) || error.code !== "UNSUPPORTED_CAPABILITY") throw error;
+      if (effort !== undefined || contextLen !== undefined) throw error;
+      return model === undefined ? undefined : { id };
+    }
+    // What the owner has actually chosen, in the catalogue's own vocabulary.
+    const wanted: Array<{ id: string; value: string }> = [];
     if (effort !== undefined) {
       const parameter = entry === undefined ? undefined : effortParameter(entry.parameters);
       if (parameter === undefined) {
         throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
       }
-      params.push({ id: parameter.id, value: resolveStoredEffort(parameter, effort) });
+      wanted.push({ id: parameter.id, value: resolveStoredEffort(parameter, effort) });
     }
     if (contextLen !== undefined) {
       const parameter = entry === undefined ? undefined : contextParameter(entry.parameters);
@@ -252,8 +351,14 @@ export class LocalCursorHost {
         throw new AppError("UNSUPPORTED_CAPABILITY",
           `unknown context length ${contextLen}; ${id} offers ${parameter.values.join(", ")}`);
       }
-      params.push({ id: parameter.id, value: contextLen });
+      wanted.push({ id: parameter.id, value: contextLen });
     }
+    // One whole variant the catalogue declares, chosen to honour everything the owner set. Never
+    // a parameter-by-parameter merge: max mode is a property of the COMBINATION, so a default
+    // attached to an owner's ordinary-tier choice can buy the dearer tier behind their back.
+    const choice = entry === undefined ? undefined : resolveSelection(entry.parameters, entry.variants, wanted);
+    const params = choice?.params ?? wanted;
+    if (model === undefined && params.length === 0) return undefined;
     return { id, params };
   }
 

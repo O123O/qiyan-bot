@@ -102,7 +102,90 @@ test("a Cursor session reports the values its model declares, not QiYan's ladder
 
   const [context] = await sessions.optionsForIdentity("cursor", "t", "m", "context_len");
   assert.deepEqual(context!.values, ["300k", "1m"]);
-  assert.equal(context!.applied, null, "Cursor applies its default server-side and reports nothing back");
+  // A row whose provider declares no default still reports none: nothing is invented for it.
+  assert.equal(context!.applied, null);
+});
+
+// "Not set" was true of the OWNER's choice and told nobody what the worker was running, because
+// the provider picked unseen and reported nothing back. The host now sends the provider's own
+// declared default on every turn the owner has set nothing on, so the panel has a real answer.
+test("a dial the owner has not set reports the default the provider declares and the host sends", async () => {
+  const withDefaults = [{
+    ...CURSOR[0]!,
+    defaultEffort: "high",
+    defaultContextLength: "300k",
+    defaultContextDowngradedFrom: "1m",
+  }];
+  const { service: sessions } = service({
+    models: { cursor: withDefaults },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  assert.equal(effort!.requested, null, "the owner has set nothing");
+  assert.equal(effort!.applied, "high");
+  assert.match(effort!.note ?? "", /own default/u);
+
+  const [context] = await sessions.optionsForIdentity("cursor", "t", "m", "context_len");
+  assert.equal(context!.applied, "300k");
+  // The owner is told which tier they are on and that it is not the one the provider's own
+  // default names -- QiYan picking the dearer tier silently is the failure being avoided.
+  assert.match(context!.note ?? "", /1m, which is max mode/u);
+  assert.match(context!.note ?? "", /300k/u);
+});
+
+// The owner's OWN stored level, not the model default, is what every Cursor send carries --
+// nothing ever populates `observed.effort` on this provider. Reporting the default over it would
+// print a level the worker is not running, which is worse than the "not set" this replaced.
+test("a dial the owner HAS set reports their level, not the model's default", async () => {
+  const withDefaults = [{ ...CURSOR[0]!, defaultEffort: "high" }];
+  const { service: sessions, controls } = service({
+    models: { cursor: withDefaults },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+  controls.setEffort("cursor", "t", "m", "low");
+
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  assert.equal(effort!.requested, "low");
+  assert.equal(effort!.applied, "low");
+  // And no note claiming the default is what gets sent, because it is not.
+  assert.equal(effort!.note, undefined);
+});
+
+// A model whose every declared variant is max mode has no ordinary tier to fall back to, so the
+// host sends nothing of its own rather than buying the dearer one. "Not set" is then the truth,
+// and the panel says why instead of leaving the owner to guess.
+test("a model with no ordinary tier reports nothing applied, and says why", async () => {
+  const allMaxMode = [{ ...CURSOR[0]!, defaultsAllMaxMode: true }];
+  const { service: sessions } = service({
+    models: { cursor: allMaxMode },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  assert.equal(effort!.applied, null);
+  assert.match(effort!.note ?? "", /every setting this model declares is max mode/u);
+
+  const [context] = await sessions.optionsForIdentity("cursor", "t", "m", "context_len");
+  assert.equal(context!.applied, null);
+  assert.match(context!.note ?? "", /every context length this model declares is max mode/u);
+});
+
+// A turn now carries one whole declared variant, so it sends parameters the panel has no dial
+// for. Those are the provider's own values, but sending them unannounced is still sending them.
+test("parameters beyond the two dials are named rather than sent in silence", async () => {
+  const withExtras = [{ ...CURSOR[0]!, defaultEffort: "high", defaultOtherParams: [{ id: "fast", value: "false" }] }];
+  const { service: sessions } = service({
+    models: { cursor: withExtras },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  assert.match(effort!.note ?? "", /fast=false/u);
 });
 
 test("a model with no effort dial reports settable:false with a reason, not an empty list", async () => {
@@ -487,4 +570,131 @@ test("a model whose catalogue marks no max mode carries no cost note", async () 
   const [context] = await sessions.optionsForIdentity("cursor", "t", "m", "context_len");
   assert.equal(context!.maxModeValues, undefined);
   assert.equal(context!.note, undefined);
+});
+
+// A turn carries one whole declared variant, so setting one dial moves the other. Reporting the
+// no-setting default beside the owner's own setting would name a pair no turn carried -- the
+// same failure as reporting a default over their setting, arriving by the other door.
+test("a dial the owner has not set reports the value their OTHER setting pairs it with", async () => {
+  const coupled = [{
+    ...CURSOR[0]!,
+    defaultEffort: "high",
+    defaultContextLength: "300k",
+    defaultContextByEffort: { low: "128k", high: "300k" },
+    defaultEffortByContext: { "128k": "low", "300k": "high" },
+  }];
+  const { service: sessions, controls } = service({
+    models: { cursor: coupled },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+  controls.setEffort("cursor", "t", "m", "low");
+
+  const [context] = await sessions.optionsForIdentity("cursor", "t", "m", "context_len");
+  // `low` lives only on the 128k variant, so that is the window the turn runs in -- not the
+  // 300k the no-setting default names.
+  assert.equal(context!.applied, "128k");
+});
+
+// Where the owner's choice is carried only by a max-mode variant, QiYan sends nothing on the
+// other dial at all. "Not set" is then the truth, and inventing a value to avoid it would be the
+// fabrication this whole change exists to end.
+test("a choice only max mode carries reports no paired value, and says why", async () => {
+  const coupled = [{
+    ...CURSOR[0]!,
+    defaultEffort: "high",
+    defaultContextLength: "300k",
+    defaultEffortByContext: { "300k": "high" },
+  }];
+  const { service: sessions, controls } = service({
+    models: { cursor: coupled },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+  controls.setOption("cursor", "t", "m", "context_len", "1m");
+
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  assert.equal(effort!.applied, null);
+  assert.match(effort!.note ?? "", /only a max-mode variant carries the context length you chose/u);
+});
+
+// QiYan lowering the owner's reasoning level to stay off the dearer billing tier is a real
+// trade. Reporting the substitute as "this model's own default" would conceal that it made one.
+test("an effort QiYan substituted to avoid max mode is named as a substitution", async () => {
+  const downgraded = [{ ...CURSOR[0]!, defaultEffort: "low", defaultEffortDowngradedFrom: "high" }];
+  const { service: sessions } = service({
+    models: { cursor: downgraded },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  assert.equal(effort!.applied, "low");
+  assert.match(effort!.note ?? "", /own default runs at high, which is max mode/u);
+  assert.match(effort!.note ?? "", /QiYan sends low instead/u);
+});
+
+// A stored level this model does not declare is ordinary, not hypothetical: the owner set it on
+// a model that spells it that way and switched. `healStoredEffort` deliberately leaves such a
+// row alone, so it lives for the whole session, and the send path refuses it by name when the
+// turn comes. A projection that threw on it would take down this session's entire option panel
+// -- `projectFrom` maps every option -- and every session after it in `refreshEndpointOptions`.
+test("a stored effort this model does not declare does not break the option panel", async () => {
+  const coupled = [{
+    ...CURSOR[0]!,
+    defaultEffort: "high",
+    defaultContextLength: "300k",
+    defaultContextByEffort: { low: "128k", high: "300k" },
+  }];
+  const { service: sessions, controls } = service({
+    models: { cursor: coupled },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+  controls.setEffort("cursor", "t", "m", "extra-high");
+
+  const [context] = await sessions.optionsForIdentity("cursor", "t", "m", "context_len");
+  // No pairing can be read for a level the model has no name for, so the no-setting default
+  // stands rather than the panel failing.
+  assert.equal(context!.applied, "300k");
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  assert.equal(effort!.requested, "extra-high");
+});
+
+// The downgrade sentence describes what QiYan sends WHEN THE OWNER SETS NOTHING. Printed beside
+// their own choice it contradicts `applied` in the same object.
+test("the max-mode downgrade is not explained to an owner who set the dial themselves", async () => {
+  const downgraded = [{
+    ...CURSOR[0]!, maxModeContextLengths: ["1m"],
+    defaultContextLength: "300k", defaultContextDowngradedFrom: "1m",
+  }];
+  const { service: sessions, controls } = service({
+    models: { cursor: downgraded },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+  controls.setOption("cursor", "t", "m", "context_len", "1m");
+
+  const [context] = await sessions.optionsForIdentity("cursor", "t", "m", "context_len");
+  assert.equal(context!.applied, "1m");
+  assert.doesNotMatch(context!.note ?? "", /QiYan sends 300k/u);
+  // The billing warning on `1m` itself still stands -- that one is about their own choice.
+  assert.match(context!.note ?? "", /max mode, which is billed at a higher rate/u);
+});
+
+// The extra parameters are the zero-setting answer, so they are reported only as that. Under an
+// owner's own setting the chosen variant can carry different values for them.
+test("the parameters beyond the two dials are named only when the owner has set nothing", async () => {
+  const withExtras = [{
+    ...CURSOR[0]!, defaultEffort: "high", defaultOtherParams: [{ id: "fast", value: "false" }],
+  }];
+  const { service: sessions, controls } = service({
+    models: { cursor: withExtras },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+  controls.setEffort("cursor", "t", "m", "low");
+
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  assert.doesNotMatch(effort!.note ?? "", /fast=false/u);
 });
