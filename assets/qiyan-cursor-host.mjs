@@ -284,21 +284,22 @@ async function readAgentHistory(store, agentId, options = {}) {
   }
   const ordered = [...runs].sort((left, right) => left.turnNumber - right.turnNumber);
   const turns = [];
-  const streams = /* @__PURE__ */ new Map();
+  const read = /* @__PURE__ */ new Map();
   for (const run of ordered) {
-    streams.set(run.runId, (await store.runEvents.list({
+    const events = (await store.runEvents.list({
       runId: run.runId,
       ...options.eventLimit === void 0 ? {} : { limit: options.eventLimit }
-    })).items);
+    })).items;
+    read.set(run.runId, { request: requestText(events), answers: answerTexts(run.result, events) });
   }
   const requests = matchRequests(
     ordered,
     options.transcript ?? [],
-    (runId) => requestText(streams.get(runId) ?? [])
+    (runId) => read.get(runId)?.request ?? ""
   );
   for (const run of ordered) {
-    const events = streams.get(run.runId) ?? [];
-    const request = requestText(events) || requests.get(run.runId) || "";
+    const own = read.get(run.runId);
+    const request = (own?.request ?? "") || requests.get(run.runId) || "";
     const items = [];
     if (request.length > 0) {
       items.push({
@@ -309,7 +310,7 @@ async function readAgentHistory(store, agentId, options = {}) {
         content: [{ type: "text", text: request }]
       });
     }
-    const answers = answerTexts(run.result, events);
+    const answers = [...own?.answers ?? []];
     if (answers.length === 0 && endedBadly(run.status)) answers.push(failureText(run));
     answers.forEach((text, index) => {
       items.push({

@@ -513,9 +513,10 @@ test("a settled steer and the turn it interrupted do not trade messages", async 
 });
 
 test("without that evidence the same pair is declined rather than guessed at", async () => {
-  // One real store of the fifteen has a steer whose exchange is not in the transcript at all.
-  // With nothing to claim the pair on, two candidates face two candidates and order is the half
-  // a count cannot check -- so neither is written.
+  // Pass 0 claims nothing when the run has no event stream to name its prompt with. Two
+  // candidates then face two candidates, order is the half a count cannot check, and neither is
+  // written. (The one real store of fifteen whose steer goes unclaimed declines by the COUNT
+  // instead -- its exchange is missing from the transcript, so it is two against one.)
   const transcript = parseCursorTranscript(jsonl([
     said("user", "<user_query>sleep 25 then say SLEPT</user_query>"),
     said("user", "<user_query>stop waiting, say REDIRECTED</user_query>"),

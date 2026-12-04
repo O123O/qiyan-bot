@@ -415,21 +415,27 @@ export async function readAgentHistory(
   }
   const ordered = [...runs].sort((left, right) => left.turnNumber - right.turnNumber);
   const turns: CursorHistoryTurn[] = [];
-  // Every run's events are read BEFORE the turns are built, because the pairing needs them: a
+  // Every run's stream is read BEFORE the turns are built, because the pairing needs it: a
   // steered run names its own prompt in its event stream, and that is the evidence that keeps
-  // the steer and the turn it interrupted from trading messages. Same reads, ordered so the
-  // matcher can see them.
-  const streams = new Map<string, ReadonlyArray<{ payload: unknown }>>();
+  // the steer and the turn it interrupted from trading messages.
+  //
+  // Only what each stream YIELDS is kept, never the stream. A short answer arrives as dozens of
+  // token-level deltas, so holding every run's raw events for the length of the call would make
+  // a long worker's reload cost memory in proportion to its whole history; these two strings
+  // are what the turns are built from either way. Same reads as before, ordered so the matcher
+  // can see them.
+  const read = new Map<string, { request: string; answers: string[] }>();
   for (const run of ordered) {
-    streams.set(run.runId, (await store.runEvents.list({
+    const events = (await store.runEvents.list({
       runId: run.runId,
       ...(options.eventLimit === undefined ? {} : { limit: options.eventLimit }),
-    })).items);
+    })).items;
+    read.set(run.runId, { request: requestText(events), answers: answerTexts(run.result, events) });
   }
   const requests = matchRequests(ordered, options.transcript ?? [],
-    (runId) => requestText(streams.get(runId) ?? []));
+    (runId) => read.get(runId)?.request ?? "");
   for (const run of ordered) {
-    const events = streams.get(run.runId) ?? [];
+    const own = read.get(run.runId);
     // The event stream FIRST, and Cursor's transcript when it has nothing.
     //
     // Measured against a real worker: the stored stream carries no user message whatsoever --
@@ -437,7 +443,7 @@ export async function readAgentHistory(
     // only ids. So every reload rebuilt the panel out of the worker's replies alone and the
     // owner's own messages vanished. The event stream is still consulted first because a
     // version of the SDK that does record the prompt there needs no transcript to be right.
-    const request = requestText(events) || requests.get(run.runId) || "";
+    const request = (own?.request ?? "") || requests.get(run.runId) || "";
     const items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown }> = [];
     if (request.length > 0) {
       // A userMessage carries `content` as typed parts, NOT a bare `text` field: the reader that
@@ -448,7 +454,7 @@ export async function readAgentHistory(
         content: [{ type: "text", text: request }],
       });
     }
-    const answers = answerTexts(run.result, events);
+    const answers = [...(own?.answers ?? [])];
     if (answers.length === 0 && endedBadly(run.status)) answers.push(failureText(run));
     answers.forEach((text, index) => {
       items.push({
