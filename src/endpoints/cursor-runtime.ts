@@ -506,11 +506,17 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // `item/completed` at settle is what both of them finally keep.
       //
       // One item per TURN, rather than one per message, because Cursor publishes no message id
-      // to split on: `msgId` is null on every assistant event of every run in a real store, so
-      // unlike `claude-runtime` -- which keys its items by `messageUuid(...)` -- there is no
-      // boundary here to honour. Measured, not assumed: the one finished run in that store
-      // reports `result: "Hi! How can I help you today?"`, which is exactly its two parts
-      // concatenated, so the join reproduces what Cursor itself calls the answer.
+      // to split on. `SDKAssistantMessage` is declared as `{ role, content }` and nothing else
+      // (`@cursor/sdk/dist/esm/messages.d.ts:25-32`), and no assistant event in a real local
+      // store carries an id either -- so unlike `claude-runtime`, which keys its items by
+      // `messageUuid(event.message)`, there is no boundary here to honour.
+      //
+      // On the one finished run measured, `result` ("Hi! How can I help you today?") is exactly
+      // its two parts concatenated, so the join reproduced what Cursor itself called the answer.
+      // That run had no tool calls; `content` can also carry `ToolUseBlock`, and a turn that
+      // narrates between tool calls has NOT been measured. If one turns out to hold what are
+      // really two messages, they will join without a separator, and the fix is a boundary --
+      // which needs something from the SDK to key on that does not exist today.
       const items = state.items.get(turnId) ?? [];
       const itemId = `${turnId}:0`;
       const open = items[0];

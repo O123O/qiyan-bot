@@ -549,10 +549,26 @@ export class SessionService {
     return `${endpointId}\u0000${threadId}\u0000${mappingId}`;
   }
 
-  // A refresh for this endpoint is already running. Catalogue reads are uncached round trips and
-  // the triggers below can coincide -- a resume and a first turn land close together -- so this
-  // keeps one fetch rather than one per trigger.
-  private readonly refreshing = new Set<string>();
+  // A refresh for this endpoint is already running, and WHICH sessions it is covering. Catalogue
+  // reads are uncached round trips and the triggers below can coincide -- a resume and a first
+  // turn land close together -- so this keeps one fetch rather than one per trigger.
+  //
+  // The session keys are the part that matters: "someone already asked" and "that session is
+  // already being refreshed" are different questions, and only the second one licenses dropping
+  // the request. See `deferred` below.
+  private readonly refreshing = new Map<string, ReadonlySet<string>>();
+
+  // ...but a request that arrived DURING a refresh is not always the same work. A refresh walks
+  // the session list it was handed at call time, so a session created after that snapshot is not
+  // in it. Dropping the second call therefore left a brand new worker unprojected -- the panel's
+  // "unknown" that `create_session`'s refresh exists to prevent -- whenever two workers were
+  // created on one endpoint inside a single catalogue read, which is ~14s against Cursor.
+  //
+  // So what is held back is the sessions the running pass is NOT covering. A request for a
+  // session already in that pass is genuinely the same work and is still dropped, which is what
+  // keeps a resume and a first turn to one fetch between them. One re-run serves every session
+  // that was held, however many callers arrived, at the cost of one more catalogue read.
+  private readonly deferred = new Map<string, Map<string, { thread_id: string; mapping_id: string }>>();
 
   // ONE catalogue fetch per endpoint, for every session on it.
   //
@@ -563,10 +579,28 @@ export class SessionService {
   // operation wrapper, where a throw becomes OPERATION_UNCERTAIN for a write that definitely
   // committed. A catalogue refresh is a display concern; it is best-effort.
   async refreshSessionOptions(endpointId: string, sessions: ReadonlyArray<{ thread_id: string; mapping_id: string }>): Promise<void> {
-    if (sessions.length === 0 || this.refreshing.has(endpointId)) return;
-    this.refreshing.add(endpointId);
+    if (sessions.length === 0) return;
+    const sessionKey = (session: { thread_id: string; mapping_id: string }): string =>
+      `${session.thread_id}\u0000${session.mapping_id}`;
+    const inFlight = this.refreshing.get(endpointId);
+    if (inFlight) {
+      const unseen = sessions.filter((session) => !inFlight.has(sessionKey(session)));
+      if (unseen.length === 0) return;
+      const held = this.deferred.get(endpointId) ?? new Map();
+      for (const session of unseen) held.set(sessionKey(session), session);
+      this.deferred.set(endpointId, held);
+      return;
+    }
+    this.refreshing.set(endpointId, new Set(sessions.map(sessionKey)));
     try { await this.refreshEndpointOptions(endpointId, sessions); }
     finally { this.refreshing.delete(endpointId); }
+    // Still best-effort, and still never awaited by a setting tool's failure path: the re-run is
+    // the same call, so its own failure surfaces exactly where the first one's would.
+    const held = this.deferred.get(endpointId);
+    if (held) {
+      this.deferred.delete(endpointId);
+      await this.refreshSessionOptions(endpointId, [...held.values()]);
+    }
   }
 
   private async refreshEndpointOptions(endpointId: string, sessions: ReadonlyArray<{ thread_id: string; mapping_id: string }>): Promise<void> {
