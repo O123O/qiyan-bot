@@ -592,15 +592,32 @@ export class SessionService {
       return;
     }
     this.refreshing.set(endpointId, new Set(sessions.map(sessionKey)));
-    try { await this.refreshEndpointOptions(endpointId, sessions); }
-    finally { this.refreshing.delete(endpointId); }
-    // Still best-effort, and still never awaited by a setting tool's failure path: the re-run is
-    // the same call, so its own failure surfaces exactly where the first one's would.
-    const held = this.deferred.get(endpointId);
-    if (held) {
-      this.deferred.delete(endpointId);
-      await this.refreshSessionOptions(endpointId, [...held.values()]);
+    try {
+      await this.refreshEndpointOptions(endpointId, sessions);
+    } finally {
+      // Both in the finally, and in this order: the drain has to run even when the pass above
+      // THREW, because a catalogue read failing is exactly when refreshes cluster -- an endpoint
+      // coming back is what triggers them -- and abandoning the queue there would leave the held
+      // sessions unprojected, which is the bug this queue exists to fix.
+      //
+      // `refreshing` is cleared first and nothing awaits between the two, so a caller arriving
+      // in this window lands on one side of the fence or the other: it either enqueues and is
+      // seen below, or finds no pass running and becomes the next owner itself.
+      this.refreshing.delete(endpointId);
+      const held = this.deferred.get(endpointId);
+      if (held) {
+        this.deferred.delete(endpointId);
+        // Caught, not propagated: a `finally` that throws REPLACES the original error, and the
+        // first failure is the one the caller needs. The re-run is display work and best-effort
+        // like the pass above, so its own failure ends here.
+        await this.refreshSessionOptions(endpointId, [...held.values()]).catch(() => undefined);
+      }
     }
+    // NOTE on settlement: the original caller's promise does not resolve until the whole chain
+    // does, so its `markDirty()`/render runs after the last round rather than after its own.
+    // Every deferred caller returns immediately and renders BEFORE its projection exists. The
+    // panel still converges -- the final render reflects every round -- but the first render is
+    // later than its call site reads.
   }
 
   private async refreshEndpointOptions(endpointId: string, sessions: ReadonlyArray<{ thread_id: string; mapping_id: string }>): Promise<void> {

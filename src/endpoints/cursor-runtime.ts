@@ -505,11 +505,17 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // into ONE open item, which the Web UI appends to and the relay ignores, and the single
       // `item/completed` at settle is what both of them finally keep.
       //
-      // One item per TURN, rather than one per message, because Cursor publishes no message id
-      // to split on. `SDKAssistantMessage` is declared as `{ role, content }` and nothing else
-      // (`@cursor/sdk/dist/esm/messages.d.ts:25-32`), and no assistant event in a real local
-      // store carries an id either -- so unlike `claude-runtime`, which keys its items by
-      // `messageUuid(event.message)`, there is no boundary here to honour.
+      // One item per TURN, rather than one per message, because Cursor publishes NO MESSAGE ID
+      // to split on. What this reads is `event.message`, the inner record the plugin forwards
+      // verbatim, and `SDKAssistantMessage.message` is declared `{ role, content }`
+      // (`@cursor/sdk/dist/esm/messages.d.ts:25-32`); no assistant event in a real local store
+      // carries an id either. So unlike `claude-runtime`, which keys its items by
+      // `messageUuid(event.message)`, there is no message boundary here to honour.
+      //
+      // Not "no boundary at all": the envelope around it has a `run_id`, which the plugin drops.
+      // That is the boundary that would separate a queued steer's follow-up run from the turn it
+      // was steered into -- this keys the open item on the RUNNING turn id, which stays the
+      // original, so two runs' answers would join into one item.
       //
       // On the one finished run measured, `result` ("Hi! How can I help you today?") is exactly
       // its two parts concatenated, so the join reproduced what Cursor itself called the answer.
