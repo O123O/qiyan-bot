@@ -646,3 +646,65 @@ test("a stale-cursor re-read installs the fresh cursor instead of preserving the
   }, undefined, true);
   assert.equal(preserved.olderCursor, undefined, "preserving after a discard is exactly the dead-paging bug");
 });
+
+// The duplicate the owner reported: "it's on the top of all my message, every message will be
+// duplicated". It is produced HERE, by merging the live stream with the stored history, and no
+// server-side test can see it -- `inspect_worker_conversation` reads history alone and shows one
+// copy whether or not the two views agree. Verified: the live acceptance test passes with the
+// re-key disabled.
+//
+// Two independent causes, and either one alone is enough to split the message in two:
+//   * the ids disagreed -- live turns keyed by the id QiYan allocated, stored turns by
+//     `run.runId` -- so the merge saw two turns;
+//   * the stored turn carried no timestamps, so it sorted at 0, ABOVE every live message, and
+//     the body-based fallback in `mergeSnapshotMessage` could not rescue it either, because its
+//     last guard compares `snapshot.completedAt >= candidate.completedAt` and 0 fails that.
+test("a stored turn keyed like its live twin merges into one message", () => {
+  let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "cursor", ids.requestId), ids.subscriptionId);
+  state = receiveWorkerEvent(state, envelope({ kind: "agent-message-delta", turnId: "ctx:call", itemId: "ctx:call:0", delta: "the answer" }));
+  state = receiveWorkerEvent(state, envelope({ kind: "item-completed", turnId: "ctx:call", atMs: 1796338622663, item: { type: "agent-message", id: "ctx:call:0", text: "the answer", phase: "final_answer" } }));
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "ctx:call", status: "completed" }));
+
+  // History as the endpoint now serves it: re-keyed to the live turn id, and carrying the run's
+  // own clock rather than nothing.
+  state = applyWorkerSnapshot(state, {
+    messages: [{
+      id: "a:ctx:call:ctx:call:0", turnId: "ctx:call", body: "the answer", completedAt: 1796338622663,
+      // No `role`: the snapshot type spells only "you", and an absent role IS a worker row.
+      terminalStatus: "completed", turnOrder: 0, itemOrder: 0,
+    }],
+    hasOlder: false, terminalTurnIds: ["ctx:call"], openTurnIds: [],
+  }, "ctx:call");
+
+  assert.deepEqual(state.messages.filter((message) => message.role === "worker").map((message) => message.body),
+    ["the answer"], "one answer, not two");
+  // Applied as the post-turn RECOVERY it really is, so this also pins the other half: recovery
+  // confirms only when the id it is waiting for is in the snapshot, which while the two views
+  // disagreed it never was -- so every finished turn stayed pending and was re-fetched.
+  assert.deepEqual(state.recoveredTurnIds, ["ctx:call"], "the turn's recovery confirms");
+  assert.deepEqual(state.pendingRecoveryTurnIds, [], "and nothing is left waiting");
+});
+
+// The same exchange as the endpoint served it BEFORE the fix. This is the control: it fails if
+// the test above is passing for some reason other than the ids and times lining up.
+test("a stored turn keyed by the run id duplicates the answer, at the top", () => {
+  let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "cursor", ids.requestId), ids.subscriptionId);
+  state = receiveWorkerEvent(state, envelope({ kind: "agent-message-delta", turnId: "ctx:call", itemId: "ctx:call:0", delta: "the answer" }));
+  state = receiveWorkerEvent(state, envelope({ kind: "item-completed", turnId: "ctx:call", atMs: 1796338622663, item: { type: "agent-message", id: "ctx:call:0", text: "the answer", phase: "final_answer" } }));
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "ctx:call", status: "completed" }));
+
+  state = applyWorkerSnapshot(state, {
+    messages: [{
+      id: "a:run-1:run-1:0", turnId: "run-1", body: "the answer", completedAt: 0,
+      // No `role`: the snapshot type spells only "you", and an absent role IS a worker row.
+      terminalStatus: "completed", turnOrder: 0, itemOrder: 0,
+    }],
+    hasOlder: false, terminalTurnIds: ["run-1"], openTurnIds: [],
+  }, "ctx:call");
+
+  const answers = state.messages.filter((message) => message.role === "worker");
+  assert.equal(answers.length, 2, "the defect: one turn, two messages");
+  assert.equal(answers[0]!.completedAt, 0, "and the stored copy sorts above everything");
+  assert.deepEqual(state.recoveredTurnIds, [], "recovery cannot confirm: the id it waits for is not in the snapshot");
+  assert.deepEqual(state.pendingRecoveryTurnIds, ["ctx:call"], "so the finished turn stays pending and is re-fetched");
+});

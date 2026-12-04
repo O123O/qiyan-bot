@@ -62,6 +62,18 @@ interface ThreadState {
   // allocated (`clientUserMessageId`), the store by `run.runId` -- so without this map the panel
   // merges them as two turns and shows every answer twice. A run from an earlier process is not
   // in here and cannot be: it has no live twin to collide with either, so it needs no entry.
+  //
+  // That the two ARE the same string was measured, not assumed, because nothing in this file
+  // could tell the difference if they were not -- a mismatched key just misses, the row is
+  // served unrewritten, and the duplicate comes back with every test still green. Against a real
+  // local agent: `run.id` was "run-db21a45f-f4d9-45f5-894e-20180f244e11" and the store's only
+  // `runId` for that agent was the same string.
+  //
+  // NOT durable, deliberately: it dies with the thread state, so endpoint loss and a
+  // `thread/unsubscribe` both empty it. Turns that ran before such a boundary fall back to store
+  // ids in history while their live twins may still be on screen, so a duplicate can reappear
+  // for those until the panel is reopened. The durable fix is a relay keyed on what the store
+  // owns, which is a change of its own.
   runTurnIds: Map<string, string>;
   // Bumped whenever anything that could change this thread's transcript happens. The cache
   // below is keyed on it, so a stale page is impossible by construction rather than by TTL.
@@ -456,11 +468,22 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const offset = decodeHistoryCursor(params.cursor, ordered);
     const page = ordered.slice(offset, offset + limit);
     const next = offset + page.length;
+    const claimed = new Set<string>();
     return {
       // Re-keyed to the turn id the live stream used, where this process knows it. The cursor
       // below deliberately stays the STORE's id: it is resolved against `ordered`, which is the
       // unrewritten list, so rewriting it too would make the next page unresolvable.
-      data: page.map((turn) => rekeyTurn(turn, state.runTurnIds.get(turn.id))),
+      //
+      // `claimed` is the guard against two runs mapped to one turn id -- which needs a reused
+      // `clientUserMessageId`, so it should be impossible -- putting two same-id turns in one
+      // page, where the panel's merge-by-id would silently drop one of the owner's answers.
+      // Declining to rewrite the second shows both, which is the honest failure.
+      data: page.map((turn) => {
+        const mapped = state.runTurnIds.get(turn.id);
+        if (mapped === undefined || claimed.has(mapped)) return rekeyTurn(turn, undefined);
+        claimed.add(mapped);
+        return rekeyTurn(turn, mapped);
+      }),
       nextCursor: next < ordered.length ? (page.at(-1)?.id ?? null) : null,
     };
   }
@@ -666,6 +689,11 @@ const MAX_REKEYED_TURNS = 500;
 // One stored turn under the id its live twin used, items included: the panel's row id is
 // `a:<turnId>:<itemId>` and the item ids are themselves prefixed with the turn's id, so
 // rewriting only the turn would still leave two distinct rows.
+//
+// The two row ids land on each other only because BOTH sides carry one agent item per turn --
+// `answerTexts` in cursor-host/history.ts returns `[joined]` or `[]`, and `project()` above
+// appends to `items[0]` and never grows a second. If either ever yields two, the item ids
+// diverge again and the duplicate returns, so the two have to change together.
 function rekeyTurn(turn: HistoryTurn, turnId: string | undefined): Record<string, unknown> {
   const base = {
     status: turn.status, itemsView: "full",

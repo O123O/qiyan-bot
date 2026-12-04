@@ -124,6 +124,19 @@ async function workerSaid(
   return (conversation.messages ?? []).some((message) => message.role === "worker" && pattern.test(message.body ?? ""));
 }
 
+// How MANY times the worker said it, in the store. `workerSaid` uses `.some`, which one copy
+// and five satisfy alike.
+async function workerSaidCount(
+  call: (name: AssistantToolName, args: Record<string, unknown>) => Promise<any>,
+  nickname: string,
+  pattern: RegExp,
+): Promise<number> {
+  const conversation = await call("inspect_worker_conversation", { nickname, count: 20 }) as {
+    messages?: Array<{ role?: string; body?: string }>;
+  };
+  return (conversation.messages ?? []).filter((message) => message.role === "worker" && pattern.test(message.body ?? "")).length;
+}
+
 test("a cursor worker answers through the deployed tool and web surfaces", { skip, timeout: 600_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "qiyan-cursor-acceptance-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -328,6 +341,14 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   // ---- 3. history, read back from the SDK's own local store rather than from memory
   assert.ok(await workerSaid(call, nickname, /ACCEPTED/u),
     "the worker's own history should contain the answer it gave");
+  // ONCE, not merely at least once -- but read what this does and does NOT cover. It reads the
+  // STORE alone, so it catches a history that repeats a turn to itself. It cannot see the
+  // duplicate the owner reported, which is produced when the Web UI merges the live stream with
+  // this history: measured, not assumed -- with the endpoint's turn-id re-keying disabled, this
+  // assertion still passed. That defect is pinned in tests/webui/worker-chat-stream.test.ts,
+  // where the merge actually happens.
+  assert.equal(await workerSaidCount(call, nickname, /ACCEPTED/u), 1,
+    "the worker's stored history must hold its answer once");
 
   // ---- 4. a steer reaches a RUNNING turn and changes what it does.
   //

@@ -502,6 +502,33 @@ test("the paging cursor stays the store's id even when the rows are re-keyed", a
   assert.deepEqual(second.data.map((turn) => turn.id), ["run-2"], "and it resolves the next page");
 });
 
+// Two runs mapped to one turn id would put two same-id turns in one page, and the panel merges
+// by id -- so one of the owner's answers would vanish. Showing both unrewritten is the honest
+// failure. (It takes a reused clientUserMessageId to get here, so this is a guard, not a path.)
+test("two runs claiming one turn id do not collapse into a single row", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "ctx:dup", input: [{ text: "a" }] });
+  plugin.finish(session, "ctx:dup", "completed", "run-1");
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "ctx:dup", input: [{ text: "b" }] });
+  plugin.finish(session, "ctx:dup", "completed", "run-2");
+
+  plugin.historyTurns = [
+    { id: "run-1", status: "completed", items: [{ type: "agentMessage", id: "run-1:0", text: "first", phase: "final_answer" }] },
+    { id: "run-2", status: "completed", items: [{ type: "agentMessage", id: "run-2:0", text: "second", phase: "final_answer" }] },
+  ];
+
+  const page = await endpoint.request<{ data: Array<{ id: string; items: Array<{ text: string }> }> }>(
+    "thread/turns/list", { threadId },
+  );
+
+  assert.equal(page.data.length, 2, "both turns are served");
+  assert.equal(new Set(page.data.map((turn) => turn.id)).size, 2, "under distinct ids, so neither answer is swallowed");
+  assert.deepEqual(page.data.flatMap((turn) => turn.items.map((item) => item.text)), ["first", "second"]);
+});
+
 // The store is authoritative: it is what survives this process. A host without one falls back
 // to the in-memory record, and that fallback is the ONLY case where memory answers.
 test("history comes from the sdk's own store when there is one", async () => {
