@@ -14,6 +14,15 @@ import { AppError } from "../core/errors.ts";
 export interface CursorHistoryTurn {
   readonly id: string;
   readonly status: "completed" | "interrupted" | "inProgress";
+  // Epoch milliseconds, from the run's own record. Omitted ONLY when the store omits them.
+  //
+  // These were dropped on the floor, and a missing time is not a cosmetic loss: the panel sorts
+  // by it, `toMillis` reads absent as 0, and every turn of a worker's history therefore sorted
+  // ABOVE every live message -- the owner saw the whole conversation duplicated in a block at
+  // the top. The store has carried them all along: `createdAt`, `startedAt`, `updatedAt` and
+  // `endedAt` are on every run document.
+  readonly startedAt?: number;
+  readonly completedAt?: number;
   readonly items: ReadonlyArray<{
     readonly type: string;
     readonly id: string;
@@ -28,6 +37,13 @@ interface RunDocument {
   readonly turnNumber: number;
   readonly status: string;
   readonly result?: string | null;
+  // `LocalAgentRunDocument`'s own clocks, in epoch milliseconds. `startedAt` is when the run
+  // began and `createdAt` when it was queued -- a queued-but-never-started run still has the
+  // second, so it is the fallback rather than nothing.
+  readonly createdAt?: number | null;
+  readonly startedAt?: number | null;
+  readonly endedAt?: number | null;
+  readonly updatedAt?: number | null;
   // `LocalAgentRunDocument.error`, the store's own terminal failure text.
   readonly error?: string | null;
 }
@@ -140,6 +156,12 @@ function answerTexts(result: string | null | undefined, events: ReadonlyArray<{ 
   return text.length > 0 ? [text] : [];
 }
 
+// A finite, positive epoch value, or nothing. A zero or a null is "the store did not say",
+// which must stay absent: the reader downstream treats 0 as "sorts before everything".
+function epochMs(value: number | null | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 // Oldest first, which is the order `thread/turns/list` pages over.
 export async function readAgentHistory(
   store: LocalAgentStoreLike,
@@ -183,7 +205,13 @@ export async function readAgentHistory(
         phase: index === answers.length - 1 ? "final_answer" : "response",
       });
     });
-    turns.push({ id: run.runId, status: turnStatus(run.status), items });
+    const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
+    const completedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? startedAt;
+    turns.push({
+      id: run.runId, status: turnStatus(run.status), items,
+      ...(startedAt === undefined ? {} : { startedAt }),
+      ...(completedAt === undefined ? {} : { completedAt }),
+    });
   }
   return turns;
 }

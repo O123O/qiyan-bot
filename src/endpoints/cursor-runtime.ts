@@ -33,6 +33,10 @@ interface HistoryTurn {
   // The turn's own terminal, not a blanket "completed": a turn is recorded the moment it starts,
   // so the live one is in progress and an interrupted one must not read as having finished.
   status: "inProgress" | "completed" | "interrupted";
+  // Epoch milliseconds from the run's own record, absent only when the store omits them. The
+  // panel sorts on these; absent reads as 0, which sorts a turn above every live message.
+  startedAt?: number;
+  completedAt?: number;
   // `content` is present on a user message only; see the note where one is built.
   items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown }>;
 }
@@ -52,6 +56,13 @@ interface ThreadState {
   sessionId: string;
   running: string[];
   items: Map<string, Array<{ type: string; id: string; text: string; phase: string }>>;
+  // Cursor's run id for each turn THIS process ran, against the turn id QiYan gave that turn.
+  //
+  // The two views of one turn are keyed differently -- the live stream by the id the caller
+  // allocated (`clientUserMessageId`), the store by `run.runId` -- so without this map the panel
+  // merges them as two turns and shows every answer twice. A run from an earlier process is not
+  // in here and cannot be: it has no live twin to collide with either, so it needs no entry.
+  runTurnIds: Map<string, string>;
   // Bumped whenever anything that could change this thread's transcript happens. The cache
   // below is keyed on it, so a stale page is impossible by construction rather than by TTL.
   generation: number;
@@ -213,7 +224,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("ENDPOINT_UNAVAILABLE", "cursor agent was created without an id to resume it by");
     }
     this.threads.set(agentId, {
-      cwd, sessionId, running: [], items: new Map(), generation: 0,
+      cwd, sessionId, running: [], items: new Map(), runTurnIds: new Map(), generation: 0,
       ...(threadSource === undefined ? {} : { threadSource }),
     });
     return this.threadView(agentId, cwd);
@@ -226,7 +237,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (existing) return this.threadView(threadId, existing.cwd);
     const sessionId = randomUUID();
     await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
-    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), generation: 0 });
+    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), runTurnIds: new Map(), generation: 0 });
     return this.threadView(threadId, cwd);
   }
 
@@ -446,7 +457,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const page = ordered.slice(offset, offset + limit);
     const next = offset + page.length;
     return {
-      data: page.map((turn) => ({ id: turn.id, status: turn.status, itemsView: "full", items: turn.items })),
+      // Re-keyed to the turn id the live stream used, where this process knows it. The cursor
+      // below deliberately stays the STORE's id: it is resolved against `ordered`, which is the
+      // unrewritten list, so rewriting it too would make the next page unresolvable.
+      data: page.map((turn) => rekeyTurn(turn, state.runTurnIds.get(turn.id))),
       nextCursor: next < ordered.length ? (page.at(-1)?.id ?? null) : null,
     };
   }
@@ -537,6 +551,16 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // report a turn that succeeded as one the owner's work was cut short in — the one terminal
       // they act on — from a frame we simply failed to understand.
       if (event.status !== "completed" && event.status !== "failed" && event.status !== "interrupted") return;
+      // Recorded before the settle, so the history a recovery reads straight after the terminal
+      // is already re-keyed. Bounded: a thread that ran thousands of turns in one process keeps
+      // only the recent ones, and an entry that falls off simply stops being re-keyed.
+      const state = this.threads.get(threadId);
+      if (state && event.runId) {
+        state.runTurnIds.set(event.runId, event.uuid);
+        if (state.runTurnIds.size > MAX_REKEYED_TURNS) {
+          state.runTurnIds.delete(state.runTurnIds.keys().next().value!);
+        }
+      }
       this.settleTurn(threadId, event.uuid, event.status === "completed" ? "completed" : "interrupted");
       return;
     }
@@ -634,6 +658,27 @@ function finalAnswer(
   const last = items.map((item, index) => ({ item, index })).filter(({ item }) => item.type === "agentMessage").at(-1);
   if (!last) return [...items];
   return items.map((item, index) => (index === last.index ? { ...item, phase: "final_answer" } : item));
+}
+
+// Insertion-ordered, so the oldest entry is the one dropped.
+const MAX_REKEYED_TURNS = 500;
+
+// One stored turn under the id its live twin used, items included: the panel's row id is
+// `a:<turnId>:<itemId>` and the item ids are themselves prefixed with the turn's id, so
+// rewriting only the turn would still leave two distinct rows.
+function rekeyTurn(turn: HistoryTurn, turnId: string | undefined): Record<string, unknown> {
+  const base = {
+    status: turn.status, itemsView: "full",
+    ...(turn.startedAt === undefined ? {} : { startedAt: turn.startedAt }),
+    ...(turn.completedAt === undefined ? {} : { completedAt: turn.completedAt }),
+  };
+  if (turnId === undefined || turnId === turn.id) return { id: turn.id, ...base, items: turn.items };
+  return {
+    id: turnId, ...base,
+    items: turn.items.map((item) => (item.id.startsWith(`${turn.id}:`)
+      ? { ...item, id: `${turnId}:${item.id.slice(turn.id.length + 1)}` }
+      : item)),
+  };
 }
 
 function assistantText(message: Record<string, unknown>): string {

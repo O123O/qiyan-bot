@@ -137,6 +137,44 @@ test("a failure with no recorded reason still says that it failed", async () => 
   assert.match(history[0]!.items.at(-1)!.text, /expired before it finished/u);
 });
 
+// The run's own clocks. Dropping them was not cosmetic: the panel sorts on them, a missing time
+// reads as 0, and every stored turn therefore sorted ABOVE every live message -- the owner saw
+// the whole conversation duplicated in a block at the top of the panel.
+test("a turn carries the run's own start and end times", async () => {
+  const history = await readAgentHistory(store(
+    [{
+      runId: "run-1", turnNumber: 1, status: "finished", result: "done",
+      createdAt: 1796338461640, startedAt: 1796338611829, endedAt: 1796338622663, updatedAt: 1796338622663,
+    } as never],
+    {},
+  ), "agent-1");
+
+  assert.equal(history[0]!.startedAt, 1796338611829);
+  assert.equal(history[0]!.completedAt, 1796338622663);
+});
+
+// A run that was queued and never started still has `createdAt`, and placing it by that beats
+// placing it at the beginning of time.
+test("a run that never started is placed by when it was queued", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "r", turnNumber: 1, status: "queued", createdAt: 1796338461640 } as never], {},
+  ), "agent-1");
+
+  assert.equal(history[0]!.startedAt, 1796338461640);
+  assert.equal(history[0]!.completedAt, 1796338461640);
+});
+
+// Absent must stay ABSENT rather than becoming 0: the reader treats 0 as "sorts before
+// everything", which is the bug this is here to prevent reintroducing.
+test("a store that reports no times leaves them unset, not zero", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "r", turnNumber: 1, status: "finished", result: "x", createdAt: 0, startedAt: null } as never], {},
+  ), "agent-1");
+
+  assert.equal(history[0]!.startedAt, undefined);
+  assert.equal(history[0]!.completedAt, undefined);
+});
+
 // A turn that simply has nothing to show is NOT a failure, and must not grow invented text.
 test("a successful turn with no output is left empty, not annotated", async () => {
   const history = await readAgentHistory(store(

@@ -168,6 +168,9 @@ function answerTexts(result, events) {
   }
   return text.length > 0 ? [text] : [];
 }
+function epochMs(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : void 0;
+}
 async function readAgentHistory(store, agentId, options = {}) {
   let runs;
   try {
@@ -205,7 +208,15 @@ async function readAgentHistory(store, agentId, options = {}) {
         phase: index === answers.length - 1 ? "final_answer" : "response"
       });
     });
-    turns.push({ id: run.runId, status: turnStatus(run.status), items });
+    const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
+    const completedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? startedAt;
+    turns.push({
+      id: run.runId,
+      status: turnStatus(run.status),
+      items,
+      ...startedAt === void 0 ? {} : { startedAt },
+      ...completedAt === void 0 ? {} : { completedAt }
+    });
   }
   return turns;
 }
@@ -387,6 +398,7 @@ var CursorSession = class {
         at: this.now,
         uuid,
         status,
+        ...run.id ? { runId: run.id } : {},
         ...result === void 0 ? {} : { result }
       });
     }
