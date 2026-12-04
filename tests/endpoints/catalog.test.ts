@@ -131,3 +131,35 @@ test("a cursor endpoint must name its model and is local only", async (t) => {
   } }), { mode: 0o600 });
   await assert.rejects(() => EndpointCatalog.open(second), /invalid endpoint catalog/u);
 });
+
+// Cursor reads rules from the PROJECT and nowhere above it, so the owner's standing instructions
+// reach a worker only as a file inside its project directory. `rules_file` names what to copy.
+test("a cursor endpoint can name the rules file copied into each new project", async (t) => {
+  const root = await privateTemp(t);
+  const path = join(root, "endpoints.json");
+  await writeFile(path, JSON.stringify({ version: 1, endpoints: {
+    "cursor-box": { provider: "cursor", transport: "local", model: "composer-1", rules_file: "~/.cursor/rules/AGENTS.md" },
+  } }), { mode: 0o600 });
+  const catalog = await EndpointCatalog.open(path);
+
+  assert.deepEqual(catalog.require("cursor-box"), {
+    id: "cursor-box", provider: "cursor", transport: "local",
+    projectsRoot: "~/qiyan-projects", model: "composer-1", rulesFile: "~/.cursor/rules/AGENTS.md",
+  });
+
+  // A relative path would resolve against whatever directory the bot happens to run in, so it is
+  // refused here rather than at the first worker creation.
+  const relative = join(root, "relative-rules.json");
+  await writeFile(relative, JSON.stringify({ version: 1, endpoints: {
+    "cursor-box": { provider: "cursor", transport: "local", model: "composer-1", rules_file: "rules/AGENTS.md" },
+  } }), { mode: 0o600 });
+  await assert.rejects(() => EndpointCatalog.open(relative), /invalid endpoint catalog/u);
+
+  // Only Cursor carries it. A codex or claude entry naming it is a typo that would otherwise sit
+  // in the file doing nothing.
+  const wrongProvider = join(root, "claude-rules.json");
+  await writeFile(wrongProvider, JSON.stringify({ version: 1, endpoints: {
+    "claude-box": { provider: "claude", transport: "local", rules_file: "~/.cursor/rules/AGENTS.md" },
+  } }), { mode: 0o600 });
+  await assert.rejects(() => EndpointCatalog.open(wrongProvider), /invalid endpoint catalog/u);
+});

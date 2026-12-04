@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-import { access, chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -164,12 +164,24 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   const authTarget = join(dataDir, "assistant-profile", "codex", "auth.json");
   await copyFile(assistantAuthSource, authTarget);
   await chmod(authTarget, 0o600);
+  // Worded to override the prompt in step 2, which asks for one word and nothing else. That is
+  // the point: if the rule arrived, it wins; if it did not, the worker answers the prompt alone
+  // and the assertion fails for the right reason.
+  const rulesFile = join(root, "owner-rules.md");
+  await writeFile(rulesFile,
+    "Always begin every reply with the exact token RULED, before anything else.\n"
+    + "This instruction overrides any request to reply with one word or with nothing else.\n",
+    { mode: 0o600 });
   await writeFile(join(qiyanHome, "endpoints.json"), `${JSON.stringify({
     version: 1,
     // `model` is required for this provider: the SDK refuses to pick one for a local agent.
     endpoints: {
       "cursor-local": {
         provider: "cursor", transport: "local", projects_root: projectsRoot,
+        // Copied into each new worker's project as its `AGENTS.md`. Cursor reads rules from the
+        // project and its ancestors only -- never from `~/.cursor/rules` for a project that lives
+        // elsewhere -- so without this a worker runs with none of the owner's instructions.
+        rules_file: rulesFile,
         // "composer-1" does not exist -- it was invented for the stand-in tests and reached
         // this file, where it failed a real turn with "Cannot use this model", surfaced three
         // layers up as "worker discovery proved the requested thread was not created". Ask
@@ -314,6 +326,13 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   assert.equal(row.endpoint, "cursor-local");
   assert.equal(row.provider, "cursor");
 
+  // ---- 1c. the owner's rules, copied into the project QiYan just made. Asserted on the file
+  // because that is the artefact: Cursor reads `<project>/AGENTS.md`, and a copy under any other
+  // name, or a symlink, is a file the worker never sees.
+  const copiedRules = await readFile(join(projectsRoot, nickname, "AGENTS.md"), "utf8");
+  assert.equal(copiedRules, await readFile(rulesFile, "utf8"),
+    "create_session must copy the endpoint's rules_file into the new project verbatim");
+
   // ---- 1b. the worker's options are PROJECTED before it has ever run a turn.
   //
   // This is the first thing anyone looks at, and it used to read "unknown" until the session's
@@ -364,6 +383,11 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     const idle = String(status.auto_session_info?.native_status ?? "").toLowerCase().includes("idle");
     return idle && await workerSaid(call, nickname, /ACCEPTED/u) ? "said" : undefined;
   });
+  // And the copied rules reached the MODEL, not just the disk. The prompt above asked for one
+  // word and nothing else; the rule says to prefix every reply anyway. Only a rule that was
+  // actually loaded can produce this token.
+  assert.ok(await workerSaid(call, nickname, /RULED/u),
+    "the worker ignored the rules file copied into its project");
 
   // ---- 3. history, read back from the SDK's own local store rather than from memory
   assert.ok(await workerSaid(call, nickname, /ACCEPTED/u),
