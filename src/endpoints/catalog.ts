@@ -34,11 +34,13 @@ const entry = z.discriminatedUnion("provider", [
     provider: z.literal("cursor"), transport: z.literal("local"),
     projects_root: projectRoot.optional(),
     model: z.string().min(1),
-    // A file copied into each NEW worker's project directory as its `AGENTS.md`, which is how
+    // A `.mdc` rule copied into each new worker's project under `.cursor/rules/`, which is how
     // Cursor delivers rules: it reads `<project>/AGENTS.md` and `<project>/.cursor/rules/*.mdc`
-    // and nothing above the project unless the project sits under it. `~/.cursor/rules` is NOT
-    // read for a worker whose project lives elsewhere, so without this a Cursor worker runs with
-    // none of the owner's standing instructions -- measured against the SDK and the CLI alike.
+    // and nothing else -- not `~/.cursor/rules`, and not an `AGENTS.md` in the project's parent
+    // (both are loaded by its rules service and neither reaches the model; measured). Without
+    // this a Cursor worker runs with none of the owner's standing instructions. `.cursor/rules/`
+    // rather than `AGENTS.md` so a project that has its own `AGENTS.md` keeps it: the two layers
+    // are additive. The file needs `alwaysApply: true` in its frontmatter or Cursor ignores it.
     rules_file: projectRoot.optional(),
   }).strict(),
 ]).superRefine((value, ctx) => {

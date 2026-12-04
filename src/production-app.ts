@@ -4772,12 +4772,28 @@ export async function buildProductionApp(
             ? undefined
             : await readProjectRules({ rulesFile: endpointDefinition.rulesFile, transport: endpointDefinition.transport, userHome: config.userHome });
           const project = await workspaceRouter.prepareCreate(endpointId, args.nickname, args.project_dir, lease);
-          // Only into a directory QiYan itself just created: an existing directory is the owner's,
-          // and writing an AGENTS.md into their repository is not QiYan's call. Before dispatch on
-          // purpose -- Cursor reads the file when the session opens, so a copy made afterwards
-          // would miss the first turn.
-          if (projectRules !== undefined && project.created) {
-            await writeProjectRules({ projectDir: project.path, contents: projectRules });
+          // Into every project, the owner's own checkouts included: the copy lands in
+          // `.cursor/rules/`, which is additive, so a project keeps its own `AGENTS.md` and its own
+          // rules and gains one more file beside them. A rule already under that name is the
+          // project's and is never replaced, and the copy is hidden from that checkout's git --
+          // locally, never pushed. Before dispatch on purpose: Cursor reads its rules when the
+          // session opens, so a copy made afterwards would miss the first turn.
+          if (projectRules !== undefined) {
+            const written = await writeProjectRules({ projectDir: project.path, rules: projectRules });
+            // Say so when the worker did not get the owner's rules after all: a DIFFERENT rule was
+            // already there, which is the project's own and wins, correctly and silently -- and
+            // silence is the failure this feature exists to end. An identical file is a project a
+            // previous worker already furnished and warns about nothing, or the operator learns to
+            // skip the warning. `reason` carries no path: safeToken prints anything with a slash or
+            // a capital as `unknown`.
+            if (written.outcome === "project-rule-wins") {
+              reportOperationalSafely(report, { level: "warn", code: "cursor_rules_not_copied", endpoint: endpointId, reason: "rule_already_present" });
+            }
+            // Politeness failing is not worth failing a session over, but it is worth knowing: the
+            // copy will show as untracked in the owner's checkout until they ignore it themselves.
+            if (written.exclude === "failed") {
+              reportOperationalSafely(report, { level: "warn", code: "cursor_rules_not_ignored", endpoint: endpointId, reason: "git_exclude_unwritable" });
+            }
           }
           const workspaceReceipt = projectWorkspaceReceipt(project);
           let dispatchStarted = false;

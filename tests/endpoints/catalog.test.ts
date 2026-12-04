@@ -138,20 +138,20 @@ test("a cursor endpoint can name the rules file copied into each new project", a
   const root = await privateTemp(t);
   const path = join(root, "endpoints.json");
   await writeFile(path, JSON.stringify({ version: 1, endpoints: {
-    "cursor-box": { provider: "cursor", transport: "local", model: "composer-1", rules_file: "~/.cursor/rules/AGENTS.md" },
+    "cursor-box": { provider: "cursor", transport: "local", model: "composer-1", rules_file: "~/.cursor/rules/global.mdc" },
   } }), { mode: 0o600 });
   const catalog = await EndpointCatalog.open(path);
 
   assert.deepEqual(catalog.require("cursor-box"), {
     id: "cursor-box", provider: "cursor", transport: "local",
-    projectsRoot: "~/qiyan-projects", model: "composer-1", rulesFile: "~/.cursor/rules/AGENTS.md",
+    projectsRoot: "~/qiyan-projects", model: "composer-1", rulesFile: "~/.cursor/rules/global.mdc",
   });
 
   // A relative path would resolve against whatever directory the bot happens to run in, so it is
   // refused here rather than at the first worker creation.
   const relative = join(root, "relative-rules.json");
   await writeFile(relative, JSON.stringify({ version: 1, endpoints: {
-    "cursor-box": { provider: "cursor", transport: "local", model: "composer-1", rules_file: "rules/AGENTS.md" },
+    "cursor-box": { provider: "cursor", transport: "local", model: "composer-1", rules_file: "rules/global.mdc" },
   } }), { mode: 0o600 });
   await assert.rejects(() => EndpointCatalog.open(relative), /invalid endpoint catalog/u);
 
@@ -159,7 +159,7 @@ test("a cursor endpoint can name the rules file copied into each new project", a
   // in the file doing nothing.
   const wrongProvider = join(root, "claude-rules.json");
   await writeFile(wrongProvider, JSON.stringify({ version: 1, endpoints: {
-    "claude-box": { provider: "claude", transport: "local", rules_file: "~/.cursor/rules/AGENTS.md" },
+    "claude-box": { provider: "claude", transport: "local", rules_file: "~/.cursor/rules/global.mdc" },
   } }), { mode: 0o600 });
   await assert.rejects(() => EndpointCatalog.open(wrongProvider), /invalid endpoint catalog/u);
 });
