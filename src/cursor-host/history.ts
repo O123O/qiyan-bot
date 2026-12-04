@@ -263,20 +263,31 @@ function matchRequests(
   // is not: that is a matching gap, not an abandoned turn, and it already had its chance above.
   const unanswered = runs.filter((run) =>
     !requests.has(run.runId) && String(run.result ?? "").trim().length === 0);
-  // And only when the two lists line up EXACTLY. This pass has no evidence of its own: it zips
-  // runs in turn order against exchanges in transcript order, which is sound only if every
-  // unanswered run left exactly one unanswered prompt. It does not always -- a cancelled run can
-  // leave a run row and no transcript entry at all -- and one such run shifts every later
-  // pairing by one, captioning each abandoned turn with the next owner's message. When the
-  // counts disagree, nothing is claimed: a turn with no prompt is a gap the owner can see, and
-  // a turn with the WRONG prompt is one they cannot.
-  if (unanswered.length === abandoned.length) {
+  // And only when nothing is still moving, and the two lists line up EXACTLY.
+  //
+  // This pass has no evidence of its own: it zips runs in turn order against exchanges in
+  // transcript order, so it is sound only when both lists hold the same turns in the same
+  // order. Two things break that, and a count can detect only one of them.
+  //
+  // LENGTH: a cancelled run can leave a run row and no transcript entry at all, and one such
+  // run shifts every later pairing by one, captioning each abandoned turn with the next owner's
+  // message.
+  //
+  // ORDER: while a steer is running, the steered turn and the steer are BOTH unanswered and
+  // both prompts are unanswered exchanges, so the counts agree while the lists are inverted.
+  // Cursor records the steer's run with a lower turn number than the run it interrupted, and
+  // with an earlier clock too -- measured on a real steered store, the steer's run started at
+  // ...147571 and the run it interrupted at ...149483 -- so sorting by time does not recover
+  // the truth either. The interrupted turn would be captioned with the live steer message,
+  // which the stream is showing at that same moment under the turn that really has it.
+  //
+  // So a run still in progress refuses the whole pass. The cost is a gap on an interrupted turn
+  // for as long as the steer runs; once it settles, its own answer identifies it in pass 1 and
+  // the turn it interrupted is the only candidate left here. A gap that heals is one the owner
+  // can see; a caption they cannot check is not.
+  const settled = unanswered.every((run) => turnStatus(run.status) !== "inProgress");
+  if (settled && unanswered.length === abandoned.length) {
     unanswered.forEach((run, index) => {
-      // A run still in progress is counted but takes nothing. Counting it keeps the turn it
-      // belongs to from being claimed by some older cancelled run; writing it would put a
-      // second copy of a message the live stream is already carrying into the panel, under a
-      // turn id that stream has not published.
-      if (turnStatus(run.status) === "inProgress") return;
       requests.set(run.runId, abandoned[index]?.exchange.request ?? "");
     });
   }

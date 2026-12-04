@@ -359,6 +359,44 @@ test("a running turn alone takes nothing, so the stream's copy stays the only on
   assert.equal(history[0]!.items.length, 0);
 });
 
+test("a steer that is still running captions nothing, because the two lists are inverted", async () => {
+  // The counts agree here and the lists do not. Cursor records the steer's run with a LOWER
+  // turn number than the run it interrupted -- and an earlier clock, so time does not break the
+  // tie either -- while the transcript keeps the interrupted prompt where the owner typed it.
+  // Pairing by position would caption the interrupted turn with the LIVE steer message, which
+  // the stream is showing at that same moment under the turn that really has it.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>sleep 25 then say SLEPT</user_query>"),
+    said("user", "<user_query>stop waiting, say REDIRECTED</user_query>"),
+  ]));
+
+  const history = await readAgentHistory(store([
+    { runId: "run-steer-live", turnNumber: 2, status: "running", result: "" },
+    { runId: "run-interrupted", turnNumber: 3, status: "cancelled", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[1]!.items.length, 0, "the interrupted turn must not take the live steer message");
+  assert.equal(history[0]!.items.length, 0);
+});
+
+test("and once the steer answers, the interrupted turn gets its own message back", async () => {
+  // The gap above heals rather than persisting: the steer's answer identifies it by text, which
+  // leaves the turn it interrupted as the only candidate for the only abandoned prompt.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>sleep 25 then say SLEPT</user_query>"),
+    said("user", "<user_query>stop waiting, say REDIRECTED</user_query>"),
+    said("assistant", "REDIRECTED"),
+  ]));
+
+  const history = await readAgentHistory(store([
+    { runId: "run-steer", turnNumber: 2, status: "finished", result: "REDIRECTED" },
+    { runId: "run-interrupted", turnNumber: 3, status: "cancelled", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[0]!.items.find((item) => item.type === "userMessage")?.text, "stop waiting, say REDIRECTED");
+  assert.equal(history[1]!.items.find((item) => item.type === "userMessage")?.text, "sleep 25 then say SLEPT");
+});
+
 test("an empty exchange cannot pad the counts into a false agreement", async () => {
   // The block Cursor writes itself sits BEFORE the owner's prompt, which is where the real file
   // on disk puts it. It has no request, so it can caption nothing -- but while it was counted,
