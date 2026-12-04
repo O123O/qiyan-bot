@@ -503,9 +503,14 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       //
       // A delta is what the protocol already has for this: `item/agentMessage/delta` streams
       // into ONE open item, which the Web UI appends to and the relay ignores, and the single
-      // `item/completed` at settle is what both of them finally keep. That is also the shape the
-      // stored-history reader returns for the same turn, so the live view and the view rebuilt
-      // after a restart no longer disagree about how many messages a turn contained.
+      // `item/completed` at settle is what both of them finally keep.
+      //
+      // One item per TURN, rather than one per message, because Cursor publishes no message id
+      // to split on: `msgId` is null on every assistant event of every run in a real store, so
+      // unlike `claude-runtime` -- which keys its items by `messageUuid(...)` -- there is no
+      // boundary here to honour. Measured, not assumed: the one finished run in that store
+      // reports `result: "Hi! How can I help you today?"`, which is exactly its two parts
+      // concatenated, so the join reproduces what Cursor itself calls the answer.
       const items = state.items.get(turnId) ?? [];
       const itemId = `${turnId}:0`;
       const open = items[0];

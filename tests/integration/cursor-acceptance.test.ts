@@ -274,6 +274,32 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   assert.equal(row.endpoint, "cursor-local");
   assert.equal(row.provider, "cursor");
 
+  // ---- 1b. the worker's options are PROJECTED before it has ever run a turn.
+  //
+  // This is the first thing anyone looks at, and it used to read "unknown" until the session's
+  // first turn: the resume loop that builds projections ran before the session existed, nothing
+  // had been set, and no turn had happened, so no trigger had ever fired for it. Asserted on the
+  // observable state -- what the panel would show -- not on create_session's return value.
+  //
+  // Read from the WEB session row, which is what the panel renders -- NOT from `get_options`,
+  // which computes its answer live and therefore passes whether or not a projection was ever
+  // stored. An assertion against it agreed with the broken build, which is the one thing a
+  // regression test must never do.
+  //
+  // Polled rather than read once: the refresh is deliberately backgrounded so creation does not
+  // wait on an endpoint read.
+  const panelBase = webUrl.slice(0, webUrl.indexOf("/?"));
+  const panelToken = new URL(webUrl).searchParams.get("token")!;
+  const projected = await until("the new worker's options to reach the panel", async () => {
+    const payload = await (await fetch(`${panelBase}/api/sessions?token=${panelToken}`)).json() as {
+      sessions?: Array<{ nickname: string; options?: Array<{ name: string; applied: string | null }> }>;
+    };
+    const options = payload.sessions?.find((session) => session.nickname === nickname)?.options;
+    return options?.some((option) => option.name === "model" && option.applied) ? options : undefined;
+  }, 60_000);
+  assert.deepEqual(projected.map((option) => option.name).sort(), ["context_len", "effort", "model"],
+    "a cursor session offers all three dials, context length included");
+
   // ---- 2. a real turn, and a real answer. This is the whole point.
   const sent = await call("send_to_session", {
     nickname, content: "Reply with exactly the word ACCEPTED and nothing else.",
