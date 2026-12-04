@@ -687,3 +687,35 @@ test("the cursor endpoint lists the agents this machine holds, and archives one"
   await endpoint.request("thread/unarchive", { threadId: "a-1", cwd: "/repo" });
   assert.deepEqual(plugin.calls.at(-1), { method: "setArchived", params: ["a-1", false, "/repo"] });
 });
+
+// COMPACTION CHANGES THE STORED CONVERSATION, so the cached transcript is stale the moment it
+// happens -- and the tool that asked for the compaction reads history straight afterwards
+// looking for the boundary as its evidence.
+//
+// The thread here has never had a turn in this process, which is every thread QiYan has resumed
+// and not yet sent to. An earlier version bumped the generation only after finding a turn to
+// hang the live notification off, so exactly those threads kept serving the page from before
+// the boundary; the tool polled a stale transcript until it gave up and reported the compaction
+// as still pending. Forever, as far as the owner could tell.
+test("a compaction invalidates the cached transcript even with no turn to report it against", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  plugin.historyTurns = [
+    { id: "run-0", status: "completed", items: [{ type: "agentMessage", id: "run-0:0", text: "answer", phase: "final_answer" }] },
+  ];
+  const reads = (): number => plugin.calls.filter((call) => call.method === "history").length;
+  await endpoint.request("thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 1);
+
+  plugin.emitRaw({ type: "session/compacted", sessionId: sessionIdOf(plugin), at: 1, trigger: "summary" });
+  plugin.historyTurns = [
+    ...plugin.historyTurns,
+    { id: "run-1", status: "completed", items: [{ type: "contextCompaction", id: "run-1:compaction", text: "", phase: "completed" }] },
+  ];
+  const after = await endpoint.request<{ data: Array<{ id: string; items: Array<{ type: string }> }> }>(
+    "thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 2, "a compaction must invalidate the cached transcript");
+  assert.ok(after.data.some((turn) => turn.items.some((item) => item.type === "contextCompaction")),
+    "the boundary must be visible to the next read");
+});

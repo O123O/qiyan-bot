@@ -595,13 +595,19 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // Published against the running turn, or the last one to settle: the tool that asked for
       // compaction is waiting for an item it can point at as evidence the command took effect.
       const state = this.threads.get(threadId);
-      const turnId = state?.running[0] ?? state?.lastTurnId;
-      if (!state || !turnId) return;
-      // Compaction writes a run of its own into Cursor's store, so the stored conversation is
-      // not what the last read returned. Bumped here because the tool that asked for compaction
-      // reads history straight afterwards looking for its evidence, and a cache hit would serve
-      // it the transcript from before the boundary -- which has no boundary in it.
+      if (!state) return;
+      // FIRST, and before the turn check below can return. Compaction writes a run of its own
+      // into Cursor's store, so the stored conversation is not what the last read returned, and
+      // the tool that asked for compaction reads history straight afterwards looking for its
+      // evidence. An earlier version bumped this after the turn check, so a thread with no turn
+      // to hang the notification off -- which is every thread QiYan has resumed and not yet sent
+      // to -- kept serving the cached transcript from before the boundary and the tool polled a
+      // stale page until it gave up. Reported as "compaction is still pending", forever.
       state.generation += 1;
+      const turnId = state.running[0] ?? state.lastTurnId;
+      // No live turn to hang a notification off. The boundary is in the stored history either
+      // way, which is where the tool looks; only the open panel misses the marker.
+      if (!turnId) return;
       this.emitter.emit("notification", "item/completed", {
         threadId, turnId, item: { type: "contextCompaction", id: `${turnId}:compaction:${event.at}` },
       });
