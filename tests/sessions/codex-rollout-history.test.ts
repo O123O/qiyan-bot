@@ -298,8 +298,11 @@ test("agent item events are not read as a second copy of the worker's answer", a
   assert.deepEqual(page.messages.map((item) => [item.role ?? "worker", item.body]), [["you", "ask"], ["worker", "answer"]]);
 });
 
-// A thread started before the change and continued after it holds both spellings in one file,
-// so neither may be dropped in favour of the other.
+// Neither spelling may be dropped in favour of the other: a rollout is written by whichever
+// version started the thread, and both kinds of thread are live at once. No real file mixes
+// them -- 657 of 744 hold only the old spelling and 42 only the new -- so this fixture is
+// deliberately stronger than anything on disk: it proves the two branches do not shadow each
+// other, which a per-file test could not.
 test("both spellings of the owner's message are read from one rollout", async () => {
   const rows = [
     row(100, event("2026-01-01T00:00:00Z", "task_started", "turn-1")),

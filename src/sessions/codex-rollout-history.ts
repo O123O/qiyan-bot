@@ -137,9 +137,11 @@ function relevantRolloutLine(line: string): boolean {
     || (line.includes('"type":"event_msg"')
       && (line.includes('"type":"user_message"') || line.includes('"type":"task_started"') || line.includes('"type":"task_complete"')
         || line.includes('"type":"turn_aborted"') || line.includes('"type":"thread_rolled_back"')
-        // The owner's own message, as CURRENT Codex records it. Both spellings are kept: a
-        // worker's rollout is written by whatever version was running at the time, and a thread
-        // started before the change and continued after it holds BOTH in one file.
+        // The owner's own message, as CURRENT Codex records it. Both spellings are kept
+        // because a worker's rollout is written by whatever version was running when the thread
+        // STARTED: across 744 real rollouts on this machine, 657 hold only `user_message` and
+        // 42 only `UserMessage`, and none holds both. Reading both is per-thread tolerance, not
+        // a merge -- there is deliberately no dedup, because no file needs one.
         || (line.includes('"type":"item_completed"') && line.includes('"type":"UserMessage"'))));
 }
 
@@ -206,7 +208,12 @@ export async function readLocalRolloutSlice(
 
 // The owner's words out of a `UserMessage` item. A current Codex writes the parts as `text`,
 // where a `response_item` message writes them as `input_text`/`output_text`; all three are
-// accepted so one extractor covers every shape a rollout can hold.
+// accepted so this covers both of the OWNER-message shapes a rollout holds. It is not a
+// general extractor: an `AgentMessage` item spells its parts `"Text"`, and `UserInput` also
+// admits `image`, `localImage`, `skill` and `mention` variants that carry `name`/`path` instead
+// of `text` and are dropped here. All 440 owner parts measured are `text` -- a mention rides as
+// a `text_elements` span inside it -- so nothing is lost today, but a part that is not text
+// would vanish from the middle of the body rather than be rendered.
 const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"]);
 
 function itemText(item: Record<string, unknown>): string {
