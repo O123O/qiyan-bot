@@ -385,6 +385,57 @@ function answerTexts(result: string | null | undefined, events: ReadonlyArray<{ 
   return text.length > 0 ? [text] : [];
 }
 
+// Whether this run is a compaction rather than a turn of the conversation, and whether that
+// compaction actually happened.
+//
+// `summarize()` runs as a RUN LIKE ANY OTHER: measured against a real local agent, it is written
+// to the store with its own `runId` and the next `turnNumber`, and its `result` is the summary
+// text (2698 characters on the run measured). So a reader that did not tell the two apart served
+// the compaction as an ordinary turn whose answer was the summary -- the owner's panel showed a
+// wall of text nobody had asked for, and the tool waiting for a compaction boundary never saw
+// one, because an `agentMessage` is not the evidence it looks for.
+//
+// A `summary` MESSAGE IS NOT ENOUGH ON ITS OWN. The SDK documents it as "context compaction,
+// from `agent.summarize()` or AUTOMATIC compaction" (`messages.d.ts:84`), and this host already
+// relies on that -- `CursorSession.project` reports an automatic compaction off the same message
+// while an ordinary turn is streaming. So a turn that auto-compacted halfway through carries
+// `user, assistant, summary` and must stay a turn: reading it as a boundary would delete the
+// owner's question and the worker's reply from the panel. The discriminator is the ABSENCE of
+// an assistant message, which no conversational run lacks.
+//
+// Nor is any summary enough. `status: "error"` is documented as leaving the conversation
+// unchanged, so it is not a boundary -- and a boundary is exactly what `compact_session` reads
+// back as proof the command took effect. Reporting one for a compaction that failed would
+// confirm a compaction that never happened.
+//
+// Measured on this machine: all 11 runs carrying summary events in a real store are pure
+// `request, status, summary` with no assistant message. The mixed shape is unobserved rather
+// than impossible, which is why this checks rather than assumes.
+function summaryOutcome(events: ReadonlyArray<{ payload: unknown }>): {
+  readonly summarized: boolean;
+  readonly completed: boolean;
+} {
+  let summary = false;
+  let completed = false;
+  for (const event of events) {
+    const payload = event.payload;
+    if (typeof payload !== "object" || payload === null) continue;
+    const message = (payload as { message?: unknown }).message;
+    if (typeof message !== "object" || message === null) continue;
+    const type = (message as { type?: unknown }).type;
+    // One assistant message -- or one the owner wrote -- and this is a turn, whatever else it
+    // carries. The `user` arm covers an auto-compaction inside a turn that produced no assistant
+    // text at all (tool-only, or interrupted right after compacting), which the `assistant` arm
+    // alone would still read as a pure boundary and strip the owner's prompt from. Safe by the
+    // same evidence: every measured summarize run carries `request`, never `user`.
+    if (type === "assistant" || type === "user") return { summarized: false, completed: false };
+    if (type !== "summary") continue;
+    summary = true;
+    if ((message as { status?: unknown }).status === "completed") completed = true;
+  }
+  return { summarized: summary, completed };
+}
+
 // A finite, positive epoch value, or nothing. A zero or a null is "the store did not say",
 // which must stay absent: the reader downstream treats 0 as "sorts before everything".
 function epochMs(value: number | null | undefined): number | undefined {
@@ -424,16 +475,24 @@ export async function readAgentHistory(
   // a long worker's reload cost memory in proportion to its whole history; these two strings
   // are what the turns are built from either way. Same reads as before, ordered so the matcher
   // can see them.
-  const read = new Map<string, { request: string; answers: string[] }>();
+  const read = new Map<string, { request: string; answers: string[]; summarized: boolean; completed: boolean }>();
   for (const run of ordered) {
     const events = (await store.runEvents.list({
       runId: run.runId,
       ...(options.eventLimit === undefined ? {} : { limit: options.eventLimit }),
     })).items;
-    read.set(run.runId, { request: requestText(events), answers: answerTexts(run.result, events) });
+    const outcome = summaryOutcome(events);
+    read.set(run.runId, {
+      request: outcome.summarized ? "" : requestText(events),
+      answers: outcome.summarized ? [] : answerTexts(run.result, events),
+      ...outcome,
+    });
   }
-  const requests = matchRequests(ordered, options.transcript ?? [],
-    (runId) => read.get(runId)?.request ?? "");
+  // Compaction runs are kept OUT of the pairing. They have no prompt of their own and Cursor's
+  // transcript holds no exchange for them, so leaving them in would let the positional pass hand
+  // one of them the next prompt in the file and shift every later turn's prompt by one.
+  const requests = matchRequests(ordered.filter((run) => !read.get(run.runId)?.summarized),
+    options.transcript ?? [], (runId) => read.get(runId)?.request ?? "");
   for (const run of ordered) {
     const own = read.get(run.runId);
     // The event stream FIRST, and Cursor's transcript when it has nothing.
@@ -443,8 +502,38 @@ export async function readAgentHistory(
     // only ids. So every reload rebuilt the panel out of the worker's replies alone and the
     // owner's own messages vanished. The event stream is still consulted first because a
     // version of the SDK that does record the prompt there needs no transcript to be right.
-    const request = (own?.request ?? "") || requests.get(run.runId) || "";
     const items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown }> = [];
+    if (own?.completed) {
+      // The boundary itself, under the item type the rest of QiYan already means by it: the
+      // compaction tool waits for a `contextCompaction` item to appear after the turn it
+      // baselined on, and the panel renders one as a divider rather than as a message. The
+      // summary text is deliberately NOT carried -- it is the compacted context, not something
+      // the worker said to its owner.
+      items.push({ type: "contextCompaction", id: `${run.runId}:compaction`, text: "", phase: "completed" });
+      const summaryStartedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
+      const summaryCompletedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? summaryStartedAt;
+      turns.push({
+        id: run.runId, status: turnStatus(run.status), items,
+        ...(summaryStartedAt === undefined ? {} : { startedAt: summaryStartedAt }),
+        ...(summaryCompletedAt === undefined ? {} : { completedAt: summaryCompletedAt }),
+      });
+      continue;
+    }
+    if (own?.summarized) {
+      // A compaction that did not complete. It is not a boundary -- an errored summary leaves
+      // the conversation unchanged -- and it is not a turn either: it has no prompt and nothing
+      // the worker said. Served as an empty turn rather than given a prompt out of Cursor's
+      // transcript, which would caption it with a question the owner asked of something else.
+      const failedStartedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
+      const failedCompletedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? failedStartedAt;
+      turns.push({
+        id: run.runId, status: turnStatus(run.status), items,
+        ...(failedStartedAt === undefined ? {} : { startedAt: failedStartedAt }),
+        ...(failedCompletedAt === undefined ? {} : { completedAt: failedCompletedAt }),
+      });
+      continue;
+    }
+    const request = (own?.request ?? "") || requests.get(run.runId) || "";
     if (request.length > 0) {
       // A userMessage carries `content` as typed parts, NOT a bare `text` field: the reader that
       // serves the owner's transcript reads `item.content` for a user message and `item.text`

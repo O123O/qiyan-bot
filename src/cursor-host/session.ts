@@ -105,7 +105,18 @@ export class CursorSession {
         local,
         ...mcp,
       })
-      : await this.sdk.Agent.resume(this.options.agentId, { apiKey: this.options.apiKey, local, ...mcp });
+      // `model` is passed on resume as well, and it is not optional there either. The SDK
+      // refuses a local agent that has no explicit model, and a resume that omitted it left the
+      // agent able to run a turn -- `send` carries its own model -- while every call that has
+      // no model of its own threw "Local SDK agents require an explicit `model`". `summarize()`
+      // is such a call, which is why compaction failed on every worker QiYan had restarted and
+      // on no worker it had just created.
+      : await this.sdk.Agent.resume(this.options.agentId, {
+        apiKey: this.options.apiKey,
+        model: { id: this.options.model },
+        local,
+        ...mcp,
+      });
     this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { agentId: this.agent.agentId, cwd: this.options.cwd, model: this.options.model } });
     return this.status();
   }

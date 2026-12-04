@@ -530,3 +530,140 @@ test("without that evidence the same pair is declined rather than guessed at", a
   assert.equal(history[0]!.items.length, 0);
   assert.equal(history[1]!.items.length, 0);
 });
+
+// COMPACTION IS A RUN. Measured against a real local agent: `summarize()` writes its own row to
+// the store with the next `turnNumber`, status `finished`, and the summary text as its `result`
+// (2698 characters on the run measured). A reader that did not tell it apart from a turn served
+// the owner a wall of summary nobody had asked for, and -- worse -- served it as an
+// `agentMessage`, which is not the evidence the compaction tool waits for, so every Cursor
+// compaction ended in "completion is not yet confirmed" even when it had plainly happened.
+//
+// The discriminator is the stream: a summarize run's messages are `request, status, summary,
+// summary, status`, with no `assistant` among them.
+test("a compaction run is read as a context boundary, not as a turn with an answer", async () => {
+  const history = await readAgentHistory(store(
+    [
+      { runId: "run-1", turnNumber: 1, status: "finished", result: "forty-two" },
+      { runId: "run-2", turnNumber: 2, status: "finished", result: "Summary:\n1. Primary Request" },
+    ],
+    {
+      "run-1": [
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "what is it" }] } }),
+      ],
+      "run-2": [
+        sdkMessage({ type: "request", agent_id: "agent-1" }),
+        sdkMessage({ type: "summary", status: "running" }),
+        sdkMessage({ type: "summary", status: "completed" }),
+      ],
+    },
+  ), "agent-1");
+
+  assert.equal(history.length, 2);
+  // The boundary, under the item type the rest of QiYan means by it -- and carrying no text:
+  // the summary is the compacted context, not something the worker said to its owner.
+  assert.deepEqual(history[1]!.items, [
+    { type: "contextCompaction", id: "run-2:compaction", text: "", phase: "completed" },
+  ]);
+  // Negative control: the summary text reaches the owner nowhere.
+  assert.equal(
+    history.some((turn) => turn.items.some((item) => item.text.includes("Summary:"))),
+    false,
+    "the summary is context, not a message",
+  );
+});
+
+// A compaction has no prompt, and Cursor's transcript holds no exchange for it. Left in the
+// pairing, it would be handed the next prompt in the file by the positional pass and shift every
+// later turn's prompt by one -- the owner's second question captioning the compaction and their
+// third question captioning the second turn.
+test("a compaction run does not take the next prompt out of Cursor's transcript", async () => {
+  const transcript = [
+    { request: "first question", answer: "first answer" },
+    { request: "second question", answer: "second answer" },
+  ];
+  const history = await readAgentHistory(store(
+    [
+      { runId: "run-1", turnNumber: 1, status: "finished", result: "first answer" },
+      { runId: "run-2", turnNumber: 2, status: "finished", result: "Summary: ..." },
+      { runId: "run-3", turnNumber: 3, status: "finished", result: "second answer" },
+    ],
+    {
+      "run-1": [sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "first answer" }] } })],
+      "run-2": [sdkMessage({ type: "summary", status: "completed" })],
+      "run-3": [sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "second answer" }] } })],
+    },
+  ), "agent-1", { transcript });
+
+  assert.deepEqual(
+    history.map((turn) => turn.items.map((item) => `${item.type}:${item.text}`)),
+    [
+      ["userMessage:first question", "agentMessage:first answer"],
+      ["contextCompaction:"],
+      ["userMessage:second question", "agentMessage:second answer"],
+    ],
+  );
+});
+
+// AN AUTOMATIC COMPACTION HAPPENS INSIDE A TURN. The SDK documents its `summary` message as
+// "context compaction, from `agent.summarize()` or automatic compaction", and this host already
+// relies on that: `CursorSession.project` reports an automatic compaction off the same message
+// while an ordinary turn is streaming.
+//
+// So a `summary` message cannot by itself mean "this run is a compaction". A turn that
+// auto-compacted halfway through carries `user, assistant, summary`, and reading it as a
+// boundary would delete the owner's question and the worker's reply from the panel -- and leave
+// the relay with a turn that said nothing to deliver.
+test("a turn that compacted itself halfway through is still a turn", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: "the answer" }],
+    {
+      "run-1": [
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "the question" }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "the answer" }] } }),
+        sdkMessage({ type: "summary", status: "completed" }),
+      ],
+    },
+  ), "agent-1");
+
+  assert.deepEqual(history[0]!.items.map((item) => `${item.type}:${item.text}`),
+    ["userMessage:the question", "agentMessage:the answer"]);
+});
+
+// A FAILED SUMMARY IS NOT A BOUNDARY. `status: "error"` is documented as leaving the
+// conversation unchanged, and the boundary is exactly what `compact_session` reads back as
+// proof the command took effect: emitting one here would confirm a compaction that never
+// happened -- and would go on confirming it, because the next compaction's evidence scan would
+// find this item sitting in the suffix after its baseline.
+test("a summarization that failed leaves no boundary behind", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: null }],
+    {
+      "run-1": [
+        sdkMessage({ type: "request" }),
+        sdkMessage({ type: "summary", status: "running" }),
+        sdkMessage({ type: "summary", status: "error" }),
+      ],
+    },
+  ), "agent-1");
+
+  assert.equal(history.length, 1);
+  assert.deepEqual(history[0]!.items, [], "a failed compaction is neither a boundary nor a turn");
+});
+
+// And it must not be captioned either: it has no prompt of its own, so the positional pass
+// would hand it the owner's next question and caption a failed compaction with it.
+test("a failed summarization does not take a prompt out of Cursor's transcript", async () => {
+  const history = await readAgentHistory(store(
+    [
+      { runId: "run-1", turnNumber: 1, status: "finished", result: null },
+      { runId: "run-2", turnNumber: 2, status: "finished", result: "the answer" },
+    ],
+    {
+      "run-1": [sdkMessage({ type: "summary", status: "error" })],
+      "run-2": [sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "the answer" }] } })],
+    },
+  ), "agent-1", { transcript: [{ request: "the question", answer: "the answer" }] });
+
+  assert.deepEqual(history.map((turn) => turn.items.map((item) => `${item.type}:${item.text}`)),
+    [[], ["userMessage:the question", "agentMessage:the answer"]]);
+});

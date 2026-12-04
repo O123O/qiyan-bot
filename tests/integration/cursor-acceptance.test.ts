@@ -266,7 +266,10 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     activity!.activateAttempt(attemptId);
     active = { contextId, attemptId, turnId };
     try {
-      const response = await client.callTool({ name, arguments: args }, undefined, { timeout: 300_000 });
+      // Named on failure, transport failures included: a bare "request timed out" from the MCP
+      // client does not say which of the thirty-odd tools this file drives never came back.
+      const response = await client.callTool({ name, arguments: args }, undefined, { timeout: 300_000 })
+        .catch((error: unknown) => { throw new Error(`${name} did not answer: ${error instanceof Error ? error.message : String(error)}`); });
       const text = (response.content as Array<{ type: string; text?: string }>).find((item) => item.type === "text");
       if (response.isError) throw new Error(`${name} failed: ${text?.text ?? "no detail"}`);
       return JSON.parse(text?.text ?? "null");
@@ -485,6 +488,155 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   assert.ok(ownWords.some((body) => body.includes("ACCEPTED")),
     `a reload kept only the last prompt: ${JSON.stringify(ownWords)}`);
   socket.close();
+
+  // ---- 6c. THE REST OF THE TOOL SURFACE, against the same real worker.
+  //
+  // Everything above exercised sending, steering, interrupting and reading. A Cursor worker is
+  // reachable through more tools than those, and each of them had to be tried against the real
+  // provider rather than against a stand-in: every Cursor defect this file has caught so far was
+  // invisible to the fakes, because the fakes were written from the same wrong belief as the
+  // code. Each step asserts the OBSERVABLE EFFECT -- what a later read returns -- never that the
+  // call came back without throwing.
+
+  // Options: what the provider offers, and that setting one is actually recorded.
+  const options = await call("get_options", { nickname }) as {
+    options?: Array<{ name: string; values?: string[]; requested?: string | null; applied?: string | null }>;
+  };
+  const optionNames = (options.options ?? []).map((option) => option.name).sort();
+  assert.deepEqual(optionNames, ["context_len", "effort", "model"],
+    `cursor should offer three dials, got ${JSON.stringify(options.options)}`);
+  // Effort and context length are per MODEL on Cursor, and a model may have neither. Both
+  // answers are tested through one helper, because "nothing to set" must arrive as an unsettable
+  // dial that SAYS WHY -- an empty list of values with no note reads as a catalogue QiYan failed
+  // to load, which is a different and false statement about the worker.
+  //
+  // A max-mode value is never the one chosen: those are billed at a higher rate, and a test must
+  // not quietly pick the expensive dial.
+  const dial = async (name: "effort" | "context_len", refusalValue: string): Promise<void> => {
+    const option = (options.options ?? []).find((candidate) => candidate.name === name) as
+      { settable?: boolean; values?: string[]; applied?: string | null; note?: string; maxModeValues?: string[] } | undefined;
+    const maxMode = new Set(option?.maxModeValues ?? []);
+    const value = (option?.values ?? []).find((candidate) => candidate !== option?.applied && !maxMode.has(candidate));
+    if (value === undefined) {
+      assert.equal(option?.settable, false, `${name} has no values and must be reported unsettable`);
+      assert.ok((option?.note ?? "").length > 0, `an unsettable ${name} must say why: ${JSON.stringify(option)}`);
+      const refused = await call("set_option", { nickname, option: name, value: refusalValue })
+        .then(() => undefined, (error: unknown) => error);
+      assert.ok(refused instanceof Error, `setting a ${name} this model does not have must be refused, not recorded`);
+      return;
+    }
+    await call("set_option", { nickname, option: name, value });
+    // Read back through a SECOND call, not from what `set_option` returned: the return value is
+    // computed by the same code that performed the write, so it agrees with a write that never
+    // landed. `requested` is the right field -- QiYan records what it will SEND, and Cursor has
+    // no way to confirm what it did with it.
+    const after = await call("get_options", { nickname, option: name }) as {
+      options?: Array<{ requested?: string | null }>;
+    };
+    assert.equal(after.options?.[0]?.requested, value, `the ${name} QiYan recorded must read back`);
+  };
+  await dial("effort", "high");
+  await dial("context_len", "1m");
+
+  // The same dial through its own tool, which is a different handler with the same job.
+  const otherModel = ids.find((id): id is string => typeof id === "string" && id !== cursorModel);
+  assert.ok(otherModel, "the account catalogue should offer a second model to switch to");
+  await call("set_session_model", { nickname, model: otherModel });
+  const afterModel = await call("get_options", { nickname, option: "model" }) as {
+    options?: Array<{ requested?: string | null }>;
+  };
+  assert.equal(afterModel.options?.[0]?.requested, otherModel, "the model QiYan recorded must read back");
+  // Put it back, because the turns below run on it.
+  await call("set_session_model", { nickname, model: cursorModel });
+
+  // Goals. Cursor has no goal surface, and the distinction this pins is the one that matters:
+  // `known: false` says there is no goal to be had, where a bare null goal would claim this
+  // worker HAS no goal -- which QiYan cannot know, since a Cursor model can carry one its own
+  // tooling set that no client can read.
+  const goal = await call("get_goal", { nickname }) as { goal?: unknown; known?: boolean };
+  assert.equal(goal.known, false, `cursor must report its goal as unknowable, not as absent: ${JSON.stringify(goal)}`);
+  // And setting one is refused by name rather than accepted and dropped.
+  const setGoal = await call("set_goal", { nickname, objective: "nothing" })
+    .then(() => undefined, (error: unknown) => error);
+  assert.ok(setGoal instanceof Error, "cursor has no goals, so setting one must be refused rather than silently kept");
+
+  // Notes are QiYan's own durable state about the worker, so the read that settles it is the
+  // row on disk -- not what the tool returned, which is produced by the same code that wrote it.
+  await call("update_session_notes", { nickname, project_summary: "cursor acceptance worker" });
+  const notes = db.prepare("SELECT project_summary FROM session_manager_notes WHERE endpoint_id = ?")
+    .all("cursor-local") as Array<{ project_summary?: string | null }>;
+  assert.ok(notes.some((note) => note.project_summary === "cursor acceptance worker"),
+    `the manager note never reached the database: ${JSON.stringify(notes)}`);
+
+  // Discovery reads Cursor's own store, so this worker's agent must be in what it finds.
+  const discovered = await call("discover_sessions", { endpoint: "cursor-local" }) as {
+    sessions?: Array<{ id?: string; cwd?: string }>;
+  };
+  assert.ok((discovered.sessions ?? []).length > 0, "discovery should find the agent this test created");
+
+  // Final messages, and one of them read back by id. `read_worker_message` resolves against the
+  // delivery store rather than the conversation, so a collected id is the only honest input.
+  const collected = await call("collect_messages", { nickname, count: 3 }) as Array<{ id?: string; text?: string }>;
+  assert.ok(Array.isArray(collected) && collected.length > 0, "the worker's final messages should be collectable");
+  const messageId = collected[0]?.id;
+  assert.ok(messageId, `a collected message should carry an id: ${JSON.stringify(collected[0])}`);
+  const readBack = await call("read_worker_message", { nickname, message_id: messageId }) as { id?: string };
+  assert.equal(readBack.id, messageId, "reading a collected message by id must return that message");
+
+  // ---- 6d. COMPACTION, on a RESUMED session.
+  //
+  // Both halves of this are restart-only defects, which is why the restart is part of the test
+  // rather than a separate one. A local Cursor agent has no remembered model, so a resume that
+  // dropped it left a session that could still run turns -- `send` carries its own model -- and
+  // threw `Local SDK agents require an explicit "model"` on `summarize()`. And `summarize()`
+  // writes a RUN to Cursor's store, so a reader that did not know that served the summary as the
+  // worker's answer and left the compaction tool with no boundary to find. Nothing a freshly
+  // created session does could show either one.
+  await call("restart_endpoint", { endpoint: "cursor-local" });
+  await until("the restarted endpoint to answer for the worker again", async () => {
+    const status = await call("get_session_status", { nickname }).catch(() => undefined) as
+      { auto_session_info?: { native_status?: unknown } } | undefined;
+    return String(status?.auto_session_info?.native_status ?? "").toLowerCase().includes("idle") ? "idle" : undefined;
+  }, 120_000);
+
+  const compacted = await call("compact_session", { nickname }) as { compactionItemId?: string };
+  // The id is read back out of the worker's stored history by the tool itself, so this is the
+  // boundary existing, not the request having been sent.
+  assert.ok(compacted.compactionItemId, "compaction must leave a boundary in the worker's history");
+
+  // Negative control: the summary is the compacted CONTEXT, not something the worker said. It
+  // used to arrive in the panel as a multi-thousand-character message nobody had asked for.
+  const afterCompaction = await call("inspect_worker_conversation", { nickname, count: 20 }) as {
+    messages?: Array<{ role?: string; body?: string }>;
+  };
+  assert.equal(
+    (afterCompaction.messages ?? []).some((message) => /^Summary:\s*\n/u.test(message.body ?? "")),
+    false,
+    `the summary leaked into the conversation: ${JSON.stringify((afterCompaction.messages ?? []).slice(-3))}`,
+  );
+  // And the worker is still a worker afterwards.
+  await call("send_to_session", {
+    nickname, content: "Reply with exactly the word COMPACTED and nothing else.",
+    attachment_ids: [], mode: "start",
+  });
+  await until("the compacted worker to answer", async () => {
+    const status = await call("get_session_status", { nickname }) as { auto_session_info?: { native_status?: unknown } };
+    const idle = String(status.auto_session_info?.native_status ?? "").toLowerCase().includes("idle");
+    return idle && await workerSaid(call, nickname, /COMPACTED/u) ? "said" : undefined;
+  }, 180_000);
+
+  // ---- 6e. renaming, which is QiYan's own bookkeeping and must move the whole row.
+  const renamed = `${nickname}-r`;
+  await call("rename_session", { old_nickname: nickname, new_nickname: renamed });
+  const afterRename = await call("list_managed_sessions", {}) as {
+    sessions?: Record<string, unknown>;
+  };
+  assert.ok(afterRename.sessions?.[renamed], "the renamed worker should be in the registry under its new name");
+  assert.equal(afterRename.sessions?.[nickname], undefined, "the old name must not survive the rename");
+  // And the renamed worker is still the same worker: it answers under the new name.
+  const renamedStatus = await call("get_session_status", { nickname: renamed }) as { auto_session_info?: unknown };
+  assert.ok(renamedStatus.auto_session_info, "the renamed worker must still be answerable");
+  await call("rename_session", { old_nickname: renamed, new_nickname: nickname });
 
   // ---- 7. and the worker is left clean: idle, and therefore swappable
   const final = await call("get_session_status", { nickname });
