@@ -478,6 +478,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // `clientUserMessageId`, so it should be impossible -- putting two same-id turns in one
       // page, where the panel's merge-by-id would silently drop one of the owner's answers.
       // Declining to rewrite the second shows both, which is the honest failure.
+      //
+      // Per PAGE, and first-claimant-wins in the order this page is served: two such turns in
+      // different pages are both re-keyed, and `sortDirection` decides which one is "first". It
+      // narrows an impossible case; it is not a total guarantee.
       data: page.map((turn) => {
         const mapped = state.runTurnIds.get(turn.id);
         if (mapped === undefined || claimed.has(mapped)) return rekeyTurn(turn, undefined);

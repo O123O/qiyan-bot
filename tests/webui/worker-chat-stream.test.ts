@@ -653,12 +653,21 @@ test("a stale-cursor re-read installs the fresh cursor instead of preserving the
 // copy whether or not the two views agree. Verified: the live acceptance test passes with the
 // re-key disabled.
 //
-// Two independent causes, and either one alone is enough to split the message in two:
-//   * the ids disagreed -- live turns keyed by the id QiYan allocated, stored turns by
-//     `run.runId` -- so the merge saw two turns;
-//   * the stored turn carried no timestamps, so it sorted at 0, ABOVE every live message, and
-//     the body-based fallback in `mergeSnapshotMessage` could not rescue it either, because its
-//     last guard compares `snapshot.completedAt >= candidate.completedAt` and 0 fails that.
+// Two causes, and they are NOT symmetric. The pair below pins both-wrong against both-right, so
+// read what each one actually contributes:
+//   * NO TIMESTAMPS is what duplicates the message. The stored row sorts at 0, above every live
+//     message, and the body-based rescue in `mergeSnapshotMessage` cannot save it either: its
+//     last guard is `snapshot.completedAt >= candidate.completedAt`, and 0 fails that.
+//   * MISMATCHED IDS is what breaks recovery. `terminalTurnIds` carries the store's id, so the
+//     confirmation the panel waits for never lands and every finished turn is re-fetched. On
+//     its own it would usually NOT duplicate the display, because that same rescue matches on
+//     the body -- but only by comparing the host's `endedAt` against the browser's `Date.now()`
+//     taken when the first delta arrived. A browser far enough ahead of the host flips that
+//     guard and the duplicate returns. Matching ids make the merge exact instead of cross-clock.
+//
+// Not pinned by a third test on purpose: an ids-only case would compare a fixture constant
+// against the real clock, and a test whose outcome drifts with the date is worse than a
+// sentence saying what was traced.
 test("a stored turn keyed like its live twin merges into one message", () => {
   let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "cursor", ids.requestId), ids.subscriptionId);
   state = receiveWorkerEvent(state, envelope({ kind: "agent-message-delta", turnId: "ctx:call", itemId: "ctx:call:0", delta: "the answer" }));

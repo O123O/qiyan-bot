@@ -525,7 +525,10 @@ test("two runs claiming one turn id do not collapse into a single row", async ()
   );
 
   assert.equal(page.data.length, 2, "both turns are served");
-  assert.equal(new Set(page.data.map((turn) => turn.id)).size, 2, "under distinct ids, so neither answer is swallowed");
+  // WHICH one keeps the rewrite, not merely that the two ids differ: a set-size assertion is
+  // equally happy with the guard inverted, or with re-keying switched off altogether.
+  assert.deepEqual(page.data.map((turn) => turn.id), ["ctx:dup", "run-2"],
+    "the first claimant keeps the turn id; the second is served under the store's own");
   assert.deepEqual(page.data.flatMap((turn) => turn.items.map((item) => item.text)), ["first", "second"]);
 });
 
