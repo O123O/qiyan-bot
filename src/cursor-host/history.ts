@@ -247,25 +247,36 @@ function matchRequests(
     claimed.add(index);
     requests.set(run.runId, exchanges[index]?.request ?? "");
   }
+  // Both sides of the guard below must describe the SAME population, or the count stops being
+  // evidence of anything.
+  //
+  // An exchange with no request can caption nothing -- it is a block Cursor wrote itself, or a
+  // prompt this reader could not unwrap -- so it is not a candidate. Dropping it is also what
+  // keeps the guard honest when it DID belong to a run: that run is still counted below, the
+  // two numbers disagree, and the pass refuses rather than shifting every later pairing.
   const abandoned = exchanges
     .map((exchange, index) => ({ exchange, index }))
-    .filter(({ exchange, index }) => exchange.answer.length === 0 && !claimed.has(index));
-  // Only runs that FINISHED without an answer take an unanswered exchange. A finished run whose
-  // text failed to match is a matching gap, not an abandoned turn, and a run still in progress
-  // has its prompt on the live stream already -- handing either one someone else's message
-  // would turn a gap into a lie.
-  const unanswered = runs.filter((run) => !requests.has(run.runId)
-    && String(run.result ?? "").trim().length === 0
-    && turnStatus(run.status) !== "inProgress");
+    .filter(({ exchange, index }) =>
+      exchange.answer.length === 0 && exchange.request.length > 0 && !claimed.has(index));
+  // EVERY run that produced no answer is counted, whatever its status, because every one of
+  // them could have left an unanswered prompt behind. A run that DID answer but matched nothing
+  // is not: that is a matching gap, not an abandoned turn, and it already had its chance above.
+  const unanswered = runs.filter((run) =>
+    !requests.has(run.runId) && String(run.result ?? "").trim().length === 0);
   // And only when the two lists line up EXACTLY. This pass has no evidence of its own: it zips
   // runs in turn order against exchanges in transcript order, which is sound only if every
-  // unanswered run left exactly one unanswered exchange. It does not always -- a cancelled run
-  // can leave a run row and no transcript entry at all -- and one such run shifts every later
+  // unanswered run left exactly one unanswered prompt. It does not always -- a cancelled run can
+  // leave a run row and no transcript entry at all -- and one such run shifts every later
   // pairing by one, captioning each abandoned turn with the next owner's message. When the
   // counts disagree, nothing is claimed: a turn with no prompt is a gap the owner can see, and
   // a turn with the WRONG prompt is one they cannot.
   if (unanswered.length === abandoned.length) {
     unanswered.forEach((run, index) => {
+      // A run still in progress is counted but takes nothing. Counting it keeps the turn it
+      // belongs to from being claimed by some older cancelled run; writing it would put a
+      // second copy of a message the live stream is already carrying into the panel, under a
+      // turn id that stream has not published.
+      if (turnStatus(run.status) === "inProgress") return;
       requests.set(run.runId, abandoned[index]?.exchange.request ?? "");
     });
   }

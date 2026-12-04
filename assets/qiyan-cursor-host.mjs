@@ -211,10 +211,11 @@ function matchRequests(runs, exchanges) {
     claimed.add(index);
     requests.set(run.runId, exchanges[index]?.request ?? "");
   }
-  const abandoned = exchanges.map((exchange, index) => ({ exchange, index })).filter(({ exchange, index }) => exchange.answer.length === 0 && !claimed.has(index));
-  const unanswered = runs.filter((run) => !requests.has(run.runId) && String(run.result ?? "").trim().length === 0 && turnStatus(run.status) !== "inProgress");
+  const abandoned = exchanges.map((exchange, index) => ({ exchange, index })).filter(({ exchange, index }) => exchange.answer.length === 0 && exchange.request.length > 0 && !claimed.has(index));
+  const unanswered = runs.filter((run) => !requests.has(run.runId) && String(run.result ?? "").trim().length === 0);
   if (unanswered.length === abandoned.length) {
     unanswered.forEach((run, index) => {
+      if (turnStatus(run.status) === "inProgress") return;
       requests.set(run.runId, abandoned[index]?.exchange.request ?? "");
     });
   }

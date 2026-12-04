@@ -329,20 +329,54 @@ test("an unanswered prompt is claimed only when the two lists line up exactly", 
   assert.equal(history[2]!.items.length, 0);
 });
 
-test("a turn still running never takes an abandoned prompt", async () => {
-  // A running turn has no result either, and its prompt is already on the live stream. Letting
-  // it into this pass would caption the live message onto an older cancelled turn.
+test("a live prompt is never captioned onto an older cancelled turn", async () => {
+  // A running turn has no result either, and its prompt is in the transcript already. Leaving it
+  // out of the count did not help: the exchange stayed in the pool, so an older cancelled run
+  // claimed the message the owner had just sent -- and the live stream showed it a second time
+  // under the turn that really has it.
   const transcript = parseCursorTranscript(jsonl([
-    said("user", "<user_query>the interrupted one</user_query>"),
+    said("user", "<user_query>do the thing (live, still running)</user_query>"),
   ]));
 
   const history = await readAgentHistory(store([
-    { runId: "run-cancelled", turnNumber: 1, status: "cancelled", result: "" },
+    { runId: "run-gone", turnNumber: 1, status: "cancelled", result: "" },
     { runId: "run-live", turnNumber: 2, status: "running", result: "" },
   ], {}), "agent-1", { transcript });
 
-  assert.equal(history[0]!.items.find((item) => item.type === "userMessage")?.text, "the interrupted one");
-  assert.equal(history[1]!.items.length, 0);
+  assert.equal(history[0]!.items.length, 0, "the cancelled turn must not claim the live prompt");
+  assert.equal(history[1]!.items.length, 0, "the live turn's prompt belongs to the stream, not the store");
+});
+
+test("a running turn alone takes nothing, so the stream's copy stays the only one", async () => {
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>do the thing</user_query>"),
+  ]));
+  const history = await readAgentHistory(
+    store([{ runId: "run-live", turnNumber: 1, status: "running", result: "" }], {}),
+    "agent-1",
+    { transcript },
+  );
+  assert.equal(history[0]!.items.length, 0);
+});
+
+test("an empty exchange cannot pad the counts into a false agreement", async () => {
+  // The block Cursor writes itself sits BEFORE the owner's prompt, which is where the real file
+  // on disk puts it. It has no request, so it can caption nothing -- but while it was counted,
+  // it made two unanswered runs look like they matched two abandoned prompts, and the run that
+  // left no transcript entry at all took the other run's message.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<agent_transcripts>a block nobody typed</agent_transcripts>"),
+    said("user", "<user_query>the interrupted one</user_query>"),
+  ]));
+  assert.deepEqual(transcript.map((exchange) => exchange.request), ["", "the interrupted one"]);
+
+  const history = await readAgentHistory(store([
+    { runId: "run-interrupted", turnNumber: 1, status: "cancelled", result: "" },
+    { runId: "run-gone", turnNumber: 2, status: "cancelled", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[1]!.items.length, 0, "the run with no transcript entry must claim nothing");
+  assert.equal(history[0]!.items.length, 0, "and with the counts disagreeing, neither is guessed at");
 });
 
 test("a block cursor wrote itself is not rendered as something the owner said", async () => {
