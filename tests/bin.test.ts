@@ -290,7 +290,18 @@ process.stdout.write("safe journal output\\n");
   });
   assert.equal(startup.status, 1);
   assert.equal(startup.stdout, "");
-  assert.equal(startup.stderr, "qiyan-bot: STARTUP_ERROR: Codex App Server startup failed; verify CODEX_BINARY, Codex version, and assistant authentication\n");
+  // The FAILURE is pinned, not the absence of progress logging. Startup reports a phase that
+  // takes over a second, so on a loaded machine this stderr legitimately carries
+  // `startup_phase_completed` lines before the error -- which an exact-equality assertion read
+  // as a regression, failing a release on nothing but a slow runner.
+  //
+  // Still strict about what matters: the last line is the error, and nothing else on the stream
+  // claims a problem.
+  const startupLines = startup.stderr.split("\n").filter((line) => line.length > 0);
+  assert.equal(startupLines.at(-1),
+    "qiyan-bot: STARTUP_ERROR: Codex App Server startup failed; verify CODEX_BINARY, Codex version, and assistant authentication");
+  assert.deepEqual(startupLines.slice(0, -1).filter((line) => !/^qiyan-bot: INFO event=startup_phase_completed /u.test(line)), [],
+    `unexpected output before the startup error: ${startup.stderr}`);
   assert.equal(await readFile(join(workdir, "AGENTS.md"), "utf8"), await readFile(join(packageRoot, "assets", "assistant", "AGENTS.md"), "utf8"));
   assert.deepEqual(JSON.parse(await readFile(join(workdir, "session-status.json"), "utf8")), { version: 3, sessions: {} });
   assert.deepEqual(JSON.parse(await readFile(join(workdir, "assistant-context.json"), "utf8")), {
