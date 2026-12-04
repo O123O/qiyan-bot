@@ -293,16 +293,17 @@ async function listRuns(store, agentId) {
   const collected = [];
   let cursor;
   const seen = /* @__PURE__ */ new Set();
+  const visited = /* @__PURE__ */ new Set();
   for (; ; ) {
     const page = await store.runs.list({ filter: { agentIds: [agentId], ...cursor === void 0 ? {} : { cursor } } });
-    const before = seen.size;
     for (const run of page.items) {
       if (run.agentId !== void 0 && run.agentId !== agentId) continue;
       if (seen.has(run.runId)) continue;
       seen.add(run.runId);
       collected.push(run);
     }
-    if (page.nextCursor === void 0 || seen.size === before) return collected;
+    if (page.nextCursor === void 0 || page.items.length === 0 || visited.has(page.nextCursor)) return collected;
+    visited.add(page.nextCursor);
     cursor = page.nextCursor;
   }
 }

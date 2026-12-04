@@ -784,3 +784,53 @@ test("a store that attributes no run at all is still read rather than reported a
   assert.equal(history.length, 1);
   assert.equal(JSON.stringify(history[0]!.items).includes("question"), true);
 });
+
+test("pages past a whole page of a neighbour's runs to reach its own", async () => {
+  // The two defences must not cancel each other. The attribution filter exists for a store that
+  // does NOT honour `agentIds`; under exactly that store, a first page of nothing but the
+  // neighbour's runs must not end the walk -- or the worker's own turn, one page further on,
+  // reads as "this worker has said nothing".
+  const theirs = Array.from({ length: 50 }, (_, index) => ({
+    runId: `run-theirs-${index}`, agentId: "agent-2", turnNumber: index + 1, status: "completed", result: "theirs",
+  }));
+  const mine = { runId: "run-mine", agentId: "agent-1", turnNumber: 51, status: "completed", result: "mine" };
+  const rows = [...theirs, mine];
+  const ignoresFilter: LocalAgentStoreLike = {
+    // Ignores `agentIds` entirely, which is the case the backstop is for.
+    runs: { list: async (input) => {
+      const from = input?.filter?.cursor === undefined ? 0 : Number(input.filter.cursor);
+      const page = rows.slice(from, from + 50);
+      const end = from + page.length;
+      return { items: page, ...(end >= rows.length ? {} : { nextCursor: String(end) }) };
+    } },
+    runEvents: { list: async ({ runId }) => ({ items: runId === "run-mine"
+      ? [sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "my question" }] } })]
+      : [sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "their question" }] } })] }) },
+  };
+
+  const history = await readAgentHistory(ignoresFilter, "agent-1");
+
+  assert.equal(history.length, 1);
+  assert.equal(JSON.stringify(history).includes("their"), false);
+  assert.equal(JSON.stringify(history).includes("my question"), true);
+});
+
+test("a cursor that cycles ends the walk instead of paging forever", async () => {
+  let calls = 0;
+  const looping: LocalAgentStoreLike = {
+    // A->B->A->B... with non-empty pages: only a record of the tokens already followed ends it.
+    runs: { list: async (input) => {
+      calls += 1;
+      const at = input?.filter?.cursor;
+      return {
+        items: [{ runId: `run-${at ?? "start"}`, agentId: "agent-1", turnNumber: 1, status: "completed", result: "r" }],
+        nextCursor: at === "a" ? "b" : "a",
+      };
+    } },
+    runEvents: { list: async () => ({ items: [] }) },
+  };
+
+  await readAgentHistory(looping, "agent-1");
+
+  assert.ok(calls <= 4, `the walk did not terminate: ${calls} pages read`);
+});

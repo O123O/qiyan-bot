@@ -472,9 +472,9 @@ async function listRuns(store: LocalAgentStoreLike, agentId: string): Promise<re
   const collected: RunDocument[] = [];
   let cursor: string | undefined;
   const seen = new Set<string>();
+  const visited = new Set<string>();
   for (;;) {
     const page = await store.runs.list({ filter: { agentIds: [agentId], ...(cursor === undefined ? {} : { cursor }) } });
-    const before = seen.size;
     for (const run of page.items) {
       // Per row: a row attributed to another agent is dropped, and an UNATTRIBUTED row is kept.
       // The query is already scoped, so this is a backstop, and refusing a row because a
@@ -485,9 +485,12 @@ async function listRuns(store: LocalAgentStoreLike, agentId: string): Promise<re
       seen.add(run.runId);
       collected.push(run);
     }
-    // A page that adds nothing new ends the walk. Checking `seen` rather than only the token
-    // means a cursor that cycles (A->B->A) terminates too, instead of paging forever.
-    if (page.nextCursor === undefined || seen.size === before) return collected;
+    // The walk ends on the TOKEN, never on what the filter above kept: a page whose rows all
+    // belong to another agent still has to be paged past, or a store that ignores `agentIds`
+    // would stop the walk on its first foreign page and report a worker with nothing to say.
+    // A token already followed ends it, so a repeating or cycling cursor cannot page forever.
+    if (page.nextCursor === undefined || page.items.length === 0 || visited.has(page.nextCursor)) return collected;
+    visited.add(page.nextCursor);
     cursor = page.nextCursor;
   }
 }
