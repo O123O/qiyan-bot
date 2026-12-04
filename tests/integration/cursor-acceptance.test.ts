@@ -379,8 +379,14 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     const status = await call("get_session_status", { nickname }) as { auto_session_info?: { native_status?: unknown } };
     return String(status.auto_session_info?.native_status ?? "").toLowerCase().includes("idle") ? "idle" : undefined;
   }, 120_000);
-  assert.ok(await workerSaid(call, nickname, /REDIRECTED/u),
-    "the steered words must reach the turn in flight, not arrive after it or vanish");
+  if (!await workerSaid(call, nickname, /REDIRECTED/u)) {
+    // The conversation, not a bare boolean: "the steer vanished", "the worker answered something
+    // else" and "the prompt was captioned onto the wrong turn" are three different defects and
+    // the assertion alone cannot tell them apart.
+    const seen = await call("inspect_worker_conversation", { nickname, count: 20 }) as { messages?: unknown[] };
+    assert.fail(`the steered words must reach the turn in flight, not arrive after it or vanish: ${
+      JSON.stringify(seen.messages)}`);
+  }
 
   // ---- 4b. and a turn is still interruptible
   await call("send_to_session", {
@@ -569,10 +575,15 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     `the manager note never reached the database: ${JSON.stringify(notes)}`);
 
   // Discovery reads Cursor's own store, so this worker's agent must be in what it finds.
-  const discovered = await call("discover_sessions", { endpoint: "cursor-local" }) as {
+  // Scoped to this worker's own project directory: unscoped, the assertion passes on any agent
+  // the machine happens to hold, which is every run of this file and every real worker on the
+  // account -- it would agree with a discovery that could not see this worker at all.
+  const projectDir = join(projectsRoot, nickname);
+  const discovered = await call("discover_sessions", { endpoint: "cursor-local", cwd: projectDir }) as {
     sessions?: Array<{ id?: string; cwd?: string }>;
   };
-  assert.ok((discovered.sessions ?? []).length > 0, "discovery should find the agent this test created");
+  assert.ok((discovered.sessions ?? []).some((session) => session.cwd === projectDir),
+    `discovery should find the agent this test created: ${JSON.stringify(discovered.sessions?.slice(0, 3))}`);
 
   // Final messages, and one of them read back by id. `read_worker_message` resolves against the
   // delivery store rather than the conversation, so a collected id is the only honest input.
@@ -638,8 +649,91 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   assert.ok(renamedStatus.auto_session_info, "the renamed worker must still be answerable");
   await call("rename_session", { old_nickname: renamed, new_nickname: nickname });
 
-  // ---- 7. and the worker is left clean: idle, and therefore swappable
-  const final = await call("get_session_status", { nickname });
-  assert.ok(final, "the worker should still be answerable at the end");
-  await call("unadopt_session", { nickname }).catch(() => undefined);
+  // ---- 6f. the rest of the goal surface, which Cursor does not have. Each refusal must NAME
+  // the gap: a silent success would leave the owner believing a goal is bounding this worker.
+  for (const tool of ["pause_goal", "cancel_goal"] as const) {
+    const refused = await call(tool, { nickname }).then(() => undefined, (error: unknown) => error);
+    assert.ok(refused instanceof Error, `${tool} must be refused on a provider with no goals`);
+  }
+
+  // ---- 6g. the effort dial through its OWN tool. `set_option` reaches a different handler, so
+  // covering one does not cover the other -- and on a model with no effort to set, the honest
+  // answer is a refusal rather than a value quietly recorded and never sent.
+  const effortValues = ((await call("get_options", { nickname, option: "effort" }) as {
+    options?: Array<{ values?: string[] }>;
+  }).options?.[0]?.values) ?? [];
+  if (effortValues.length > 0) {
+    await call("set_reasoning_effort", { nickname, effort: effortValues[0]! });
+    const applied = await call("get_options", { nickname, option: "effort" }) as {
+      options?: Array<{ requested?: string | null }>;
+    };
+    assert.equal(applied.options?.[0]?.requested, effortValues[0], "the effort its own tool set must read back");
+  } else {
+    const refused = await call("set_reasoning_effort", { nickname, effort: "high" })
+      .then(() => undefined, (error: unknown) => error);
+    assert.ok(refused instanceof Error, "an effort this model does not have must be refused, not recorded");
+  }
+
+  // ---- 6h. the endpoint's own lifecycle. A restart was covered above; a disconnect is the
+  // other half, and the pair is what a worker survives when its host is cycled. Asserted on the
+  // worker answering again, not on the calls returning: a recover that brought nothing back
+  // looks identical to a healthy one from the call site.
+  await call("disconnect_endpoint", { endpoint: "cursor-local" });
+  await call("recover_endpoint", { endpoint: "cursor-local" });
+  await until("the recovered endpoint to answer for the worker", async () => {
+    const status = await call("get_session_status", { nickname }).catch(() => undefined) as
+      { auto_session_info?: { native_status?: unknown } } | undefined;
+    return String(status?.auto_session_info?.native_status ?? "").toLowerCase().includes("idle") ? "idle" : undefined;
+  }, 120_000);
+  assert.ok(await workerSaid(call, nickname, /COMPACTED/u),
+    "a disconnect and recover must not cost the worker its history");
+
+  const threadId = (await call("list_managed_sessions", {}) as {
+    sessions?: Record<string, { thread_id?: string }>;
+  }).sessions?.[nickname]?.thread_id;
+  assert.ok(threadId, "the managed row must name the native thread");
+
+  // ---- 7. releasing a worker. `unadopt` lets go of a thread that keeps existing, which is a
+  // different act from archiving it, and the difference is what discovery reports.
+  //
+  // Done on a SECOND, never-used worker rather than on the one above: unadopt is only
+  // meaningful on a session QiYan still holds, and the main worker is needed for step 8.
+  //
+  // `adopt_session` is deliberately NOT exercised here, and that is a finding rather than an
+  // omission: adoption learns a thread's cwd BY listing it (`readListedMetadata` reads the cwd
+  // out of the listing and only then prepares the project), and Cursor's local agent list is
+  // per-workspace -- `Agent.list({ runtime: "local" })` with no `cwd` is scoped to the calling
+  // process's own directory and returns nothing for any other workspace, measured directly
+  // against the SDK. So an unscoped scan can never find a Cursor worker's agent, and adoption
+  // fails with "thread is no longer restorable because it has no durable rollout", which names
+  // a Codex concept and the wrong cause. Fixing it needs a per-workspace listing strategy for
+  // this provider; a test that asserted the refusal would be encoding the bug as the contract.
+  const spare = `${nickname}-s`;
+  await call("create_session", { nickname: spare, endpoint: "cursor-local" });
+  const spareThreadId = (await call("list_managed_sessions", {}) as {
+    sessions?: Record<string, { thread_id?: string }>;
+  }).sessions?.[spare]?.thread_id;
+  assert.ok(spareThreadId, "the managed row must name the native thread");
+  await call("unadopt_session", { nickname: spare });
+  const released = await call("list_managed_sessions", {}) as { sessions?: Record<string, unknown> };
+  assert.equal(released.sessions?.[spare], undefined, "unadopt must leave the registry");
+  // Still there, and NOT archived: unadopt releases, it does not retire.
+  const spareDir = join(projectsRoot, spare);
+  const afterRelease = await call("discover_sessions", { endpoint: "cursor-local", cwd: spareDir }) as {
+    sessions?: Array<{ id?: string; archived?: boolean }>;
+  };
+  const stillThere = (afterRelease.sessions ?? []).find((session) => session.id === spareThreadId);
+  assert.ok(stillThere, `the released thread must still be discoverable: ${JSON.stringify(afterRelease.sessions)}`);
+  assert.notEqual(stillThere.archived, true, "unadopt must leave the thread unarchived");
+
+  // ---- 8. and retiring one. `archive_session` releases AND marks the native thread archived,
+  // which is the difference from unadopt and the thing discovery reports.
+  await call("archive_session", { nickname });
+  const afterArchive = await call("discover_sessions", { endpoint: "cursor-local", cwd: projectDir }) as {
+    sessions?: Array<{ id?: string; archived?: boolean }>;
+  };
+  assert.equal((afterArchive.sessions ?? []).find((session) => session.id === threadId)?.archived, true,
+    `archive_session must mark the native thread archived: ${JSON.stringify(afterArchive.sessions)}`);
+  const retired = await call("list_managed_sessions", {}) as { sessions?: Record<string, unknown> };
+  assert.equal(retired.sessions?.[nickname], undefined, "archiving must also release the worker");
 });
