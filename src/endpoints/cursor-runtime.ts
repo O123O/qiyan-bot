@@ -383,6 +383,13 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
     await this.pluginRequest("compact", [state.sessionId]);
+    // Bumped AGAIN, after the plugin returns. The `session/compacted` bump happens from inside
+    // the summarize stream, before the run is terminal in Cursor's store, so a reader that
+    // landed in that window would cache a page where the compaction run is still in progress --
+    // and with nothing left to bump afterwards, that page would stay "fresh" forever and the
+    // thread would report a turn that had already finished as permanently open. This request
+    // resolves only once the run has settled.
+    state.generation += 1;
     return {};
   }
 

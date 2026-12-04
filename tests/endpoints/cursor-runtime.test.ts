@@ -719,3 +719,44 @@ test("a compaction invalidates the cached transcript even with no turn to report
   assert.ok(after.data.some((turn) => turn.items.some((item) => item.type === "contextCompaction")),
     "the boundary must be visible to the next read");
 });
+
+// The `session/compacted` bump happens from INSIDE the summarize stream, before the run is
+// terminal in Cursor's store. A reader landing in that window caches a page where the
+// compaction run is still in progress -- and with nothing left to bump afterwards, that page
+// stays "fresh" forever, so the thread reports a turn that has already finished as permanently
+// open: the worker reads busy, and stop, swap and restart all target a run that is over.
+//
+// The plugin's `compact` request resolves only once the run has settled, so the bump after it
+// is the one that can never cache a mid-flight page.
+test("a compaction invalidates the cache again once the run has settled", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  plugin.historyTurns = [
+    { id: "run-0", status: "completed", items: [{ type: "agentMessage", id: "run-0:0", text: "answer", phase: "final_answer" }] },
+  ];
+  const reads = (): number => plugin.calls.filter((call) => call.method === "history").length;
+  await endpoint.request("thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 1);
+
+  // The event arrives mid-stream, and a reader gets in before the run settles.
+  plugin.emitRaw({ type: "session/compacted", sessionId: sessionIdOf(plugin), at: 1, trigger: "summary" });
+  plugin.historyTurns = [
+    ...plugin.historyTurns,
+    { id: "run-1", status: "inProgress", items: [] },
+  ];
+  await endpoint.request("thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 2);
+
+  // The dispatch returns only after the run settled, and the settled page must be served next.
+  await endpoint.request("thread/compact/start", { threadId });
+  plugin.historyTurns = [
+    plugin.historyTurns[0]!,
+    { id: "run-1", status: "completed", items: [{ type: "contextCompaction", id: "run-1:compaction", text: "", phase: "completed" }] },
+  ];
+  const settled = await endpoint.request<{ data: Array<{ status: string }> }>(
+    "thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 3, "the settled compaction run must not be served from the mid-flight page");
+  assert.equal(settled.data.some((turn) => turn.status === "inProgress"), false,
+    "a compaction that has settled must not leave a turn reading as open");
+});
