@@ -34,7 +34,7 @@ test("copies the owner's rules into .cursor/rules, where Cursor reads them", asy
 
   const result = await copyProjectRules({ projectDir, rulesFile: source, userHome });
 
-  assert.equal(result.copied, true);
+  assert.equal(result.outcome, "copied");
   // The directory is load-bearing, not cosmetic: Cursor reads `<project>/.cursor/rules/*.mdc`.
   // A copy anywhere else is a file the worker never sees.
   assert.equal(PROJECT_RULES_DIR, join(".cursor", "rules"));
@@ -65,7 +65,7 @@ test("creates .cursor/rules in a project that has never had one", async () => {
 
   const result = await copyProjectRules({ projectDir: checkout, rulesFile: source, userHome });
 
-  assert.equal(result.copied, true);
+  assert.equal(result.outcome, "copied");
   assert.equal((await stat(join(checkout, ".cursor", "rules"))).isDirectory(), true);
 });
 
@@ -103,7 +103,7 @@ test("never overwrites a rule the project already has under that name", async ()
 
   const result = await copyProjectRules({ projectDir, rulesFile: source, userHome });
 
-  assert.equal(result.copied, false);
+  assert.equal(result.outcome, "project-rule-wins");
   assert.equal(await readFile(result.path, "utf8"), "the project's own rule\n");
 });
 
@@ -290,7 +290,7 @@ test("still copies the rules when the checkout's git metadata cannot be written"
 
   // Copying the rules is the feature; the ignore is politeness. A read-only `.git` costs the
   // worker its ignore, not its rules -- and says so rather than failing the session.
-  assert.equal(result.copied, true);
+  assert.equal(result.outcome, "copied");
   assert.equal(result.exclude, "failed");
   assert.equal(await readFile(result.path, "utf8"), RULE);
 });
@@ -302,7 +302,7 @@ test("leaves a project that is not a git checkout alone", async () => {
 
   const result = await copyProjectRules({ projectDir, rulesFile: source, userHome });
 
-  assert.equal(result.copied, true);
+  assert.equal(result.outcome, "copied");
   assert.equal(result.exclude, "not-a-git-checkout");
   await assert.rejects(stat(join(projectDir, ".git")));
 });
@@ -318,8 +318,10 @@ test("touches no git metadata when the project already has a rule under that nam
 
   const result = await copyProjectRules({ projectDir: repo, rulesFile: source, userHome });
 
-  // QiYan wrote nothing, so it changes nothing about how git reads the owner's repository.
-  assert.equal(result.copied, false);
+  // QiYan wrote nothing, so it changes nothing about how git reads the owner's repository -- and
+  // says it did not look, rather than claiming the file is ignored.
+  assert.equal(result.outcome, "project-rule-wins");
+  assert.equal(result.exclude, "not-attempted");
   await assert.rejects(stat(join(repo, ".git", "info", "exclude")));
 });
 
@@ -332,7 +334,7 @@ test("accepts the alwaysApply spellings a YAML reader treats as true", async () 
       projectDir,
       rules: await readProjectRules({ rulesFile: source, transport: "local", userHome }),
     });
-    assert.equal(result.copied, true, line);
+    assert.equal(result.outcome, "copied", line);
   }
 });
 
@@ -344,4 +346,41 @@ test("reads frontmatter through a byte order mark", async () => {
   const rules = await readProjectRules({ rulesFile: source, transport: "local", userHome });
 
   assert.equal(rules.filename, "bom.mdc");
+});
+
+test("a second worker in a project the first one furnished is not a failure to report", async () => {
+  const { userHome, root } = await fixture();
+  const source = join(userHome, "global.mdc");
+  await writeFile(source, RULE);
+  const repo = join(root, "checkout");
+  await mkdir(join(repo, ".git", "info"), { recursive: true });
+
+  const first = await copyProjectRules({ projectDir: repo, rulesFile: source, userHome });
+  const second = await copyProjectRules({ projectDir: repo, rulesFile: source, userHome });
+
+  // Two workers on one repository is ordinary. The second finds QiYan's own identical file, which
+  // means it has exactly the right rules -- warning about it would train the operator to ignore
+  // the warning that matters.
+  assert.equal(first.outcome, "copied");
+  assert.equal(second.outcome, "already-identical");
+  // The ignore is still checked, so a first run that could not write it gets another go.
+  assert.equal(second.exclude, "already-ignored");
+});
+
+test("retries the local ignore for a project whose rule was copied before git existed", async () => {
+  const { userHome, root } = await fixture();
+  const source = join(userHome, "global.mdc");
+  await writeFile(source, RULE);
+  const dir = join(root, "later-a-checkout");
+  await mkdir(dir, { recursive: true });
+
+  const before = await copyProjectRules({ projectDir: dir, rulesFile: source, userHome });
+  assert.equal(before.exclude, "not-a-git-checkout");
+  await mkdir(join(dir, ".git", "info"), { recursive: true });
+
+  const after = await copyProjectRules({ projectDir: dir, rulesFile: source, userHome });
+
+  assert.equal(after.outcome, "already-identical");
+  assert.equal(after.exclude, "added");
+  assert.match(await readFile(join(dir, ".git", "info", "exclude"), "utf8"), /^\/\.cursor\/rules\/global\.mdc$/mu);
 });

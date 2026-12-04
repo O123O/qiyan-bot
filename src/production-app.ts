@@ -4780,11 +4780,13 @@ export async function buildProductionApp(
           // session opens, so a copy made afterwards would miss the first turn.
           if (projectRules !== undefined) {
             const written = await writeProjectRules({ projectDir: project.path, rules: projectRules });
-            // Say so when the worker did not get the owner's rules after all. A rule already under
-            // that name is the project's own and wins, which is correct -- and silent, which is the
-            // failure this feature exists to end, so it is reported rather than inferred. `reason`
-            // carries no path: safeToken prints anything with a slash or a capital as `unknown`.
-            if (!written.copied) {
+            // Say so when the worker did not get the owner's rules after all: a DIFFERENT rule was
+            // already there, which is the project's own and wins, correctly and silently -- and
+            // silence is the failure this feature exists to end. An identical file is a project a
+            // previous worker already furnished and warns about nothing, or the operator learns to
+            // skip the warning. `reason` carries no path: safeToken prints anything with a slash or
+            // a capital as `unknown`.
+            if (written.outcome === "project-rule-wins") {
               reportOperationalSafely(report, { level: "warn", code: "cursor_rules_not_copied", endpoint: endpointId, reason: "rule_already_present" });
             }
             // Politeness failing is not worth failing a session over, but it is worth knowing: the

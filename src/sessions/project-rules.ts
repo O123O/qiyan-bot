@@ -73,10 +73,16 @@ export async function readProjectRules(options: {
 // What happened to the local git exclude, reported rather than inferred: the caller cannot tell
 // "this is not a checkout" from "I could not write" without being told, and only one of those is
 // worth a warning.
-export type ProjectRulesExclude = "added" | "already-ignored" | "not-a-git-checkout" | "failed";
+export type ProjectRulesExclude = "added" | "already-ignored" | "not-a-git-checkout" | "failed" | "not-attempted";
+
+// Three outcomes, not two. `already-identical` is a second worker in a project a previous one
+// already furnished -- the right rules, nothing to say about it. `project-rule-wins` is a file
+// QiYan did not write and will not replace, which means a worker running on someone else's rules
+// and IS worth saying. Collapsing them into one boolean made the warning fire on a normal path.
+export type ProjectRulesOutcome = "copied" | "already-identical" | "project-rule-wins";
 
 export interface ProjectRulesWritten {
-  readonly copied: boolean;
+  readonly outcome: ProjectRulesOutcome;
   readonly path: string;
   readonly exclude: ProjectRulesExclude;
 }
@@ -97,12 +103,20 @@ export async function writeProjectRules(options: {
     // is not QiYan's call -- so that file wins and we say we wrote nothing.
     await writeFile(target, options.rules.contents, { encoding: "utf8", flag: "wx" });
   } catch (error) {
-    // Nothing of QiYan's is in the repository on this path, so its git config is left alone too.
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return { copied: false, path: target, exclude: "already-ignored" };
-    throw new AppError("CONFIGURATION_ERROR",
-      `cursor rules_file could not be written to ${target}: ${error instanceof Error ? error.message : String(error)}`);
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+      throw new AppError("CONFIGURATION_ERROR",
+        `cursor rules_file could not be written to ${target}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // Ours already, byte for byte? Then this is the second worker in a project the first one
+    // furnished: nothing to warn about, and the ignore is still checked so a previous run that
+    // could not write it gets another go.
+    const existing = await readFile(target, "utf8").catch(() => undefined);
+    if (existing === options.rules.contents) return { outcome: "already-identical", path: target, exclude: await excludeLocally(target) };
+    // Someone else's file. QiYan wrote nothing, so it asserts nothing about this repository's
+    // git config either -- it never looked.
+    return { outcome: "project-rule-wins", path: target, exclude: "not-attempted" };
   }
-  return { copied: true, path: target, exclude: await excludeLocally(target) };
+  return { outcome: "copied", path: target, exclude: await excludeLocally(target) };
 }
 
 // Hides ONE file -- the one just written -- from this checkout's git, in `.git/info/exclude` rather
