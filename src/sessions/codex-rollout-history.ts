@@ -136,7 +136,11 @@ function relevantRolloutLine(line: string): boolean {
   return (line.includes('"type":"response_item"') && line.includes('"type":"message"') && line.includes('"role":"assistant"'))
     || (line.includes('"type":"event_msg"')
       && (line.includes('"type":"user_message"') || line.includes('"type":"task_started"') || line.includes('"type":"task_complete"')
-        || line.includes('"type":"turn_aborted"') || line.includes('"type":"thread_rolled_back"')));
+        || line.includes('"type":"turn_aborted"') || line.includes('"type":"thread_rolled_back"')
+        // The owner's own message, as CURRENT Codex records it. Both spellings are kept: a
+        // worker's rollout is written by whatever version was running at the time, and a thread
+        // started before the change and continued after it holds BOTH in one file.
+        || (line.includes('"type":"item_completed"') && line.includes('"type":"UserMessage"'))));
 }
 
 function filteredLines(bytes: Buffer, absoluteStart: number, completeStart: boolean, completeEnd: boolean): RolloutLine[] {
@@ -198,6 +202,21 @@ export async function readLocalRolloutSlice(
       rows: filteredLines(bytes, start, start === 0, end === size),
     };
   } finally { await file.close(); }
+}
+
+// The owner's words out of a `UserMessage` item. A current Codex writes the parts as `text`,
+// where a `response_item` message writes them as `input_text`/`output_text`; all three are
+// accepted so one extractor covers every shape a rollout can hold.
+const TEXT_PART_TYPES = new Set(["text", "input_text", "output_text"]);
+
+function itemText(item: Record<string, unknown>): string {
+  if (!Array.isArray(item.content)) return "";
+  return item.content.flatMap((raw) => {
+    const part = record(raw);
+    return part && typeof part.type === "string" && TEXT_PART_TYPES.has(part.type) && typeof part.text === "string"
+      ? [part.text]
+      : [];
+  }).join("").trim();
 }
 
 function messageText(payload: Record<string, unknown>): string {
@@ -262,6 +281,45 @@ function parseRows(
       const clientId = string(payload.client_id);
       rememberTurn(turn, row.offset, true);
       const body = stripSetup(typeof payload.message === "string" ? payload.message : "");
+      if (body) messages.push({
+        id: `u:${threadId}:${row.offset}`,
+        turnId: turn,
+        body,
+        completedAt: timestamp(outer.timestamp),
+        terminalStatus: "unknown",
+        turnOrder: row.offset,
+        itemOrder: row.offset,
+        offset: row.offset,
+        role: "you",
+        ...(clientId ? { clientId } : {}),
+      });
+      continue;
+    }
+    // THE OWNER'S MESSAGE, AS CURRENT CODEX RECORDS IT. The `user_message` event above is the
+    // old spelling and Codex stopped writing it: a thread started on the newer binary carries
+    // `item_completed` with a `UserMessage` item instead, and nothing else in the rollout names
+    // the owner. So every message the owner had ever sent vanished from the panel of every
+    // worker created after that change, while the worker's own replies -- still written as
+    // `response_item` messages -- kept arriving, which is why it read as the owner's half of the
+    // conversation being deleted rather than as history being unreadable.
+    //
+    // Measured on this machine: a thread from 2026-06 holds 364 `user_message` events and no
+    // `item_completed`; threads from 2026-09 onward hold zero `user_message` events and
+    // thousands of `item_completed`, 57 of them `UserMessage` on one worker whose panel showed
+    // the owner saying nothing across 84 turns.
+    //
+    // The turn comes from the event itself rather than from `currentTurn`: this payload names
+    // its own `turn_id`, which is better evidence than the last `task_started` this scan
+    // happened to see, and a page that begins mid-turn has no `task_started` at all.
+    if (outer?.type === "event_msg" && payload.type === "item_completed") {
+      const item = record(payload.item);
+      // Only the owner's. The worker's own replies are read from `response_item` below, and
+      // taking them from here too would show every answer twice.
+      if (item?.type !== "UserMessage") continue;
+      const turn = string(payload.turn_id) ?? currentTurn ?? `rollout:${threadId}:${row.offset}`;
+      const clientId = string(item.client_id);
+      rememberTurn(turn, row.offset, true);
+      const body = stripSetup(itemText(item));
       if (body) messages.push({
         id: `u:${threadId}:${row.offset}`,
         turnId: turn,
