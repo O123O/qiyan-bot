@@ -17,7 +17,11 @@ export type CursorSessionEvent =
   | { type: "session/error"; sessionId: string; at: number; message: string }
   | { type: "session/closed"; sessionId: string; at: number }
   | { type: "turn/accepted"; sessionId: string; at: number; uuid: string }
-  | { type: "turn/completed"; sessionId: string; at: number; uuid?: string; status: "completed" | "failed" | "interrupted"; result?: Record<string, unknown> }
+  // `runId` is Cursor's own id for the run that served this turn. It is reported so the runtime
+  // can tie the turn id QiYan allocated to the id the STORE will file the same turn under --
+  // without it the two views of one turn are two turns, and the owner's panel shows every
+  // answer twice.
+  | { type: "turn/completed"; sessionId: string; at: number; uuid?: string; runId?: string; status: "completed" | "failed" | "interrupted"; result?: Record<string, unknown> }
   | { type: "content/assistant"; sessionId: string; at: number; message: Record<string, unknown> };
 
 export interface CursorSessionStatus {
@@ -246,6 +250,7 @@ export class CursorSession {
       }
       this.emit({
         type: "turn/completed", sessionId: this.options.sessionId, at: this.now, uuid, status,
+        ...(run.id ? { runId: run.id } : {}),
         ...(result === undefined ? {} : { result }),
       });
     }

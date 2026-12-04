@@ -56,8 +56,8 @@ class FakePlugin implements CursorPluginClient {
   say(sessionId: string, text: string): void {
     this.emit({ type: "content/assistant", sessionId, at: 0, message: { content: text } });
   }
-  finish(sessionId: string, uuid: string, status: "completed" | "failed" | "interrupted" = "completed"): void {
-    this.emit({ type: "turn/completed", sessionId, at: 0, uuid, status });
+  finish(sessionId: string, uuid: string, status: "completed" | "failed" | "interrupted" = "completed", runId?: string): void {
+    this.emit({ type: "turn/completed", sessionId, at: 0, uuid, status, ...(runId ? { runId } : {}) });
   }
   emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
 }
@@ -421,6 +421,115 @@ test("an attachment is carried as an image, and an item with no representation i
   await assert.rejects(() => endpoint.request("turn/start", {
     threadId: started.thread.id, clientUserMessageId: "t2", input: [{ type: "audio", data: "x" }],
   }), (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY");
+});
+
+// The live stream keys a turn by the id the CALLER allocated; the store files the same turn
+// under Cursor's `run.runId`. The panel merges the two views by id, so while they disagreed it
+// saw two turns and showed the owner every answer twice -- a whole duplicate conversation,
+// which with the missing timestamps piled up at the top of the panel.
+test("a stored turn this process ran is served under the turn id its live twin used", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "ctx:call", input: [{ text: "hi" }] });
+  plugin.say(session, "the answer");
+  plugin.finish(session, "ctx:call", "completed", "run-1");
+
+  plugin.historyTurns = [{
+    id: "run-1", status: "completed", startedAt: 1796338611829, completedAt: 1796338622663,
+    items: [
+      { type: "userMessage", id: "run-1:request", text: "hi", phase: "request", content: [{ type: "text", text: "hi" }] },
+      { type: "agentMessage", id: "run-1:0", text: "the answer", phase: "final_answer" },
+    ],
+  }];
+  const page = await endpoint.request<{ data: Array<{ id: string; startedAt?: number; completedAt?: number; items: Array<{ id: string }> }>; nextCursor: string | null }>(
+    "thread/turns/list", { threadId },
+  );
+
+  assert.deepEqual(page.data.map((turn) => turn.id), ["ctx:call"], "the stored turn answers to the live turn's id");
+  // The ITEM ids carry the turn id too, and the panel's row id is `a:<turnId>:<itemId>` -- so a
+  // turn rewritten without its items would still render as a second row.
+  assert.deepEqual(page.data[0]!.items.map((item) => item.id), ["ctx:call:request", "ctx:call:0"]);
+  // And the run's own clocks survive the rewrite, because sorting by them is the other half.
+  assert.equal(page.data[0]!.startedAt, 1796338611829);
+  assert.equal(page.data[0]!.completedAt, 1796338622663);
+});
+
+// Only this process can know the mapping. A run from an earlier one keeps the store's id, which
+// is correct rather than a shortfall: it has no live twin to collide with.
+test("a stored turn this process never ran keeps the store's own id", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.historyTurns = [{
+    id: "run-from-yesterday", status: "completed",
+    items: [{ type: "agentMessage", id: "run-from-yesterday:0", text: "old answer", phase: "final_answer" }],
+  }];
+
+  const page = await endpoint.request<{ data: Array<{ id: string; items: Array<{ id: string }> }> }>(
+    "thread/turns/list", { threadId: started.thread.id },
+  );
+
+  assert.deepEqual(page.data.map((turn) => turn.id), ["run-from-yesterday"]);
+  assert.deepEqual(page.data[0]!.items.map((item) => item.id), ["run-from-yesterday:0"]);
+});
+
+// The paging cursor is resolved against the UNREWRITTEN list, so it must stay the store's id.
+// Rewriting it along with the rows would make the next page unresolvable and report it as an
+// unknown cursor -- naming the wrong cause for a bug this rewrite introduced.
+test("the paging cursor stays the store's id even when the rows are re-keyed", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "ctx:one", input: [{ text: "a" }] });
+  plugin.finish(session, "ctx:one", "completed", "run-1");
+
+  plugin.historyTurns = [
+    { id: "run-1", status: "completed", items: [{ type: "agentMessage", id: "run-1:0", text: "first", phase: "final_answer" }] },
+    { id: "run-2", status: "completed", items: [{ type: "agentMessage", id: "run-2:0", text: "second", phase: "final_answer" }] },
+  ];
+
+  const first = await endpoint.request<{ data: Array<{ id: string }>; nextCursor: string | null }>(
+    "thread/turns/list", { threadId, limit: 1 },
+  );
+  assert.deepEqual(first.data.map((turn) => turn.id), ["ctx:one"], "the row is re-keyed");
+  assert.equal(first.nextCursor, "run-1", "but the cursor is the store's id");
+
+  const second = await endpoint.request<{ data: Array<{ id: string }> }>(
+    "thread/turns/list", { threadId, limit: 1, cursor: first.nextCursor },
+  );
+  assert.deepEqual(second.data.map((turn) => turn.id), ["run-2"], "and it resolves the next page");
+});
+
+// Two runs mapped to one turn id would put two same-id turns in one page, and the panel merges
+// by id -- so one of the owner's answers would vanish. Showing both unrewritten is the honest
+// failure. (It takes a reused clientUserMessageId to get here, so this is a guard, not a path.)
+test("two runs claiming one turn id do not collapse into a single row", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "ctx:dup", input: [{ text: "a" }] });
+  plugin.finish(session, "ctx:dup", "completed", "run-1");
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "ctx:dup", input: [{ text: "b" }] });
+  plugin.finish(session, "ctx:dup", "completed", "run-2");
+
+  plugin.historyTurns = [
+    { id: "run-1", status: "completed", items: [{ type: "agentMessage", id: "run-1:0", text: "first", phase: "final_answer" }] },
+    { id: "run-2", status: "completed", items: [{ type: "agentMessage", id: "run-2:0", text: "second", phase: "final_answer" }] },
+  ];
+
+  const page = await endpoint.request<{ data: Array<{ id: string; items: Array<{ text: string }> }> }>(
+    "thread/turns/list", { threadId },
+  );
+
+  assert.equal(page.data.length, 2, "both turns are served");
+  // WHICH one keeps the rewrite, not merely that the two ids differ: a set-size assertion is
+  // equally happy with the guard inverted, or with re-keying switched off altogether.
+  assert.deepEqual(page.data.map((turn) => turn.id), ["ctx:dup", "run-2"],
+    "the first claimant keeps the turn id; the second is served under the store's own");
+  assert.deepEqual(page.data.flatMap((turn) => turn.items.map((item) => item.text)), ["first", "second"]);
 });
 
 // The store is authoritative: it is what survives this process. A host without one falls back
