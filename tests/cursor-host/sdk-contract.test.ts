@@ -6,7 +6,7 @@ import { cursorSqliteSpecifier } from "../../src/cursor-host/requirements.ts";
 import { readAgentHistory } from "../../src/cursor-host/history.ts";
 import { CursorSession, CURSOR_SETTING_SOURCES } from "../../src/cursor-host/session.ts";
 import { LocalCursorHost } from "../../src/cursor-host/host.ts";
-import { contextParameter, effortParameter } from "../../src/cursor-host/effort.ts";
+import { contextParameter, defaultSelection, effortParameter } from "../../src/cursor-host/effort.ts";
 
 // The spellings this host reads off @cursor/sdk, checked against the SDK'S OWN DECLARATIONS
 // rather than against a stand-in written from the same assumption.
@@ -229,4 +229,52 @@ test("the parameter ids this host reads are ids the live catalogue still uses", 
     "no model in the catalogue declares an effort parameter this host recognises");
   assert.ok(items.some((item) => contextParameter(item.parameters) !== undefined),
     "no model in the catalogue declares a context parameter this host recognises");
+});
+
+// The premise of the whole defaults change, against the LIVE catalogue: that Cursor declares
+// what a model runs when nothing is set, so QiYan can send it rather than invent it.
+//
+// If this fails, the defaults are no longer the provider's -- and the right answer is to send
+// nothing again, not to write a value into QiYan. Measured 2026-12-04 across 51 models: every
+// one declares exactly one `isDefault` variant, and every parameter on a chosen variant is one
+// the model's own `parameters` list declares.
+test("every model in the live catalogue declares the default this host sends", { skip: skipLive }, async () => {
+  const entry = process.env.CURSOR_SDK_PATH!;
+  const sdk = await import(entry) as {
+    Cursor: { models: { list(): Promise<Array<{ id: string; parameters?: unknown; variants?: unknown }>> } };
+  };
+  const items = await sdk.Cursor.models.list();
+  assert.ok(items.length > 0, "the account's catalogue should not be empty");
+
+  const undeclared: string[] = [];
+  const noVariant: string[] = [];
+  const multipleDefaults: string[] = [];
+  for (const item of items) {
+    const variants = Array.isArray(item.variants) ? item.variants : [];
+    const marked = variants.filter((variant: { isDefault?: unknown }) => variant.isDefault === true);
+    if (marked.length > 1) multipleDefaults.push(item.id);
+    const declared = new Set((Array.isArray(item.parameters) ? item.parameters : [])
+      .map((parameter: { id?: unknown }) => parameter.id));
+    // Measured: seven models in this account declare no parameters at all and one variant with
+    // an empty `params` -- `default` (Auto), the Gemini Flash tier, `gpt-5-mini`, `kimi-k2.7-code`.
+    // There is nothing to send on those, and sending nothing is the right answer, not a gap.
+    // A model that DOES declare parameters but names no variant is a different thing, and falls
+    // through to `noVariant` below rather than being skipped with them.
+    if (declared.size === 0) continue;
+    if (variants.length === 0) { noVariant.push(item.id); continue; }
+    const selection = defaultSelection(item.parameters, item.variants);
+    // A model whose every variant is max mode deliberately yields no params of QiYan's own.
+    if (selection === undefined || selection.everyVariantMaxMode === true) {
+      if (selection?.everyVariantMaxMode !== true) noVariant.push(item.id);
+      continue;
+    }
+    if (selection.params.length === 0) noVariant.push(item.id);
+    for (const param of selection.params) if (!declared.has(param.id)) undeclared.push(`${item.id}:${param.id}`);
+  }
+
+  assert.deepEqual(multipleDefaults, [], "a model marking more than one variant as its default");
+  assert.deepEqual(noVariant, [], "a model with variants from which no default could be chosen");
+  // The guard that matters most: a parameter the model does not declare is one QiYan would be
+  // passing on nobody's authority.
+  assert.deepEqual(undeclared, [], "a chosen default carries a parameter the model does not declare");
 });

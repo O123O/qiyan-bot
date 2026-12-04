@@ -67,13 +67,18 @@ class FakeRun implements CursorRun {
 
 class FakeAgent implements CursorAgent {
   readonly sent: string[] = [];
+  // What each turn asked the model to be. The host resolves this from the catalogue, and until
+  // it was recorded here nothing in this repo could tell a turn that carried the owner's effort
+  // from one that carried nothing at all.
+  readonly selections: Array<Record<string, unknown> | undefined> = [];
   runs: FakeRun[] = [];
   summarizeRuns: FakeRun[] = [];
   // `agentId`, as the SDK spells it. Named `id` here once, which is how the host came to read
   // an undefined agent id from a real agent and never notice.
   constructor(readonly agentId: string) {}
-  async send(input: string | { text: string }): Promise<CursorRun> {
+  async send(input: string | { text: string }, options?: { model?: unknown }): Promise<CursorRun> {
     this.sent.push(typeof input === "string" ? input : input.text);
+    this.selections.push(options?.model as Record<string, unknown> | undefined);
     const run = new FakeRun();
     this.runs.push(run);
     return run;
@@ -494,4 +499,192 @@ test("a resumed session carries its model, so compaction works after a restart",
   // And the resumed session can actually be compacted.
   await cursor.compact("s-1");
   assert.equal(fake.agents[0]?.summarizeRuns.length, 1);
+});
+
+// What a turn actually CARRIES, as the agent receives it. Everything above asserts how a model
+// selection is computed; these assert the one thing the owner pays for -- what was sent. The
+// catalogue below is shaped like the live one: parameters with declared values, and variants
+// that name whole combinations, one of them `isDefault`.
+function catalogued(): ReturnType<typeof sdk> {
+  const fake = sdk();
+  (fake.sdk as { Cursor?: unknown }).Cursor = {
+    models: {
+      async list() {
+        return [{
+          id: "composer-2.5",
+          parameters: [
+            { id: "reasoning", values: [{ value: "low" }, { value: "high" }] },
+            { id: "context", values: [{ value: "272k" }, { value: "1m" }] },
+            { id: "fast", values: [{ value: "true" }, { value: "false" }] },
+          ],
+          variants: [
+            { params: [{ id: "reasoning", value: "low" }, { id: "context", value: "272k" }, { id: "fast", value: "false" }] },
+            { params: [{ id: "reasoning", value: "high" }, { id: "context", value: "272k" }, { id: "fast", value: "false" }] },
+            { params: [{ id: "reasoning", value: "high" }, { id: "context", value: "1m" }, { id: "fast", value: "false" }], isDefault: true, isMaxMode: true },
+          ],
+        }];
+      },
+    },
+  };
+  return fake;
+}
+
+test("a turn with no owner setting carries the provider's own ordinary variant, whole", async () => {
+  const fake = catalogued();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+
+  await cursor.send("s1", "turn-1", "hello");
+
+  // The declared default is `1m`, which is max mode. The ordinary variant beside it is what the
+  // turn carries -- so the worker runs on the tier it ran on before QiYan sent anything.
+  assert.deepEqual(fake.agents[0]!.selections[0], {
+    id: "composer-2.5",
+    params: [
+      { id: "reasoning", value: "high" },
+      { id: "context", value: "272k" },
+      { id: "fast", value: "false" },
+    ],
+  });
+});
+
+test("a turn carrying the owner's effort is still an ordinary variant, not max mode", async () => {
+  const fake = catalogued();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+
+  await cursor.send("s1", "turn-1", "hello", { effort: "low" });
+
+  assert.deepEqual(fake.agents[0]!.selections[0], {
+    id: "composer-2.5",
+    params: [
+      { id: "reasoning", value: "low" },
+      { id: "context", value: "272k" },
+      { id: "fast", value: "false" },
+    ],
+  });
+});
+
+test("an owner who asks for the max-mode window gets it, and nothing is added to it", async () => {
+  const fake = catalogued();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+
+  await cursor.send("s1", "turn-1", "hello", { contextLen: "1m" });
+
+  // Only a max-mode variant carries `1m`, so QiYan sends the owner's value alone rather than
+  // completing it from a variant it would not choose on their behalf.
+  assert.deepEqual(fake.agents[0]!.selections[0], {
+    id: "composer-2.5",
+    params: [{ id: "context", value: "1m" }],
+  });
+});
+
+test("the panel reports the same values that turn carried", async () => {
+  const fake = catalogued();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+
+  const [row] = await cursor.models();
+
+  assert.equal(row!.defaultEffort, "high");
+  assert.equal(row!.defaultContextLength, "272k");
+  assert.equal(row!.defaultContextDowngradedFrom, "1m");
+  assert.deepEqual(row!.defaultOtherParams, [{ id: "fast", value: "false" }]);
+});
+
+// A model where the ordinary variant nearest the provider's max-mode default differs on BOTH
+// dials. This is the shape that makes the panel's job hard: setting either dial moves the other,
+// so a report built from the no-setting pair alone names values no turn carried.
+function coupled(): ReturnType<typeof sdk> {
+  const fake = sdk();
+  (fake.sdk as { Cursor?: unknown }).Cursor = {
+    models: {
+      async list() {
+        return [{
+          id: "composer-2.5",
+          parameters: [
+            { id: "context", values: [{ value: "128k" }, { value: "272k" }, { value: "1m" }] },
+            { id: "reasoning", values: [{ value: "low" }, { value: "high" }] },
+          ],
+          variants: [
+            { displayName: "Composer 2.5", params: [{ id: "context", value: "1m" }, { id: "reasoning", value: "high" }], isDefault: true, isMaxMode: true },
+            { displayName: "Composer 2.5 272k", params: [{ id: "context", value: "272k" }, { id: "reasoning", value: "high" }] },
+            { displayName: "Composer 2.5 128k", params: [{ id: "context", value: "128k" }, { id: "reasoning", value: "low" }] },
+          ],
+        }];
+      },
+    },
+  };
+  return fake;
+}
+
+test("setting one dial moves the other, and the panel reports the pair that turn will carry", async () => {
+  const fake = coupled();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+
+  await cursor.send("s1", "turn-1", "hello", { effort: "low" });
+
+  // `low` lives only on the 128k variant, so that is the window the turn runs in -- not the
+  // 272k the no-setting default would have carried.
+  assert.deepEqual(fake.agents[0]!.selections[0], {
+    id: "composer-2.5",
+    params: [{ id: "context", value: "128k" }, { id: "reasoning", value: "low" }],
+  });
+
+  const [row] = await cursor.models();
+  // And the row says so, keyed by the value the owner set. Without this the panel would report
+  // 272k beside an effort of `low` -- a pair no turn ever carried.
+  assert.deepEqual(row!.defaultContextByEffort, { low: "128k", high: "272k" });
+  // `1m` is absent on purpose: only a max-mode variant carries it, so a turn that sets it sends
+  // no effort at all and Cursor picks. An entry here would be a level nobody asked for.
+  assert.deepEqual(row!.defaultEffortByContext, { "128k": "low", "272k": "high" });
+});
+
+// The downgrade is reported PER DIAL, by parameter id. Reading "the first difference" meant the
+// context field could be handed a reasoning level, and the panel printed it as a window size.
+test("a downgrade that moves both dials is reported on each, never crossed", async () => {
+  const fake = coupled();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+
+  const [row] = await cursor.models();
+
+  assert.equal(row!.defaultContextLength, "272k");
+  assert.equal(row!.defaultContextDowngradedFrom, "1m");
+  // The effort did not move here: both the default and the chosen variant carry `high`.
+  assert.equal(row!.defaultEffort, "high");
+  assert.equal(row!.defaultEffortDowngradedFrom, undefined);
+});
+
+test("when avoiding max mode moves the effort too, that dial says so itself", async () => {
+  const fake = sdk();
+  (fake.sdk as { Cursor?: unknown }).Cursor = {
+    models: {
+      async list() {
+        return [{
+          id: "composer-2.5",
+          parameters: [
+            { id: "context", values: [{ value: "272k" }, { value: "1m" }] },
+            { id: "reasoning", values: [{ value: "medium" }, { value: "high" }] },
+          ],
+          variants: [
+            // The provider lists `reasoning` first, which is what made "the first difference"
+            // report a reasoning level in the context field.
+            { displayName: "Composer 2.5", params: [{ id: "reasoning", value: "high" }, { id: "context", value: "1m" }], isDefault: true, isMaxMode: true },
+            { displayName: "Composer 2.5 272k", params: [{ id: "reasoning", value: "medium" }, { id: "context", value: "272k" }] },
+          ],
+        }];
+      },
+    },
+  };
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+
+  const [row] = await cursor.models();
+
+  assert.equal(row!.defaultContextLength, "272k");
+  assert.equal(row!.defaultContextDowngradedFrom, "1m");
+  // QiYan lowering the owner's reasoning level to stay off the dearer tier is a real trade. It
+  // is reported on the effort dial, with the level it was traded away from.
+  assert.equal(row!.defaultEffort, "medium");
+  assert.equal(row!.defaultEffortDowngradedFrom, "high");
 });

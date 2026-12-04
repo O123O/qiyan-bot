@@ -15,7 +15,7 @@ import { NativeSessionState } from "./native-session-state.ts";
 import { repairActiveTurnIdentity } from "./native-session-probe.ts";
 import { createHistoryScanBudget } from "../app-server/thread-history.ts";
 import { waitForCompactionEvidence } from "./compaction.ts";
-import { declaredEffortValues, isCanonicalEffort, resolveEffort } from "../cursor-host/effort.ts";
+import { declaredEffortValues, isCanonicalEffort, resolveEffort, resolveStoredEffort } from "../cursor-host/effort.ts";
 
 interface OptionContext {
   readonly available: any[];
@@ -725,6 +725,11 @@ export class SessionService {
       return { name, settable: false, values: [], requested: this.recordedOption(pending, name), applied: null,
         note: "the session's model is not known yet, so its options cannot be read" };
     }
+    // Parameters beyond the two dials the panel shows, which a send now carries because the
+    // selection is one whole declared variant. Disclosed rather than sent silently.
+    const otherParams: ReadonlyArray<{ id: string; value: string }> = Array.isArray(row.defaultOtherParams)
+      ? row.defaultOtherParams
+      : [];
     if (name === "effort") {
       // Declared values ONLY. Cursor rows carry both vocabularies -- the model's own parameter
       // and QiYan's ladder in `supportedReasoningEfforts` -- and reporting the ladder here would
@@ -732,35 +737,138 @@ export class SessionService {
       const declared = row.effortParameter
         ? declaredEffortValues(row.effortParameter.values)
         : declaredEffortValues(row.supportedReasoningEfforts);
+      // `applied` falls back to the model's own default, which is a real answer and not a
+      // guess: the host sends that value on every turn the owner has set nothing on, and it
+      // reads it from the provider's catalogue rather than from anything written into QiYan.
+      // "Not set" was true of the owner's choice and told nobody what the worker was running.
+      //
+      // Which default, though, depends on the OTHER dial: a turn carries one whole declared
+      // variant, so an owner who set only the context length moved the effort too. The row
+      // carries that pairing, and reporting the no-setting default beside their context would
+      // name a level no turn ran at.
+      const pairedEffort = this.pairedDefault(row.defaultEffortByContext, this.recordedOption(pending, "context_len"));
+      const defaultEffort = pairedEffort.unpaired
+        ? null
+        : pairedEffort.paired ?? (typeof row.defaultEffort === "string" ? row.defaultEffort : null);
+      // `pending.effort` before the default: for Cursor nothing ever populates `observed.effort`,
+      // and the owner's own stored level IS what every send carries. Reporting the model default
+      // over it would print a level the worker is not running, which is worse than the "not set"
+      // this change replaced.
+      const appliedEffort = observed.effort ?? pending.effort ?? defaultEffort;
+      const effortNotes = [
+        ...(declared.length === 0 ? [`${row.id ?? row.model} has no reasoning effort to set`] : []),
+        ...(observed.effort || pending.effort || defaultEffort === null || declared.length === 0
+          ? []
+          // The whole truth when a downgrade moved this dial: `defaultEffort` is then NOT the
+          // model's own default but the level on the ordinary variant QiYan substituted, and
+          // QiYan choosing the owner's reasoning level to avoid a billing tier is a trade worth
+          // naming rather than one to report as the provider's own choice.
+          : typeof row.defaultEffortDowngradedFrom === "string"
+            ? [`this model's own default runs at ${row.defaultEffortDowngradedFrom}, which is max mode;`
+              + ` QiYan sends ${defaultEffort} instead, the level on the ordinary variant beside it`]
+            : [`${defaultEffort} is this model's own default, which is what QiYan sends`]),
+        ...(row.defaultsAllMaxMode !== true || pending.effort || observed.effort
+          ? []
+          : ["every setting this model declares is max mode, so QiYan sends none of its own"
+            + " and Cursor picks; choosing one here is a higher billing rate"]),
+        ...(!pairedEffort.unpaired || pending.effort || observed.effort
+          ? []
+          : [`only a max-mode variant carries the context length you chose, so QiYan sends no`
+            + ` reasoning level with it and Cursor picks`]),
+        // The no-setting answer, and said as one. These come from the zero-setting selection, and
+        // an owner's own choice can land on a variant carrying different values for them -- so
+        // with a dial set this sentence would name parameters the turn did not carry, which is
+        // the failure the pair maps exist to prevent on the dials that have them.
+        ...(otherParams.length === 0 || pending.effort || observed.effort || this.recordedOption(pending, "context_len")
+          ? []
+          : [`with nothing set, QiYan also sends this model's own ${otherParams.map((param: { id: string; value: string }) =>
+            `${param.id}=${param.value}`).join(", ")}, the provider's values for the variant it chose`]),
+      ];
       return {
         name, settable: declared.length > 0, values: declared,
-        requested: pending.effort ?? null, applied: observed.effort ?? null,
-        ...(declared.length === 0 ? { note: `${row.id ?? row.model} has no reasoning effort to set` } : {}),
+        requested: pending.effort ?? null, applied: appliedEffort,
+        ...(effortNotes.length === 0 ? {} : { note: effortNotes.join(". ") }),
       };
     }
     if (name === "context_len") {
       const declared = row.contextLengths ?? [];
       // Which of those values is a PRICING change. Cursor's own resolver turns max mode on when
-      // the chosen params match only max-mode variants, so `1m` is not a bigger window with the
-      // same bill -- and listing it beside `272k` with nothing to tell them apart is what made
-      // it look like one.
+      // the chosen params match only max-mode variants, so the larger window is not the same
+      // bill -- and listing the two beside each other with nothing to tell them apart is what
+      // made it look like one.
       const maxMode: string[] = (row.maxModeContextLengths ?? []).filter((value: string) => declared.includes(value));
+      // The model's own default, read from the provider's catalogue and sent on every turn the
+      // owner has set nothing on -- so this is the value in effect, not a fabricated one.
+      // Paired with the owner's effort when they set one, for the same reason the effort dial is
+      // paired with their context: one whole variant goes out, so setting either moves the other.
+      const pairedContext = this.pairedDefault(row.defaultContextByEffort, this.storedEffortValue(row, pending));
+      const fallback = pairedContext.unpaired
+        ? null
+        : pairedContext.paired ?? (typeof row.defaultContextLength === "string" ? row.defaultContextLength : null);
+      // Where that catalogue default is a max-mode variant, the host asks for the ordinary tier
+      // the provider declares beside it. The owner is told, because the alternative is QiYan
+      // quietly choosing a pricing tier on their behalf either way.
+      const downgraded = typeof row.defaultContextDowngradedFrom === "string"
+        ? row.defaultContextDowngradedFrom
+        : undefined;
+      const notes = [
+        ...(maxMode.length === 0
+          ? []
+          : [`${maxMode.join(", ")} ${maxMode.length === 1 ? "switches" : "switch"} this model`
+            + " into max mode, which is billed at a higher rate"]),
+        // Only when the owner has set nothing on this dial. With a value of their own, QiYan
+        // sends THAT -- and a sentence saying it sends the ordinary tier instead contradicts
+        // `applied` in the same object.
+        ...(downgraded === undefined || this.recordedOption(pending, name)
+          ? []
+          : [`this model's own default is ${downgraded}, which is max mode; QiYan sends ${fallback}`
+            + " instead, the ordinary tier the provider declares beside it"]),
+        ...(row.defaultsAllMaxMode !== true || this.recordedOption(pending, name)
+          ? []
+          : ["every context length this model declares is max mode, so QiYan sends none of its"
+            + " own and leaves the choice to Cursor rather than buying the dearer tier"]),
+        ...(!pairedContext.unpaired || this.recordedOption(pending, name)
+          ? []
+          : ["only a max-mode variant carries the reasoning level you chose, so QiYan sends no"
+            + " context length with it and Cursor picks"]),
+        ...(declared.length === 0 ? [`${row.id ?? row.model} has no context length to set`] : []),
+      ];
       return {
         name, settable: declared.length > 0, values: [...declared],
-        ...(maxMode.length === 0 ? {} : {
-          maxModeValues: maxMode,
-          note: `${maxMode.join(", ")} ${maxMode.length === 1 ? "switches" : "switch"} this model`
-            + " into max mode, which is billed at a higher rate",
-        }),
+        ...(maxMode.length === 0 ? {} : { maxModeValues: maxMode }),
         requested: this.recordedOption(pending, name),
-        // Cursor applies its default server-side and reports nothing back, so there is no
-        // observation to echo: what QiYan sent is all it knows, and before a turn it has sent
-        // nothing. A fabricated "default" here would assert a value nobody can see.
-        applied: null,
-        ...(declared.length === 0 ? { note: `${row.id ?? row.model} has no context length to set` } : {}),
+        applied: this.recordedOption(pending, name) ?? fallback,
+        ...(notes.length === 0 ? {} : { note: notes.join(". ") }),
       };
     }
     return { name, settable: false, values: [], requested: null, applied: null, note: `unknown option ${name}` };
+  }
+
+  // The value the OTHER dial takes when the owner has set this one, as the provider's catalogue
+  // pairs them. Three answers, not two: no pairing to consult (the no-setting default stands),
+  // a paired value, and `unpaired` -- the model pairs these dials but names nothing for the
+  // value the owner chose, because only a max-mode variant carries it. In that last case QiYan
+  // sends nothing on this dial and the provider picks, so reporting ANY value would be a
+  // fabrication; the caller reports none and says why.
+  private pairedDefault(pairs: unknown, set: string | null | undefined):
+  { paired: string | null; unpaired: boolean } {
+    if (set === null || set === undefined || pairs === null || typeof pairs !== "object") {
+      return { paired: null, unpaired: false };
+    }
+    const paired = (pairs as Record<string, unknown>)[set];
+    return typeof paired === "string" ? { paired, unpaired: false } : { paired: null, unpaired: true };
+  }
+
+  // The owner's stored effort in the MODEL'S own vocabulary, or null when it cannot be read in
+  // it. A row can hold a level this model does not declare -- the owner set it on another model
+  // and switched -- and `healStoredEffort` deliberately leaves such a row alone, so it lives for
+  // the session. The send path refuses it by name when the turn comes; a projection that threw
+  // on it would take down this session's whole option panel AND every session after it in
+  // `refreshEndpointOptions`, which is a far larger failure than one unpaired dial.
+  private storedEffortValue(row: any, pending: PendingSessionSettings): string | undefined {
+    if (pending.effort === undefined || row.effortParameter === undefined) return undefined;
+    try { return resolveStoredEffort(row.effortParameter, pending.effort); }
+    catch { return undefined; }
   }
 
   private recordedOption(pending: PendingSessionSettings, name: string): string | null {

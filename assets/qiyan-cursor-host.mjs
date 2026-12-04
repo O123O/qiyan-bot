@@ -120,6 +120,59 @@ function maxModeContextValues(parameters, variants) {
     return matching.length > 0 && matching.every((variant) => variant.isMaxMode === true);
   });
 }
+function resolveSelection(parameters, variants, wanted = []) {
+  const known = declaredParameterIds(parameters);
+  const asked = wanted.filter((param) => known.has(param.id));
+  const rows = Array.isArray(variants) ? variants.flatMap((variant) => {
+    const params = variantParams(variant, known);
+    return params === void 0 ? [] : [{ params, isDefault: variant.isDefault === true, isMaxMode: variant.isMaxMode === true }];
+  }) : [];
+  const ownOnly = asked.length === 0 ? void 0 : { params: asked, declared: false, maxMode: isMaxModeFor(asked, rows) };
+  if (rows.length === 0) return ownOnly;
+  const matching = rows.filter((variant) => asked.every((param) => variant.params.some((other) => other.id === param.id && other.value === param.value)));
+  if (matching.length === 0) return ownOnly;
+  const ordinary = matching.filter((variant) => !variant.isMaxMode);
+  if (ordinary.length === 0) {
+    return {
+      ...ownOnly ?? { params: [], declared: false, maxMode: false },
+      ...asked.length === 0 ? { everyVariantMaxMode: true } : { noOrdinaryVariantForChoice: true }
+    };
+  }
+  const declaredDefault = rows.find((variant) => variant.isDefault);
+  const chosen = ordinary.find((variant) => variant.isDefault) ?? [...ordinary].sort((left, right) => distance(left.params, declaredDefault) - distance(right.params, declaredDefault))[0];
+  const moved = declaredDefault !== void 0 && declaredDefault.isMaxMode ? differing(chosen.params, declaredDefault.params) : [];
+  return {
+    params: chosen.params,
+    declared: true,
+    maxMode: false,
+    ...moved.length === 0 ? {} : { downgraded: moved }
+  };
+}
+function defaultSelection(parameters, variants) {
+  return resolveSelection(parameters, variants);
+}
+function isMaxModeFor(params, rows) {
+  if (params.length === 0) return false;
+  const matching = rows.filter((variant) => params.every((param) => variant.params.some((other) => other.id === param.id && other.value === param.value)));
+  return matching.length > 0 && matching.every((variant) => variant.isMaxMode);
+}
+function differing(params, against) {
+  return params.flatMap((param) => {
+    const was = against.find((other) => other.id === param.id)?.value;
+    return was === void 0 || was === param.value ? [] : [{ id: param.id, from: was, to: param.value }];
+  });
+}
+function distance(params, against) {
+  return against === void 0 ? 0 : differing(params, against.params).length;
+}
+function variantParams(variant, known) {
+  if (!Array.isArray(variant.params)) return void 0;
+  return variant.params.flatMap((param) => typeof param?.id === "string" && typeof param.value === "string" && known.has(param.id) ? [{ id: param.id, value: param.value }] : []);
+}
+function declaredParameterIds(parameters) {
+  if (!Array.isArray(parameters)) return /* @__PURE__ */ new Set();
+  return new Set(parameters.flatMap((parameter) => typeof parameter?.id === "string" ? [parameter.id] : []));
+}
 
 // src/cursor-host/history.ts
 import { basename, dirname, join } from "node:path";
@@ -654,7 +707,7 @@ function terminalStatus(value) {
 }
 
 // src/cursor-host/host.ts
-var LocalCursorHost = class {
+var LocalCursorHost = class _LocalCursorHost {
   constructor(sdk, options) {
     this.sdk = sdk;
     this.options = options;
@@ -747,9 +800,50 @@ var LocalCursorHost = class {
         supportedReasoningEfforts: parameter === void 0 ? [] : CANONICAL_EFFORTS.map((reasoningEffort) => ({ reasoningEffort })),
         ...parameter === void 0 ? {} : { effortParameter: parameter },
         ...contextParameter(item.parameters) === void 0 ? {} : { contextLengths: contextParameter(item.parameters).values },
-        ...maxModeContextValues(item.parameters, item.variants).length === 0 ? {} : { maxModeContextLengths: maxModeContextValues(item.parameters, item.variants) }
+        ...maxModeContextValues(item.parameters, item.variants).length === 0 ? {} : { maxModeContextLengths: maxModeContextValues(item.parameters, item.variants) },
+        ..._LocalCursorHost.defaults(item)
       };
     });
+  }
+  // The same selection a send would carry, split into the two dials the panel shows. Built from
+  // `resolveSelection` on the same catalogue entry the send resolves against, so a report and a
+  // send agree for as long as both call it with the same owner settings -- which is why the
+  // per-value maps below exist: the panel has no catalogue of its own to resolve against.
+  static defaults(item) {
+    const effort = effortParameter(item.parameters);
+    const context = contextParameter(item.parameters);
+    const selection = defaultSelection(item.parameters, item.variants);
+    if (selection === void 0) return {};
+    const valueOf = (chosen, id) => id === void 0 ? void 0 : chosen?.params.find((param) => param.id === id)?.value;
+    const chosenEffort = valueOf(selection, effort?.id);
+    const chosenContext = valueOf(selection, context?.id);
+    const movedOn = (id) => id === void 0 ? void 0 : selection.downgraded?.find((entry) => entry.id === id)?.from;
+    const others = selection.params.filter((param) => param.id !== effort?.id && param.id !== context?.id);
+    const pairs = (set, read) => {
+      if (set === void 0 || read === void 0) return void 0;
+      const map = {};
+      for (const value of set.values) {
+        const resolved = resolveSelection(item.parameters, item.variants, [{ id: set.id, value }]);
+        const paired = valueOf(resolved, read);
+        if (paired !== void 0) map[value] = paired;
+      }
+      return Object.keys(map).length === 0 ? void 0 : map;
+    };
+    const contextByEffort = pairs(effort, context?.id);
+    const effortByContext = pairs(context, effort?.id);
+    return {
+      ...chosenEffort === void 0 ? {} : { defaultEffort: chosenEffort },
+      ...chosenContext === void 0 ? {} : { defaultContextLength: chosenContext },
+      ...movedOn(context?.id) === void 0 ? {} : { defaultContextDowngradedFrom: movedOn(context?.id) },
+      // The effort moves too when the nearest ordinary variant carries a different one. QiYan
+      // choosing the owner's effort level is a real trade -- cost over reasoning -- and the only
+      // honest thing to do with it is say so, rather than report the substitute as the default.
+      ...movedOn(effort?.id) === void 0 ? {} : { defaultEffortDowngradedFrom: movedOn(effort?.id) },
+      ...selection.everyVariantMaxMode === void 0 ? {} : { defaultsAllMaxMode: true },
+      ...others.length === 0 ? {} : { defaultOtherParams: others.map((param) => ({ ...param })) },
+      ...contextByEffort === void 0 ? {} : { defaultContextByEffort: contextByEffort },
+      ...effortByContext === void 0 ? {} : { defaultEffortByContext: effortByContext }
+    };
   }
   // The catalogue, fetched once per host. It names which parameter carries effort on each model
   // and what that model's levels are, so a send can resolve the owner's level without a round
@@ -785,17 +879,22 @@ var LocalCursorHost = class {
   // background, so this becomes removable on EVIDENCE -- no stale rows left -- rather than on a
   // calendar.
   async selection(model, effort, sessionModel, contextLen) {
-    if (model === void 0 && effort === void 0 && contextLen === void 0) return void 0;
     const id = model ?? sessionModel;
-    if (effort === void 0 && contextLen === void 0) return { id };
-    const entry = (await this.catalogue()).find((candidate) => candidate.id === id);
-    const params = [];
+    let entry;
+    try {
+      entry = (await this.catalogue()).find((candidate) => candidate.id === id);
+    } catch (error) {
+      if (!(error instanceof AppError) || error.code !== "UNSUPPORTED_CAPABILITY") throw error;
+      if (effort !== void 0 || contextLen !== void 0) throw error;
+      return model === void 0 ? void 0 : { id };
+    }
+    const wanted = [];
     if (effort !== void 0) {
       const parameter = entry === void 0 ? void 0 : effortParameter(entry.parameters);
       if (parameter === void 0) {
         throw new AppError("UNSUPPORTED_CAPABILITY", `${id} has no reasoning effort to set`);
       }
-      params.push({ id: parameter.id, value: resolveStoredEffort(parameter, effort) });
+      wanted.push({ id: parameter.id, value: resolveStoredEffort(parameter, effort) });
     }
     if (contextLen !== void 0) {
       const parameter = entry === void 0 ? void 0 : contextParameter(entry.parameters);
@@ -808,8 +907,11 @@ var LocalCursorHost = class {
           `unknown context length ${contextLen}; ${id} offers ${parameter.values.join(", ")}`
         );
       }
-      params.push({ id: parameter.id, value: contextLen });
+      wanted.push({ id: parameter.id, value: contextLen });
     }
+    const choice = entry === void 0 ? void 0 : resolveSelection(entry.parameters, entry.variants, wanted);
+    const params = choice?.params ?? wanted;
+    if (model === void 0 && params.length === 0) return void 0;
     return { id, params };
   }
   // The agents the SDK's own local store holds for a workspace. This answers "what Cursor
