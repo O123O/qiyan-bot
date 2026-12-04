@@ -482,3 +482,50 @@ test("an exact answer wins over an earlier prefix of it", async () => {
   );
   assert.equal(history[0]!.items.find((item) => item.type === "userMessage")?.text, "the whole one");
 });
+
+test("a settled steer and the turn it interrupted do not trade messages", async () => {
+  // The inversion belongs to STEERING, not to being in progress: Cursor files the steer's run
+  // with a lower turn number than the run it interrupted, and that stays true after the steer
+  // settles. A steer that ends without a matched answer -- stopped, errored, or finished with
+  // no output -- is settled, unanswered and inverted, and pairing by position gave each turn
+  // the OTHER turn's message. Both texts are real things the owner sent, so the panel would
+  // have shown them nothing to notice.
+  //
+  // The steer names its own prompt in its event stream. Claiming it on that evidence takes the
+  // inverted pair off both lists and leaves the interrupted turn alone with its own message.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>sleep 25 then say SLEPT</user_query>"),
+    said("user", "<user_query>stop waiting, say REDIRECTED</user_query>"),
+  ]));
+
+  const history = await readAgentHistory(store([
+    { runId: "run-steer", turnNumber: 2, status: "cancelled", result: "" },
+    { runId: "run-interrupted", turnNumber: 3, status: "cancelled", result: "" },
+  ], {
+    "run-steer": [sdkMessage({
+      type: "user",
+      message: { role: "user", content: [{ type: "text", text: "stop waiting, say REDIRECTED" }] },
+    })],
+  }), "agent-1", { transcript });
+
+  assert.equal(history[0]!.items.find((item) => item.type === "userMessage")?.text, "stop waiting, say REDIRECTED");
+  assert.equal(history[1]!.items.find((item) => item.type === "userMessage")?.text, "sleep 25 then say SLEPT");
+});
+
+test("without that evidence the same pair is declined rather than guessed at", async () => {
+  // One real store of the fifteen has a steer whose exchange is not in the transcript at all.
+  // With nothing to claim the pair on, two candidates face two candidates and order is the half
+  // a count cannot check -- so neither is written.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>sleep 25 then say SLEPT</user_query>"),
+    said("user", "<user_query>stop waiting, say REDIRECTED</user_query>"),
+  ]));
+
+  const history = await readAgentHistory(store([
+    { runId: "run-steer", turnNumber: 2, status: "cancelled", result: "" },
+    { runId: "run-interrupted", turnNumber: 3, status: "cancelled", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[0]!.items.length, 0);
+  assert.equal(history[1]!.items.length, 0);
+});

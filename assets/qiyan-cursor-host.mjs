@@ -192,11 +192,20 @@ function cursorTranscriptPath(input) {
   const slug = input.workspaceRef.replace(/[^a-zA-Z0-9]/gu, "-").replace(/-+/gu, "-").replace(/^-+|-+$/gu, "");
   return join(homedir(), ".cursor", "projects", slug, file);
 }
-function matchRequests(runs, exchanges) {
+function matchRequests(runs, exchanges, ownRequest) {
   const requests = /* @__PURE__ */ new Map();
   const claimed = /* @__PURE__ */ new Set();
+  for (const run of runs) {
+    const own = ownRequest(run.runId).trim();
+    if (own.length === 0) continue;
+    const index = exchanges.findIndex((exchange, at) => !claimed.has(at) && exchange.request === own);
+    if (index === -1) continue;
+    claimed.add(index);
+    requests.set(run.runId, own);
+  }
   let next = 0;
   for (const run of runs) {
+    if (requests.has(run.runId)) continue;
     const target = String(run.result ?? "").trim();
     if (target.length === 0) continue;
     const exact = findExchange(exchanges, next, (answer) => answer === target);
@@ -214,10 +223,8 @@ function matchRequests(runs, exchanges) {
   const abandoned = exchanges.map((exchange, index) => ({ exchange, index })).filter(({ exchange, index }) => exchange.answer.length === 0 && exchange.request.length > 0 && !claimed.has(index));
   const unanswered = runs.filter((run) => !requests.has(run.runId) && String(run.result ?? "").trim().length === 0);
   const settled = unanswered.every((run) => turnStatus(run.status) !== "inProgress");
-  if (settled && unanswered.length === abandoned.length) {
-    unanswered.forEach((run, index) => {
-      requests.set(run.runId, abandoned[index]?.exchange.request ?? "");
-    });
+  if (settled && unanswered.length === 1 && abandoned.length === 1) {
+    requests.set(unanswered[0].runId, abandoned[0].exchange.request);
   }
   return requests;
 }
@@ -277,12 +284,20 @@ async function readAgentHistory(store, agentId, options = {}) {
   }
   const ordered = [...runs].sort((left, right) => left.turnNumber - right.turnNumber);
   const turns = [];
-  const requests = matchRequests(ordered, options.transcript ?? []);
+  const streams = /* @__PURE__ */ new Map();
   for (const run of ordered) {
-    const events = (await store.runEvents.list({
+    streams.set(run.runId, (await store.runEvents.list({
       runId: run.runId,
       ...options.eventLimit === void 0 ? {} : { limit: options.eventLimit }
-    })).items;
+    })).items);
+  }
+  const requests = matchRequests(
+    ordered,
+    options.transcript ?? [],
+    (runId) => requestText(streams.get(runId) ?? [])
+  );
+  for (const run of ordered) {
+    const events = streams.get(run.runId) ?? [];
     const request = requestText(events) || requests.get(run.runId) || "";
     const items = [];
     if (request.length > 0) {

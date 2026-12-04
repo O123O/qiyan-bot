@@ -224,11 +224,30 @@ export function cursorTranscriptPath(input: {
 function matchRequests(
   runs: readonly RunDocument[],
   exchanges: readonly CursorTranscriptExchange[],
+  ownRequest: (runId: string) => string,
 ): Map<string, string> {
   const requests = new Map<string, string>();
   const claimed = new Set<number>();
+  // Pass 0: a run that carries the owner's words in its OWN event stream identifies its
+  // exchange by them. This is the steer, and it is the whole reason the lists below can be out
+  // of order -- Cursor files a steer's run with a lower turn number than the run it interrupted.
+  // Claiming it here on evidence takes the inverted pair off BOTH lists, which leaves the turn
+  // it interrupted alone with its own prompt instead of trading messages with it.
+  //
+  // Measured: the steer's user event text is exactly the exchange's unwrapped request in 14 of
+  // the 15 real stores on this machine that have one, and in the 15th the exchange is not in
+  // the transcript at all, so nothing matches and nothing is claimed.
+  for (const run of runs) {
+    const own = ownRequest(run.runId).trim();
+    if (own.length === 0) continue;
+    const index = exchanges.findIndex((exchange, at) => !claimed.has(at) && exchange.request === own);
+    if (index === -1) continue;
+    claimed.add(index);
+    requests.set(run.runId, own);
+  }
   let next = 0;
   for (const run of runs) {
+    if (requests.has(run.runId)) continue;
     const target = String(run.result ?? "").trim();
     if (target.length === 0) continue;
     // Exact first, across the whole remaining list, and only then a prefix. The loop used to
@@ -273,23 +292,26 @@ function matchRequests(
   // run shifts every later pairing by one, captioning each abandoned turn with the next owner's
   // message.
   //
-  // ORDER: while a steer is running, the steered turn and the steer are BOTH unanswered and
-  // both prompts are unanswered exchanges, so the counts agree while the lists are inverted.
-  // Cursor records the steer's run with a lower turn number than the run it interrupted, and
-  // with an earlier clock too -- measured on a real steered store, the steer's run started at
-  // ...147571 and the run it interrupted at ...149483 -- so sorting by time does not recover
-  // the truth either. The interrupted turn would be captioned with the live steer message,
-  // which the stream is showing at that same moment under the turn that really has it.
+  // ORDER: a steer and the turn it interrupted can both be unanswered, and then the counts
+  // agree while the lists are inverted -- Cursor records the steer's run with a LOWER turn
+  // number than the run it interrupted, and with an earlier clock too (measured on a real
+  // steered store: the steer's run started at ...147571 and the run it interrupted at
+  // ...149483), so sorting by time does not recover the truth either. Each turn would be
+  // captioned with the other turn's message, and both texts are real things the owner sent, so
+  // there is nothing in the panel to tell them it happened.
   //
-  // So a run still in progress refuses the whole pass. The cost is a gap on an interrupted turn
-  // for as long as the steer runs; once it settles, its own answer identifies it in pass 1 and
-  // the turn it interrupted is the only candidate left here. A gap that heals is one the owner
-  // can see; a caption they cannot check is not.
+  // Pass 0 takes that pair off both lists wherever the steer's own event stream names it. What
+  // is left is guarded twice: nothing in progress, and one candidate on each side.
+  //
+  // And ONE candidate on each side. Order is the half a count cannot check, and with a single
+  // candidate each an inversion is impossible by construction. A steer is already off both
+  // lists by then -- pass 0 claimed it on evidence -- so what reaches here is a conversation
+  // with exactly one unanswered turn and exactly one unanswered prompt, which is every case in
+  // the real stores on this machine. More than one of either is the arrangement with no
+  // evidence behind it, and it is declined.
   const settled = unanswered.every((run) => turnStatus(run.status) !== "inProgress");
-  if (settled && unanswered.length === abandoned.length) {
-    unanswered.forEach((run, index) => {
-      requests.set(run.runId, abandoned[index]?.exchange.request ?? "");
-    });
+  if (settled && unanswered.length === 1 && abandoned.length === 1) {
+    requests.set(unanswered[0]!.runId, abandoned[0]!.exchange.request);
   }
   return requests;
 }
@@ -393,12 +415,21 @@ export async function readAgentHistory(
   }
   const ordered = [...runs].sort((left, right) => left.turnNumber - right.turnNumber);
   const turns: CursorHistoryTurn[] = [];
-  const requests = matchRequests(ordered, options.transcript ?? []);
+  // Every run's events are read BEFORE the turns are built, because the pairing needs them: a
+  // steered run names its own prompt in its event stream, and that is the evidence that keeps
+  // the steer and the turn it interrupted from trading messages. Same reads, ordered so the
+  // matcher can see them.
+  const streams = new Map<string, ReadonlyArray<{ payload: unknown }>>();
   for (const run of ordered) {
-    const events = (await store.runEvents.list({
+    streams.set(run.runId, (await store.runEvents.list({
       runId: run.runId,
       ...(options.eventLimit === undefined ? {} : { limit: options.eventLimit }),
-    })).items;
+    })).items);
+  }
+  const requests = matchRequests(ordered, options.transcript ?? [],
+    (runId) => requestText(streams.get(runId) ?? []));
+  for (const run of ordered) {
+    const events = streams.get(run.runId) ?? [];
     // The event stream FIRST, and Cursor's transcript when it has nothing.
     //
     // Measured against a real worker: the stored stream carries no user message whatsoever --
