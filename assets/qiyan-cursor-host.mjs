@@ -270,6 +270,16 @@ function answerTexts(result, events) {
   }
   return text.length > 0 ? [text] : [];
 }
+function isSummaryRun(events) {
+  for (const event of events) {
+    const payload = event.payload;
+    if (typeof payload !== "object" || payload === null) continue;
+    const message = payload.message;
+    if (typeof message !== "object" || message === null) continue;
+    if (message.type === "summary") return true;
+  }
+  return false;
+}
 function epochMs(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : void 0;
 }
@@ -290,17 +300,35 @@ async function readAgentHistory(store, agentId, options = {}) {
       runId: run.runId,
       ...options.eventLimit === void 0 ? {} : { limit: options.eventLimit }
     })).items;
-    read.set(run.runId, { request: requestText(events), answers: answerTexts(run.result, events) });
+    const summary = isSummaryRun(events);
+    read.set(run.runId, {
+      request: summary ? "" : requestText(events),
+      answers: summary ? [] : answerTexts(run.result, events),
+      summary
+    });
   }
   const requests = matchRequests(
-    ordered,
+    ordered.filter((run) => !read.get(run.runId)?.summary),
     options.transcript ?? [],
     (runId) => read.get(runId)?.request ?? ""
   );
   for (const run of ordered) {
     const own = read.get(run.runId);
-    const request = (own?.request ?? "") || requests.get(run.runId) || "";
     const items = [];
+    if (own?.summary) {
+      items.push({ type: "contextCompaction", id: `${run.runId}:compaction`, text: "", phase: "completed" });
+      const summaryStartedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
+      const summaryCompletedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? summaryStartedAt;
+      turns.push({
+        id: run.runId,
+        status: turnStatus(run.status),
+        items,
+        ...summaryStartedAt === void 0 ? {} : { startedAt: summaryStartedAt },
+        ...summaryCompletedAt === void 0 ? {} : { completedAt: summaryCompletedAt }
+      });
+      continue;
+    }
+    const request = (own?.request ?? "") || requests.get(run.runId) || "";
     if (request.length > 0) {
       items.push({
         type: "userMessage",
@@ -377,7 +405,12 @@ var CursorSession = class {
       model: { id: this.options.model },
       local,
       ...mcp
-    }) : await this.sdk.Agent.resume(this.options.agentId, { apiKey: this.options.apiKey, local, ...mcp });
+    }) : await this.sdk.Agent.resume(this.options.agentId, {
+      apiKey: this.options.apiKey,
+      model: { id: this.options.model },
+      local,
+      ...mcp
+    });
     this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { agentId: this.agent.agentId, cwd: this.options.cwd, model: this.options.model } });
     return this.status();
   }

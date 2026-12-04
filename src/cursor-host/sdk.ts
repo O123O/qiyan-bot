@@ -122,8 +122,12 @@ export interface CursorAgentFactory {
   // `local` is accepted here too, because the SDK does not persist these options with the agent:
   // "Not persisted. Pass it again on `Agent.resume`" (options.d.ts:296). A resume that omits them
   // reopens the conversation with different ambient context than the one that created it.
+  // `model` is NOT persisted either, and a local agent resumed without one can still run a turn
+  // (`send` carries its own) while every call that has no model of its own -- `summarize()`
+  // among them -- throws "Local SDK agents require an explicit `model`".
   resume(agentId: string, options?: {
     apiKey: string;
+    model?: { id: string };
     local?: CursorLocalAgentOptions;
     mcpServers?: Record<string, unknown>;
   }): Promise<CursorAgent>;

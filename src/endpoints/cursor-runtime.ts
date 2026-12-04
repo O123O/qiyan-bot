@@ -596,7 +596,12 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // compaction is waiting for an item it can point at as evidence the command took effect.
       const state = this.threads.get(threadId);
       const turnId = state?.running[0] ?? state?.lastTurnId;
-      if (!turnId) return;
+      if (!state || !turnId) return;
+      // Compaction writes a run of its own into Cursor's store, so the stored conversation is
+      // not what the last read returned. Bumped here because the tool that asked for compaction
+      // reads history straight afterwards looking for its evidence, and a cache hit would serve
+      // it the transcript from before the boundary -- which has no boundary in it.
+      state.generation += 1;
       this.emitter.emit("notification", "item/completed", {
         threadId, turnId, item: { type: "contextCompaction", id: `${turnId}:compaction:${event.at}` },
       });

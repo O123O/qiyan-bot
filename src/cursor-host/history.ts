@@ -385,6 +385,30 @@ function answerTexts(result: string | null | undefined, events: ReadonlyArray<{ 
   return text.length > 0 ? [text] : [];
 }
 
+// Whether this run is a compaction rather than a turn of the conversation.
+//
+// `summarize()` runs as a RUN LIKE ANY OTHER: measured against a real local agent, it is written
+// to the store with its own `runId` and the next `turnNumber`, and its `result` is the summary
+// text (2698 characters on the run measured). So a reader that did not tell the two apart served
+// the compaction as an ordinary turn whose answer was the summary -- the owner's panel showed a
+// wall of text nobody had asked for, and the tool waiting for a compaction boundary never saw
+// one, because an `agentMessage` is not the evidence it looks for.
+//
+// The discriminator is the stream: a summarize run's messages are `request, status, summary,
+// summary, status` and carry NO `assistant` message, where every conversational run carries one.
+// `SDKSummaryMessage` is its own message type in the SDK, which is why this is a type check and
+// not a guess from the shape of the result.
+function isSummaryRun(events: ReadonlyArray<{ payload: unknown }>): boolean {
+  for (const event of events) {
+    const payload = event.payload;
+    if (typeof payload !== "object" || payload === null) continue;
+    const message = (payload as { message?: unknown }).message;
+    if (typeof message !== "object" || message === null) continue;
+    if ((message as { type?: unknown }).type === "summary") return true;
+  }
+  return false;
+}
+
 // A finite, positive epoch value, or nothing. A zero or a null is "the store did not say",
 // which must stay absent: the reader downstream treats 0 as "sorts before everything".
 function epochMs(value: number | null | undefined): number | undefined {
@@ -424,16 +448,24 @@ export async function readAgentHistory(
   // a long worker's reload cost memory in proportion to its whole history; these two strings
   // are what the turns are built from either way. Same reads as before, ordered so the matcher
   // can see them.
-  const read = new Map<string, { request: string; answers: string[] }>();
+  const read = new Map<string, { request: string; answers: string[]; summary: boolean }>();
   for (const run of ordered) {
     const events = (await store.runEvents.list({
       runId: run.runId,
       ...(options.eventLimit === undefined ? {} : { limit: options.eventLimit }),
     })).items;
-    read.set(run.runId, { request: requestText(events), answers: answerTexts(run.result, events) });
+    const summary = isSummaryRun(events);
+    read.set(run.runId, {
+      request: summary ? "" : requestText(events),
+      answers: summary ? [] : answerTexts(run.result, events),
+      summary,
+    });
   }
-  const requests = matchRequests(ordered, options.transcript ?? [],
-    (runId) => read.get(runId)?.request ?? "");
+  // Compaction runs are kept OUT of the pairing. They have no prompt of their own and Cursor's
+  // transcript holds no exchange for them, so leaving them in would let the positional pass hand
+  // one of them the next prompt in the file and shift every later turn's prompt by one.
+  const requests = matchRequests(ordered.filter((run) => !read.get(run.runId)?.summary),
+    options.transcript ?? [], (runId) => read.get(runId)?.request ?? "");
   for (const run of ordered) {
     const own = read.get(run.runId);
     // The event stream FIRST, and Cursor's transcript when it has nothing.
@@ -443,8 +475,24 @@ export async function readAgentHistory(
     // only ids. So every reload rebuilt the panel out of the worker's replies alone and the
     // owner's own messages vanished. The event stream is still consulted first because a
     // version of the SDK that does record the prompt there needs no transcript to be right.
-    const request = (own?.request ?? "") || requests.get(run.runId) || "";
     const items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown }> = [];
+    if (own?.summary) {
+      // The boundary itself, under the item type the rest of QiYan already means by it: the
+      // compaction tool waits for a `contextCompaction` item to appear after the turn it
+      // baselined on, and the panel renders one as a divider rather than as a message. The
+      // summary text is deliberately NOT carried -- it is the compacted context, not something
+      // the worker said to its owner.
+      items.push({ type: "contextCompaction", id: `${run.runId}:compaction`, text: "", phase: "completed" });
+      const summaryStartedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
+      const summaryCompletedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? summaryStartedAt;
+      turns.push({
+        id: run.runId, status: turnStatus(run.status), items,
+        ...(summaryStartedAt === undefined ? {} : { startedAt: summaryStartedAt }),
+        ...(summaryCompletedAt === undefined ? {} : { completedAt: summaryCompletedAt }),
+      });
+      continue;
+    }
+    const request = (own?.request ?? "") || requests.get(run.runId) || "";
     if (request.length > 0) {
       // A userMessage carries `content` as typed parts, NOT a bare `text` field: the reader that
       // serves the owner's transcript reads `item.content` for a user message and `item.text`

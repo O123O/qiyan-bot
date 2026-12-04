@@ -479,3 +479,19 @@ test("agents with no archived field are listed as live, not hidden", async () =>
   assert.deepEqual((await cursor.listAgents({})).items.map((a) => a.agentId), ["a-live"]);
   assert.deepEqual((await cursor.listAgents({ archived: true })).items.map((a) => a.agentId), ["a-gone"]);
 });
+
+// A LOCAL AGENT HAS NO REMEMBERED MODEL. The SDK does not persist one with the agent, and a
+// resume that omitted it produced a half-working session: `send` carries its own model, so turns
+// ran, while every call with no model of its own threw `Local SDK agents require an explicit
+// "model"`. `summarize()` is such a call -- measured against a real resumed agent, it threw in
+// 1 ms -- which is why compaction failed on every Cursor worker QiYan had restarted and on no
+// worker it had just created. Nothing between a create and a restart could tell the difference.
+test("a resumed session carries its model, so compaction works after a restart", async () => {
+  const fake = sdk();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await cursor.open({ sessionId: "s-1", cwd: "/repo", model: "composer-2.5", agentId: "agent-kept" });
+  assert.deepEqual(fake.resumedOptions[0]?.model, { id: "composer-2.5" });
+  // And the resumed session can actually be compacted.
+  await cursor.compact("s-1");
+  assert.equal(fake.agents[0]?.summarizeRuns.length, 1);
+});
