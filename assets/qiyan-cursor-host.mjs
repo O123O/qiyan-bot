@@ -289,10 +289,41 @@ function summaryOutcome(events) {
 function epochMs(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : void 0;
 }
+async function listRuns(store, agentId) {
+  const collected = [];
+  let cursor;
+  const seen = /* @__PURE__ */ new Set();
+  for (; ; ) {
+    const page = await store.runs.list({ filter: { agentIds: [agentId], ...cursor === void 0 ? {} : { cursor } } });
+    for (const run of page.items) {
+      if (run.agentId !== void 0 && run.agentId !== agentId) continue;
+      if (seen.has(run.runId)) continue;
+      seen.add(run.runId);
+      collected.push(run);
+    }
+    if (page.nextCursor === void 0 || page.nextCursor === cursor || page.items.length === 0) return collected;
+    cursor = page.nextCursor;
+  }
+}
+async function listRunEvents(store, runId, limit) {
+  const collected = [];
+  let afterOffset;
+  for (; ; ) {
+    const page = await store.runEvents.list({
+      runId,
+      ...afterOffset === void 0 ? {} : { afterOffset },
+      ...limit === void 0 ? {} : { limit }
+    });
+    collected.push(...page.items);
+    const next = page.nextOffset;
+    if (next === void 0 || next === afterOffset || page.items.length === 0) return collected;
+    afterOffset = next;
+  }
+}
 async function readAgentHistory(store, agentId, options = {}) {
   let runs;
   try {
-    runs = (await store.runs.list({ filter: { agentId } })).items;
+    runs = await listRuns(store, agentId);
   } catch (error) {
     throw new AppError("OPERATION_FAILED", `cursor history is unreadable for ${agentId}`, {
       reason: error instanceof Error ? error.message : String(error)
@@ -302,10 +333,7 @@ async function readAgentHistory(store, agentId, options = {}) {
   const turns = [];
   const read = /* @__PURE__ */ new Map();
   for (const run of ordered) {
-    const events = (await store.runEvents.list({
-      runId: run.runId,
-      ...options.eventLimit === void 0 ? {} : { limit: options.eventLimit }
-    })).items;
+    const events = await listRunEvents(store, run.runId, options.eventLimit);
     const outcome = summaryOutcome(events);
     read.set(run.runId, {
       request: outcome.summarized ? "" : requestText(events),

@@ -36,6 +36,9 @@ export interface CursorHistoryTurn {
 
 interface RunDocument {
   readonly runId: string;
+  // The agent this run belongs to. Present on every row the store returns, and load-bearing:
+  // `runs.list`'s own filter does not apply it, so this host does.
+  readonly agentId?: string;
   readonly turnNumber: number;
   readonly status: string;
   readonly result?: string | null;
@@ -50,12 +53,27 @@ interface RunDocument {
   readonly error?: string | null;
 }
 
+// Quoted from `@cursor/sdk/store/local-agent-store.d.ts`, field for field. The previous
+// declaration invented `filter: { agentId }`, which the SDK has no such field for -- so the wrong
+// call typechecked against QiYan's own wrong copy of the surface, matched nothing, and returned
+// the whole workspace. Both lists are PAGED, and neither page token is optional to follow: `runs`
+// defaults to 50 rows and `runEvents` to 100.
 export interface LocalAgentStoreLike {
   readonly runs: {
-    list(input?: { filter?: { agentId?: string } }): Promise<{ items: readonly RunDocument[] }>;
+    list(input?: {
+      filter?: {
+        agentIds?: readonly string[];
+        runIds?: readonly string[];
+        cursor?: string;
+        limit?: number;
+      };
+    }): Promise<{ items: readonly RunDocument[]; nextCursor?: string }>;
   };
   readonly runEvents: {
-    list(input: { runId: string; limit?: number }): Promise<{ items: ReadonlyArray<{ payload: unknown }> }>;
+    list(input: { runId: string; afterOffset?: string | null; limit?: number }): Promise<{
+      items: ReadonlyArray<{ payload: unknown; offset?: string }>;
+      nextOffset?: string;
+    }>;
   };
   dispose?(): Promise<void>;
 }
@@ -443,6 +461,59 @@ function epochMs(value: number | null | undefined): number | undefined {
 }
 
 // Oldest first, which is the order `thread/turns/list` pages over.
+// Every page, not the first 50. `runs.list` pages with an opaque `filter.cursor` and reports
+// `nextCursor` while more remain; stopping at the default page silently truncated a worker's
+// history, and the owner saw a conversation that ends mid-way with nothing saying why.
+//
+// The attribution is re-applied over the result as well. The query is correct now, but this
+// function's whole job is to answer "what did THIS worker say", and a row belonging to another
+// agent is the one answer that must never come out of it.
+async function listRuns(store: LocalAgentStoreLike, agentId: string): Promise<readonly RunDocument[]> {
+  const collected: RunDocument[] = [];
+  let cursor: string | undefined;
+  const seen = new Set<string>();
+  for (;;) {
+    const page = await store.runs.list({ filter: { agentIds: [agentId], ...(cursor === undefined ? {} : { cursor }) } });
+    for (const run of page.items) {
+      // A store that attributes nothing cannot be filtered on attribution; one that does must
+      // match. Either way a neighbour's run never reaches the panel.
+      if (run.agentId !== undefined && run.agentId !== agentId) continue;
+      if (seen.has(run.runId)) continue;
+      seen.add(run.runId);
+      collected.push(run);
+    }
+    // `seen` also terminates a store whose cursor does not advance, rather than paging forever.
+    if (page.nextCursor === undefined || page.nextCursor === cursor || page.items.length === 0) return collected;
+    cursor = page.nextCursor;
+  }
+}
+
+// Same again for one run's events, which page on `afterOffset`/`nextOffset` and default to 100.
+// An answer of any length arrives as hundreds of token-level deltas, so the first page is not the
+// turn: a truncated stream cuts off the answer that `answerTexts` falls back to when a run has no
+// `result`, and can hide the `summary` message that marks a compaction as one.
+//
+// `eventLimit` stays a limit on each page, as its only caller means it.
+async function listRunEvents(
+  store: LocalAgentStoreLike,
+  runId: string,
+  limit: number | undefined,
+): Promise<ReadonlyArray<{ payload: unknown }>> {
+  const collected: Array<{ payload: unknown; offset?: string }> = [];
+  let afterOffset: string | undefined;
+  for (;;) {
+    const page = await store.runEvents.list({
+      runId,
+      ...(afterOffset === undefined ? {} : { afterOffset }),
+      ...(limit === undefined ? {} : { limit }),
+    });
+    collected.push(...page.items);
+    const next = page.nextOffset;
+    if (next === undefined || next === afterOffset || page.items.length === 0) return collected;
+    afterOffset = next;
+  }
+}
+
 export async function readAgentHistory(
   store: LocalAgentStoreLike,
   agentId: string,
@@ -453,9 +524,15 @@ export async function readAgentHistory(
     readonly transcript?: readonly CursorTranscriptExchange[];
   } = {},
 ): Promise<CursorHistoryTurn[]> {
-  let runs;
+  let runs: readonly RunDocument[];
   try {
-    runs = (await store.runs.list({ filter: { agentId } })).items;
+    // The store is scoped to the WORKSPACE, not to the agent: every agent that has ever run in
+    // this cwd has its runs in here. `agentIds` is what scopes the query to one of them --
+    // measured, with two agents in one cwd: `{ agentIds: [id] }` returned that agent's run alone
+    // where the old `{ agentId: id }` returned both agents'. An unrecognised filter field matches
+    // everything, which is how a wrong field name became the previous worker's conversation in
+    // the next worker's panel.
+    runs = await listRuns(store, agentId);
   } catch (error) {
     // A store that cannot be read is reported, never treated as an empty conversation: "this
     // worker has said nothing" and "QiYan could not find out" are different answers, and only
@@ -477,10 +554,7 @@ export async function readAgentHistory(
   // can see them.
   const read = new Map<string, { request: string; answers: string[]; summarized: boolean; completed: boolean }>();
   for (const run of ordered) {
-    const events = (await store.runEvents.list({
-      runId: run.runId,
-      ...(options.eventLimit === undefined ? {} : { limit: options.eventLimit }),
-    })).items;
+    const events = await listRunEvents(store, run.runId, options.eventLimit);
     const outcome = summaryOutcome(events);
     read.set(run.runId, {
       request: outcome.summarized ? "" : requestText(events),
