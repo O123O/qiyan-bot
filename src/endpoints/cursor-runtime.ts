@@ -382,14 +382,23 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   private async compactStart(params: Record<string, unknown>): Promise<Record<string, never>> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
-    await this.pluginRequest("compact", [state.sessionId]);
-    // Bumped AGAIN, after the plugin returns. The `session/compacted` bump happens from inside
+    // Bumped again once the run has SETTLED. The `session/compacted` bump happens from inside
     // the summarize stream, before the run is terminal in Cursor's store, so a reader that
-    // landed in that window would cache a page where the compaction run is still in progress --
-    // and with nothing left to bump afterwards, that page would stay "fresh" forever and the
-    // thread would report a turn that had already finished as permanently open. This request
-    // resolves only once the run has settled.
-    state.generation += 1;
+    // landed in that window cached a page where the compaction was still in progress -- and
+    // with nothing left to bump afterwards, that page stayed "fresh" forever and the thread
+    // reported a turn that had already finished as permanently open. This request resolves only
+    // once `run.wait()` has.
+    //
+    // In a `finally`, not after the await. The failure is the case that needs it most:
+    // `session/compacted` can have arrived and bumped once while the run was still streaming,
+    // a concurrent reader can have cached that mid-flight page, and `compact` can then throw at
+    // `run.wait()` -- leaving the stale "still in progress" page pinned exactly as it was before
+    // any of this.
+    try {
+      await this.pluginRequest("compact", [state.sessionId]);
+    } finally {
+      state.generation += 1;
+    }
     return {};
   }
 
@@ -466,10 +475,18 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // it as an unknown cursor, naming the wrong cause. A store that cannot be read surfaces as
     // the OPERATION_FAILED it is.
     const cached = state.historyCache;
-    const history = cached !== undefined && cached.generation === state.generation
+    // The generation is captured BEFORE the read and compared against afterwards. Leases are not
+    // mutually exclusive, so a panel poll's `history` RPC can still be in flight when a
+    // compaction settles and bumps -- and storing the result under the generation as it reads
+    // AFTER the await would file the pre-compaction snapshot under the post-compaction key,
+    // where it stays "fresh" until the next turn. The tool looking for the boundary would then
+    // poll that stale page and report the compaction as not yet visible. On this project's
+    // NFS-backed sqlite that RPC window is exactly the latency it has been bitten by before.
+    const generation = state.generation;
+    const history = cached !== undefined && cached.generation === generation
       ? cached.turns
       : await this.pluginRequest<HistoryTurn[]>("history", [threadId, state.cwd]);
-    state.historyCache = { generation: state.generation, turns: history };
+    if (state.generation === generation) state.historyCache = { generation, turns: history };
     const ordered = params.sortDirection === "desc" ? [...history].reverse() : [...history];
     const limit = typeof params.limit === "number" && params.limit > 0 ? Math.trunc(params.limit) : ordered.length;
     const offset = decodeHistoryCursor(params.cursor, ordered);

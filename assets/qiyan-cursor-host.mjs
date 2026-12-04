@@ -279,7 +279,7 @@ function summaryOutcome(events) {
     const message = payload.message;
     if (typeof message !== "object" || message === null) continue;
     const type = message.type;
-    if (type === "assistant") return { summarized: false, completed: false };
+    if (type === "assistant" || type === "user") return { summarized: false, completed: false };
     if (type !== "summary") continue;
     summary = true;
     if (message.status === "completed") completed = true;

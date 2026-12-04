@@ -423,8 +423,12 @@ function summaryOutcome(events: ReadonlyArray<{ payload: unknown }>): {
     const message = (payload as { message?: unknown }).message;
     if (typeof message !== "object" || message === null) continue;
     const type = (message as { type?: unknown }).type;
-    // One assistant message and this is a turn, whatever else it carries.
-    if (type === "assistant") return { summarized: false, completed: false };
+    // One assistant message -- or one the owner wrote -- and this is a turn, whatever else it
+    // carries. The `user` arm covers an auto-compaction inside a turn that produced no assistant
+    // text at all (tool-only, or interrupted right after compacting), which the `assistant` arm
+    // alone would still read as a pure boundary and strip the owner's prompt from. Safe by the
+    // same evidence: every measured summarize run carries `request`, never `user`.
+    if (type === "assistant" || type === "user") return { summarized: false, completed: false };
     if (type !== "summary") continue;
     summary = true;
     if ((message as { status?: unknown }).status === "completed") completed = true;

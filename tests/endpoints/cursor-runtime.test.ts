@@ -18,6 +18,10 @@ class FakePlugin implements CursorPluginClient {
   // is the only case the runtime is allowed to answer from its in-memory record.
   historyTurns: unknown[] | undefined;
   historyError: Error | undefined;
+  compactError: Error | undefined;
+  // Fired at the START of a `history` read, so a test can land an event while the read is in
+  // flight -- which is the only way to reproduce a store read a compaction overtakes.
+  onHistory: (() => void) | undefined;
   agentPage: { items: unknown[]; nextCursor?: string } = { items: [] };
   private agents = 0;
 
@@ -35,7 +39,12 @@ class FakePlugin implements CursorPluginClient {
         if (this.sendError) throw this.sendError;
         return this.acceptSend as unknown as T;
       }
+      case "compact": {
+        if (this.compactError) throw this.compactError;
+        return undefined as T;
+      }
       case "history": {
+        this.onHistory?.();
         if (this.historyError) throw this.historyError;
         if (!this.historyTurns) {
           throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
@@ -759,4 +768,53 @@ test("a compaction invalidates the cache again once the run has settled", async 
   assert.equal(reads(), 3, "the settled compaction run must not be served from the mid-flight page");
   assert.equal(settled.data.some((turn) => turn.status === "inProgress"), false,
     "a compaction that has settled must not leave a turn reading as open");
+});
+
+// A compaction that THREW still changed the conversation, or may have. The `session/compacted`
+// bump can already have landed from inside the stream, a concurrent reader can already have
+// cached that mid-flight page, and the failure then leaves it pinned -- which is the one case
+// where a stale "still in progress" page is both wrong and permanent.
+test("a compaction that failed still invalidates the cached transcript", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  plugin.historyTurns = [{ id: "run-0", status: "completed", items: [] }];
+  const reads = (): number => plugin.calls.filter((call) => call.method === "history").length;
+  await endpoint.request("thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 1);
+
+  plugin.compactError = new AppError("OPERATION_FAILED", "summarization failed");
+  await assert.rejects(endpoint.request("thread/compact/start", { threadId }));
+  await endpoint.request("thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 2, "a failed compaction must not leave the pre-compaction page pinned");
+});
+
+// The cache is keyed on the generation as it stood BEFORE the read, not after. Leases are not
+// mutually exclusive, so a panel poll's store read can still be in flight when a compaction
+// settles and bumps; filing that result under the post-bump key would pin the pre-compaction
+// snapshot as fresh, and the tool looking for the boundary would poll it until it gave up.
+test("a store read that a compaction overtakes is not cached as the current transcript", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  plugin.historyTurns = [{ id: "run-0", status: "completed", items: [] }];
+  const reads = (): number => plugin.calls.filter((call) => call.method === "history").length;
+
+  // The compaction lands while this read is in flight.
+  plugin.onHistory = () => {
+    plugin.onHistory = undefined;
+    plugin.emitRaw({ type: "session/compacted", sessionId: sessionIdOf(plugin), at: 1, trigger: "summary" });
+  };
+  await endpoint.request("thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 1);
+
+  plugin.historyTurns = [
+    ...plugin.historyTurns,
+    { id: "run-1", status: "completed", items: [{ type: "contextCompaction", id: "run-1:compaction", text: "", phase: "completed" }] },
+  ];
+  const after = await endpoint.request<{ data: Array<{ items: Array<{ type: string }> }> }>(
+    "thread/turns/list", { threadId, limit: 12, sortDirection: "desc" });
+  assert.equal(reads(), 2, "the overtaken read must not be filed under the post-compaction key");
+  assert.ok(after.data.some((turn) => turn.items.some((item) => item.type === "contextCompaction")),
+    "the boundary must be visible to the next read");
 });
