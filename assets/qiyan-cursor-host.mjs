@@ -143,9 +143,10 @@ function failureText(run) {
   }
   return `This turn failed${reason === void 0 ? " without a reported reason" : `: ${reason}`}.`;
 }
-function unwrapRequest(text) {
+function unwrapRequest(text, requireQuery) {
   const queries = [...text.matchAll(/<user_query>([\s\S]*?)<\/user_query>/giu)].map((match) => (match[1] ?? "").trim()).filter((part) => part.length > 0);
   if (queries.length > 0) return queries.join("\n\n");
+  if (requireQuery) return "";
   return text.replace(/<timestamp>[\s\S]*?<\/timestamp>/giu, "").replace(/<user_info>[\s\S]*?<\/user_info>/giu, "").trim();
 }
 function entryText(message) {
@@ -156,27 +157,27 @@ function entryText(message) {
   return content.map((part) => typeof part === "object" && part !== null && typeof part.text === "string" ? part.text : "").join("");
 }
 function parseCursorTranscript(text) {
-  const exchanges = [];
-  for (const line of text.split("\n")) {
+  const lines = text.split("\n").flatMap((line) => {
     const trimmed = line.trim();
-    if (trimmed.length === 0) continue;
-    let entry;
+    if (trimmed.length === 0) return [];
     try {
-      entry = JSON.parse(trimmed);
+      const entry = JSON.parse(trimmed);
+      return typeof entry === "object" && entry !== null ? [entry] : [];
     } catch {
+      return [];
+    }
+  });
+  const requireQuery = lines.some((entry) => entry.role === "user" && /<user_query>/iu.test(entryText(entry.message)));
+  const exchanges = [];
+  for (const entry of lines) {
+    if (entry.role === "user") {
+      exchanges.push({ request: unwrapRequest(entryText(entry.message), requireQuery), answers: [] });
       continue;
     }
-    if (typeof entry !== "object" || entry === null) continue;
-    const typed = entry;
-    const body = entryText(typed.message);
-    if (typed.role === "user") {
-      const request = unwrapRequest(body);
-      if (request.length > 0) exchanges.push({ request, answers: [] });
-      continue;
-    }
-    if (typed.role !== "assistant") continue;
+    if (entry.role !== "assistant") continue;
     const open = exchanges.at(-1);
-    if (open && body.trim().length > 0) open.answers.push(body.trim());
+    const body = entryText(entry.message).trim();
+    if (open && body.length > 0) open.answers.push(body);
   }
   return exchanges.map((exchange) => ({ request: exchange.request, answer: exchange.answers.at(-1) ?? "" }));
 }
@@ -198,26 +199,32 @@ function matchRequests(runs, exchanges) {
   for (const run of runs) {
     const target = String(run.result ?? "").trim();
     if (target.length === 0) continue;
-    for (let index = next; index < exchanges.length; index += 1) {
-      const answer = exchanges[index]?.answer ?? "";
-      const matches = answer === target || Math.min(answer.length, target.length) >= 32 && (answer.startsWith(target) || target.startsWith(answer));
-      if (!matches) continue;
-      next = index + 1;
-      claimed.add(index);
-      requests.set(run.runId, exchanges[index]?.request ?? "");
-      break;
-    }
+    const exact = findExchange(exchanges, next, (answer) => answer === target);
+    const index = exact ?? findExchange(exchanges, next, (answer) => (
+      // The prefix arms cover a stored `result` that is a trimmed or extended copy of the
+      // transcript's text; the length floor keeps a short, common reply ("Yes.") from matching
+      // the wrong exchange by prefix.
+      Math.min(answer.length, target.length) >= 32 && (answer.startsWith(target) || target.startsWith(answer))
+    ));
+    if (index === void 0) continue;
+    next = index + 1;
+    claimed.add(index);
+    requests.set(run.runId, exchanges[index]?.request ?? "");
   }
   const abandoned = exchanges.map((exchange, index) => ({ exchange, index })).filter(({ exchange, index }) => exchange.answer.length === 0 && !claimed.has(index));
-  let spare = 0;
-  for (const run of runs) {
-    if (requests.has(run.runId) || String(run.result ?? "").trim().length > 0) continue;
-    const pick = abandoned[spare];
-    if (pick === void 0) break;
-    spare += 1;
-    requests.set(run.runId, pick.exchange.request);
+  const unanswered = runs.filter((run) => !requests.has(run.runId) && String(run.result ?? "").trim().length === 0 && turnStatus(run.status) !== "inProgress");
+  if (unanswered.length === abandoned.length) {
+    unanswered.forEach((run, index) => {
+      requests.set(run.runId, abandoned[index]?.exchange.request ?? "");
+    });
   }
   return requests;
+}
+function findExchange(exchanges, from, matches) {
+  for (let index = from; index < exchanges.length; index += 1) {
+    if (matches(exchanges[index]?.answer ?? "")) return index;
+  }
+  return void 0;
 }
 function requestText(events) {
   for (const event of events) {

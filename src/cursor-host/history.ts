@@ -112,13 +112,21 @@ export interface CursorTranscriptExchange {
 // Cursor does not persist the prompt as the owner typed it. It stores the string it sent the
 // model: a `<timestamp>` line, sometimes a `<user_info>` block, and the real text inside
 // `<user_query>`. Rendering the envelope would put a wall of machine text where the owner's
-// sentence belongs, so the query is taken when it is there and the known wrappers are stripped
-// when it is not.
-function unwrapRequest(text: string): string {
+// sentence belongs.
+//
+// `<user_query>` is also the only thing that tells a prompt apart from a `user` entry CURSOR
+// wrote. Those exist: a real transcript on this machine carries a two-kilobyte
+// `<agent_transcripts>` block as a `user` entry, directly before the owner's actual question.
+// Taking the fallback for it would caption a machine's context dump onto the panel as something
+// the owner said. So where a transcript uses `<user_query>` at all, an entry without one is not
+// the owner speaking; the stripping fallback is kept only for a transcript that uses it
+// nowhere, which is the shape an older or newer Cursor could still write.
+function unwrapRequest(text: string, requireQuery: boolean): string {
   const queries = [...text.matchAll(/<user_query>([\s\S]*?)<\/user_query>/giu)]
     .map((match) => (match[1] ?? "").trim())
     .filter((part) => part.length > 0);
   if (queries.length > 0) return queries.join("\n\n");
+  if (requireQuery) return "";
   return text
     .replace(/<timestamp>[\s\S]*?<\/timestamp>/giu, "")
     .replace(/<user_info>[\s\S]*?<\/user_info>/giu, "")
@@ -144,25 +152,34 @@ function entryText(message: unknown): string {
 // summaries as assistant entries too, and only the last one is the reply the owner received --
 // so the last is what identifies the exchange below.
 export function parseCursorTranscript(text: string): CursorTranscriptExchange[] {
-  const exchanges: Array<{ request: string; answers: string[] }> = [];
-  for (const line of text.split("\n")) {
+  const lines = text.split("\n").flatMap((line) => {
     const trimmed = line.trim();
-    if (trimmed.length === 0) continue;
-    let entry: unknown;
+    if (trimmed.length === 0) return [];
     // A half-written last line is skipped, not fatal: Cursor appends to this file while a turn
     // runs, and refusing the whole transcript over one torn line would lose every prompt in it.
-    try { entry = JSON.parse(trimmed); } catch { continue; }
-    if (typeof entry !== "object" || entry === null) continue;
-    const typed = entry as { role?: unknown; message?: unknown };
-    const body = entryText(typed.message);
-    if (typed.role === "user") {
-      const request = unwrapRequest(body);
-      if (request.length > 0) exchanges.push({ request, answers: [] });
+    try {
+      const entry: unknown = JSON.parse(trimmed);
+      return typeof entry === "object" && entry !== null ? [entry as { role?: unknown; message?: unknown }] : [];
+    } catch { return []; }
+  });
+  const requireQuery = lines.some((entry) => entry.role === "user" && /<user_query>/iu.test(entryText(entry.message)));
+  const exchanges: Array<{ request: string; answers: string[] }> = [];
+  for (const entry of lines) {
+    if (entry.role === "user") {
+      // ALWAYS opened, even when nothing readable comes out of it. A user entry this reader
+      // cannot unwrap -- an attachment-only prompt, a block Cursor wrote itself -- still ENDS
+      // the exchange before it. Letting the replies that follow fall into the previous exchange
+      // would overwrite its answer with the answer to a different question, and the run holding
+      // that answer would then be captioned with the previous owner's message.
+      exchanges.push({ request: unwrapRequest(entryText(entry.message), requireQuery), answers: [] });
       continue;
     }
-    if (typed.role !== "assistant") continue;
+    if (entry.role !== "assistant") continue;
     const open = exchanges.at(-1);
-    if (open && body.trim().length > 0) open.answers.push(body.trim());
+    const body = entryText(entry.message).trim();
+    // Not every assistant entry is an answer: a reasoning model writes its thinking summaries as
+    // assistant entries too, and only the last one is the reply the owner received.
+    if (open && body.length > 0) open.answers.push(body);
   }
   return exchanges.map((exchange) => ({ request: exchange.request, answer: exchange.answers.at(-1) ?? "" }));
 }
@@ -214,36 +231,56 @@ function matchRequests(
   for (const run of runs) {
     const target = String(run.result ?? "").trim();
     if (target.length === 0) continue;
-    for (let index = next; index < exchanges.length; index += 1) {
-      const answer = exchanges[index]?.answer ?? "";
-      // Equality is the normal case. The prefix arms cover a stored `result` that is a trimmed
-      // or extended copy of the transcript's text; the length floor keeps a short, common reply
-      // ("Yes.") from matching the wrong exchange by prefix.
-      const matches = answer === target
-        || (Math.min(answer.length, target.length) >= 32
-          && (answer.startsWith(target) || target.startsWith(answer)));
-      if (!matches) continue;
-      next = index + 1;
-      claimed.add(index);
-      requests.set(run.runId, exchanges[index]?.request ?? "");
-      break;
-    }
+    // Exact first, across the whole remaining list, and only then a prefix. The loop used to
+    // break on whichever came first from the pointer, so a 32-character prefix match could beat
+    // an exact match further along -- and run order diverges from transcript order whenever a
+    // turn is steered, which is exactly when that can happen.
+    const exact = findExchange(exchanges, next, (answer) => answer === target);
+    const index = exact ?? findExchange(exchanges, next, (answer) =>
+      // The prefix arms cover a stored `result` that is a trimmed or extended copy of the
+      // transcript's text; the length floor keeps a short, common reply ("Yes.") from matching
+      // the wrong exchange by prefix.
+      Math.min(answer.length, target.length) >= 32
+      && (answer.startsWith(target) || target.startsWith(answer)));
+    if (index === undefined) continue;
+    next = index + 1;
+    claimed.add(index);
+    requests.set(run.runId, exchanges[index]?.request ?? "");
   }
   const abandoned = exchanges
     .map((exchange, index) => ({ exchange, index }))
     .filter(({ exchange, index }) => exchange.answer.length === 0 && !claimed.has(index));
-  let spare = 0;
-  for (const run of runs) {
-    // Only runs that produced NO answer take an unanswered exchange. A finished run whose text
-    // failed to match is a matching gap, not an abandoned turn, and handing it someone else's
-    // prompt would turn a gap into a lie.
-    if (requests.has(run.runId) || String(run.result ?? "").trim().length > 0) continue;
-    const pick = abandoned[spare];
-    if (pick === undefined) break;
-    spare += 1;
-    requests.set(run.runId, pick.exchange.request);
+  // Only runs that FINISHED without an answer take an unanswered exchange. A finished run whose
+  // text failed to match is a matching gap, not an abandoned turn, and a run still in progress
+  // has its prompt on the live stream already -- handing either one someone else's message
+  // would turn a gap into a lie.
+  const unanswered = runs.filter((run) => !requests.has(run.runId)
+    && String(run.result ?? "").trim().length === 0
+    && turnStatus(run.status) !== "inProgress");
+  // And only when the two lists line up EXACTLY. This pass has no evidence of its own: it zips
+  // runs in turn order against exchanges in transcript order, which is sound only if every
+  // unanswered run left exactly one unanswered exchange. It does not always -- a cancelled run
+  // can leave a run row and no transcript entry at all -- and one such run shifts every later
+  // pairing by one, captioning each abandoned turn with the next owner's message. When the
+  // counts disagree, nothing is claimed: a turn with no prompt is a gap the owner can see, and
+  // a turn with the WRONG prompt is one they cannot.
+  if (unanswered.length === abandoned.length) {
+    unanswered.forEach((run, index) => {
+      requests.set(run.runId, abandoned[index]?.exchange.request ?? "");
+    });
   }
   return requests;
+}
+
+function findExchange(
+  exchanges: readonly CursorTranscriptExchange[],
+  from: number,
+  matches: (answer: string) => boolean,
+): number | undefined {
+  for (let index = from; index < exchanges.length; index += 1) {
+    if (matches(exchanges[index]?.answer ?? "")) return index;
+  }
+  return undefined;
 }
 
 // The owner's own words for a run, from the first user message in its event stream.
