@@ -40,9 +40,11 @@ function store(
     runs: { list: async (input) => {
       const ids = input?.filter?.agentIds;
       // An unrecognised or empty filter matches everything, exactly as the SDK's matcher does.
+      // The SDK's matcher is `!filter.agentIds.includes(row.agentId)`, so a row with no agentId
+      // is DROPPED by a set filter, not kept. The stub must not be laxer than the store it models.
       const matched = ids === undefined || ids.length === 0
         ? rows
-        : rows.filter((run) => run.agentId === undefined || ids.includes(run.agentId));
+        : rows.filter((run) => run.agentId !== undefined && ids.includes(run.agentId));
       const from = input?.filter?.cursor === undefined ? 0 : Number(input.filter.cursor);
       const page = matched.slice(from, from + (input?.filter?.limit ?? RUNS_PAGE));
       const end = from + page.length;
