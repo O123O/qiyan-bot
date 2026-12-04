@@ -119,6 +119,7 @@ import { WeixinDeliveryAdapter } from "./chat-apps/weixin/delivery-adapter.ts";
 import { authorizationIncident, WeixinChatAdapter } from "./chat-apps/weixin/chat-adapter.ts";
 import { WeixinIncidentRouter } from "./chat-apps/weixin/incident-router.ts";
 import { EndpointCatalog } from "./endpoints/catalog.ts";
+import { readProjectRules, writeProjectRules } from "./sessions/project-rules.ts";
 import { ProviderRegistry } from "./endpoints/provider-registry.ts";
 import { CursorRuntime } from "./endpoints/cursor-runtime.ts";
 import type { CursorSessionEvent } from "./cursor-host/session.ts";
@@ -4761,7 +4762,23 @@ export async function buildProductionApp(
         const mappingId = `mapping_${randomUUID()}`;
         context.checkpoint({ endpoint: endpointId, mappingId, dispatchStarted: false });
         return endpointManager.withWorkLease(endpointId, "session-mutation", async (_endpoint, lease) => {
+          // The owner's standing rules, copied into the new project before the worker ever opens it.
+          // Read FIRST, before the project directory exists: an unreadable `rules_file` then fails
+          // creation with nothing to clean up, and the retry reads the same way instead of finding
+          // the directory already there and skipping the copy. Only Cursor endpoints can carry
+          // `rules_file`; the catalog enforces it.
+          const endpointDefinition = endpointCatalog.definitions().find((definition) => definition.id === endpointId);
+          const projectRules = endpointDefinition?.rulesFile === undefined
+            ? undefined
+            : await readProjectRules({ rulesFile: endpointDefinition.rulesFile, transport: endpointDefinition.transport, userHome: config.userHome });
           const project = await workspaceRouter.prepareCreate(endpointId, args.nickname, args.project_dir, lease);
+          // Only into a directory QiYan itself just created: an existing directory is the owner's,
+          // and writing an AGENTS.md into their repository is not QiYan's call. Before dispatch on
+          // purpose -- Cursor reads the file when the session opens, so a copy made afterwards
+          // would miss the first turn.
+          if (projectRules !== undefined && project.created) {
+            await writeProjectRules({ projectDir: project.path, contents: projectRules });
+          }
           const workspaceReceipt = projectWorkspaceReceipt(project);
           let dispatchStarted = false;
           let settingsObservationSequence: number | undefined;

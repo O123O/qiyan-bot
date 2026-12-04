@@ -34,6 +34,12 @@ const entry = z.discriminatedUnion("provider", [
     provider: z.literal("cursor"), transport: z.literal("local"),
     projects_root: projectRoot.optional(),
     model: z.string().min(1),
+    // A file copied into each NEW worker's project directory as its `AGENTS.md`, which is how
+    // Cursor delivers rules: it reads `<project>/AGENTS.md` and `<project>/.cursor/rules/*.mdc`
+    // and nothing above the project unless the project sits under it. `~/.cursor/rules` is NOT
+    // read for a worker whose project lives elsewhere, so without this a Cursor worker runs with
+    // none of the owner's standing instructions -- measured against the SDK and the CLI alike.
+    rules_file: projectRoot.optional(),
   }).strict(),
 ]).superRefine((value, ctx) => {
   // `cursor` has no `host` field at all (it is local only), so this reads it off the union
@@ -67,6 +73,7 @@ export interface EndpointDefinition {
   command?: string;
   model?: string;
   effort?: string;
+  rulesFile?: string;
 }
 
 export interface EndpointCatalogDocument {
@@ -83,7 +90,10 @@ function resolve(id: string, value: RawEntry): EndpointDefinition {
     };
   }
   if (value.provider === "cursor") {
-    return { id, provider: "cursor", transport: value.transport, projectsRoot, model: value.model };
+    return {
+      id, provider: "cursor", transport: value.transport, projectsRoot, model: value.model,
+      ...(value.rules_file === undefined ? {} : { rulesFile: value.rules_file }),
+    };
   }
   return {
     id, provider: "claude", transport: value.transport, projectsRoot,
