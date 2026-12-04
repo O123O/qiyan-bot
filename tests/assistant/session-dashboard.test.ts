@@ -166,3 +166,29 @@ test("rejects a special-file dashboard path", async () => {
   assert.equal((await lstat(value.path)).isSymbolicLink(), true);
   await chmod(value.root, 0o700);
 });
+
+test("an option that changes the billing tier carries its mark to the dashboard", async () => {
+  // The schema is STRICT, so a field the dashboard does not declare is one the panel can never
+  // see. The max-mode mark was computed, projected and spread all the way to the web layer --
+  // and then dropped here, four fields from the surface the owner actually reads.
+  //
+  // `values` is still excluded: it is bloat on every render. This is two short strings, on the
+  // options that change what a turn costs.
+  const value = await fixture({ });
+  const dashboard = new SessionDashboard(value.store, value.registry, value.controls, {
+    root: value.root, path: value.path,
+    sessionOptions: () => [
+      { name: "model", settable: true, requested: null, applied: "gemini-4-neon" },
+      { name: "context_len", settable: true, requested: "1m", applied: null, maxModeValues: ["1m"] },
+    ],
+  });
+  await dashboard.initializeAndRender();
+
+  const options = JSON.parse(await readFile(value.path, "utf8"))
+    .sessions.payments.auto_session_info.options as Array<Record<string, unknown>>;
+  assert.deepEqual(options.find((option) => option.name === "context_len"), {
+    name: "context_len", settable: true, requested: "1m", applied: null, maxModeValues: ["1m"],
+  });
+  // An option with nothing to warn about carries no key at all, so the mark keeps its meaning.
+  assert.equal(Object.hasOwn(options.find((option) => option.name === "model")!, "maxModeValues"), false);
+});

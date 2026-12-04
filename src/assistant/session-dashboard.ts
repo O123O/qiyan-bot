@@ -20,7 +20,10 @@ interface DashboardOptions {
   // The in-memory option projection, read SYNCHRONOUSLY because this snapshot is synchronous.
   // Absent, or returning undefined, means the session's options have not been refreshed yet.
   sessionOptions?: (endpointId: string, threadId: string, mappingId: string) =>
-    ReadonlyArray<{ name: string; settable: boolean; requested: string | null; applied: string | null }> | undefined;
+    ReadonlyArray<{
+      name: string; settable: boolean; requested: string | null; applied: string | null;
+      maxModeValues?: readonly string[];
+    }> | undefined;
 }
 
 export class SessionDashboard {
@@ -69,7 +72,16 @@ export class SessionDashboard {
           reasoning_effort: { current: facts.currentSettings.effort, pending: pending.effort ?? null },
           ...(() => {
             const views = this.options.sessionOptions?.(session.endpoint, session.thread_id, session.mapping_id);
-            return views === undefined ? {} : { options: views.map(({ name, settable, requested, applied }) => ({ name, settable, requested, applied })) };
+            // Named one by one rather than spread, so `values` stays out; `maxModeValues` is
+            // carried because it is what the panel needs to say that a value costs more.
+            return views === undefined ? {} : {
+              options: views.map(({ name, settable, requested, applied, maxModeValues }) => ({
+                name, settable, requested, applied,
+                ...(maxModeValues === undefined || maxModeValues.length === 0
+                  ? {}
+                  : { maxModeValues: [...maxModeValues] }),
+              })),
+            };
           })(),
           token_usage: facts.tokenUsage,
           goal: facts.goalObserved ? facts.goal : null,

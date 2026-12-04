@@ -74,6 +74,11 @@ export const AutoSessionInfoSchema = z.object({
     settable: z.boolean(),
     requested: z.string().nullable(),
     applied: z.string().nullable(),
+    // Carried even though `values` is not: this is the handful of values that change what a
+    // turn COSTS, and the panel marks them. Dropping it here is what kept the max-mode mark off
+    // the one surface the owner actually reads -- the schema is strict, so a field the dashboard
+    // does not declare is a field the panel can never see.
+    maxModeValues: z.array(z.string().min(1)).optional(),
   }).strict()).optional(),
   observed_at: timestamp.nullable(),
 }).strict();

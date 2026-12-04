@@ -72,7 +72,7 @@ export interface WebSessionSummary {
   options?: Array<{
     name: string; settable: boolean; requested: string | null; applied: string | null;
     // Values that cost more, not just values that differ. The panel marks them.
-    maxModeValues?: readonly string[];
+    maxModeValues?: string[];
   }>;
   host: string;
   goal: { objective: string; status: string } | null;
@@ -131,7 +131,16 @@ export function listSessions(deps: WebReadsDeps): WebSessionSummary[] {
       // Worker rows are current-only, and `assistantSessionSummary()` is pending-first. This
       // field follows WORKER semantics in both; the divergence is pre-existing and not fixed
       // here.
-      ...(info?.options === undefined ? {} : { options: info.options.map((option) => ({ ...option })) }),
+      ...(info?.options === undefined ? {} : {
+        // Rebuilt field by field rather than spread: under `exactOptionalPropertyTypes` a spread
+        // carries `maxModeValues: undefined` as a present key, which is not the same claim as
+        // "this option costs nothing extra".
+        options: info.options.map((option) => ({
+          name: option.name, settable: option.settable,
+          requested: option.requested, applied: option.applied,
+          ...(option.maxModeValues === undefined ? {} : { maxModeValues: [...option.maxModeValues] }),
+        })),
+      }),
       host: deps.host(session.endpoint),
       goal: goal ? { objective: goal.objective, status: goal.status } : null,
     };
