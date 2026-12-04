@@ -515,7 +515,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // Not "no boundary at all": the envelope around it has a `run_id`, which the plugin drops.
       // That is the boundary that would separate a queued steer's follow-up run from the turn it
       // was steered into -- this keys the open item on the RUNNING turn id, which stays the
-      // original, so two runs' answers would join into one item.
+      // original, so two runs' answers DO join into one item whenever a steer is queued.
       //
       // On the one finished run measured, `result` ("Hi! How can I help you today?") is exactly
       // its two parts concatenated, so the join reproduced what Cursor itself called the answer.
