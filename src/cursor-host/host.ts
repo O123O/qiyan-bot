@@ -1,8 +1,14 @@
 import { AppError } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorModelSelection, CursorSdk } from "./sdk.ts";
-import { CANONICAL_EFFORTS, contextParameter, effortParameter, resolveStoredEffort } from "./effort.ts";
-import { readAgentHistory, type CursorHistoryTurn, type LocalAgentStoreLike } from "./history.ts";
+import {
+  CANONICAL_EFFORTS, contextParameter, effortParameter, maxModeContextValues, resolveStoredEffort,
+} from "./effort.ts";
+import {
+  cursorTranscriptPath, parseCursorTranscript, readAgentHistory,
+  type CursorHistoryTurn, type CursorTranscriptExchange, type LocalAgentStoreLike,
+} from "./history.ts";
+import { readFile } from "node:fs/promises";
 import {
   CursorSession, type CursorSessionEvent, type CursorSessionStatus, type CursorSteerResult,
 } from "./session.ts";
@@ -50,12 +56,16 @@ export interface CursorModelView {
   // real cost, and it buys that tool's unchanged behaviour.
   readonly effortParameter?: { readonly id: string; readonly values: readonly string[] };
   readonly contextLengths?: readonly string[];
+  // The subset of `contextLengths` that switches the model into max mode -- a billing tier, not
+  // only a bigger window. Reported so the owner choosing one is told what it costs.
+  readonly maxModeContextLengths?: readonly string[];
 }
 
 interface CursorCatalogueEntry {
   readonly id: string;
   readonly displayName?: string;
   readonly parameters?: unknown;
+  readonly variants?: unknown;
 }
 
 export interface CursorHostOptions {
@@ -117,9 +127,36 @@ export class LocalCursorHost {
     }
     const store = await open(cwd);
     try {
-      return await readAgentHistory(store, agentId);
+      const transcript = await this.transcript(store, agentId, cwd);
+      return await readAgentHistory(store, agentId, { transcript });
     } finally {
       await store.dispose?.().catch(() => undefined);
+    }
+  }
+
+  // Cursor's own transcript for an agent, which is where the owner's prompts actually live:
+  // the SDK's run event stream records the agent's side of the turn and the run's ids, and no
+  // user message at all.
+  //
+  // A transcript that is missing or unreadable yields NOTHING rather than throwing. It is the
+  // source for one field of one item; a worker whose transcript was pruned still has a history
+  // worth serving, and failing the whole read would turn a missing prompt into a missing
+  // conversation.
+  private async transcript(
+    store: LocalAgentStoreLike,
+    agentId: string,
+    cwd: string,
+  ): Promise<readonly CursorTranscriptExchange[]> {
+    const stateRoot = (store as { stateRoot?: unknown }).stateRoot;
+    const path = cursorTranscriptPath({
+      agentId,
+      workspaceRef: cwd,
+      ...(typeof stateRoot === "string" ? { stateRoot } : {}),
+    });
+    try {
+      return parseCursorTranscript(await readFile(path, "utf8"));
+    } catch {
+      return [];
     }
   }
 
@@ -146,6 +183,9 @@ export class LocalCursorHost {
         ...(contextParameter(item.parameters) === undefined
           ? {}
           : { contextLengths: contextParameter(item.parameters)!.values }),
+        ...(maxModeContextValues(item.parameters, item.variants).length === 0
+          ? {}
+          : { maxModeContextLengths: maxModeContextValues(item.parameters, item.variants) }),
       };
     });
   }
@@ -165,6 +205,7 @@ export class LocalCursorHost {
         id: item.id,
         ...(typeof item.displayName === "string" ? { displayName: item.displayName } : {}),
         parameters: item.parameters,
+        ...(item.variants === undefined ? {} : { variants: item.variants }),
       }]
       : []));
     return this.models_;

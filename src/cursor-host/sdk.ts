@@ -146,7 +146,9 @@ export interface CursorSdk {
   // Cursor.models.list() to discover valid selections." Present on builds that have it.
   readonly Cursor?: {
     readonly models?: {
-      list(): Promise<ReadonlyArray<{ id?: unknown; displayName?: unknown; parameters?: unknown }>>;
+      // `variants` names each (params -> tier) combination the model offers, including which
+      // of them are max mode. It is what makes a context value's PRICE readable.
+      list(): Promise<ReadonlyArray<{ id?: unknown; displayName?: unknown; parameters?: unknown; variants?: unknown }>>;
     };
   };
 }

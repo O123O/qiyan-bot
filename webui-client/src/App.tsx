@@ -114,7 +114,7 @@ const MAX_NUMBERED_LINES = 5_000;
 const TOP_PX = 120, BOTTOM_PX = 80;
 const RECOVERY_RETRY_MS = [500, 1_500, 3_000] as const;
 
-interface SessionOption { name: string; settable: boolean; requested: string | null; applied: string | null }
+interface SessionOption { name: string; settable: boolean; requested: string | null; applied: string | null; maxModeValues?: string[] }
 interface Session { nickname: string; mappingId: string; endpoint: string; provider: string; projectDir: string; lifecycleState: string; nativeStatus: string | null; activeTurnId: string | null; model: string | null; effort: string | null; options?: SessionOption[]; host: string; goal: WorkerGoal | null; }
 
 // A fixed order, so the strip does not reshuffle between providers, and only the options the
@@ -139,7 +139,14 @@ function optionCells(session: Session): Array<{ name: string; label: string; val
     // would assert a value nobody can see.
     const value = option.applied ?? option.requested ?? "not set";
     const pending = option.requested !== null && option.requested !== option.applied;
-    return [{ name, label: OPTION_LABELS[name] ?? name, value: pending ? `${value} → ${option.requested}` : value }];
+    // A value that changes the BILLING tier says so. Cursor's `1m` context is max mode, and it
+    // sat in this strip looking like a bigger number at the same price.
+    const maxMode = (candidate: string) => (option.maxModeValues ?? []).includes(candidate);
+    const mark = (candidate: string) => (maxMode(candidate) ? `${candidate} (max)` : candidate);
+    return [{
+      name, label: OPTION_LABELS[name] ?? name,
+      value: pending ? `${mark(value)} → ${mark(option.requested!)}` : mark(value),
+    }];
   });
 }
 interface Msg { id?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; turnOrder?: number; itemOrder?: number; }

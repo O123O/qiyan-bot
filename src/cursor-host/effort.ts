@@ -147,3 +147,27 @@ export function contextParameter(parameters: unknown): EffortParameter | undefin
   }
   return undefined;
 }
+
+// Which of a model's context values put it into MAX MODE, which is a pricing tier and not only
+// a size.
+//
+// This is the SDK's own rule, read from its resolver rather than guessed at: with no params it
+// returns false outright (`if (0 === e.length) return false`), and with params it is max mode
+// only when EVERY variant matching those params is `isMaxMode`. Applied to one value at a time,
+// that is: the value is max mode when it matches at least one variant and every variant it
+// matches is a max-mode one.
+//
+// So QiYan sends no params and gets the model's ordinary tier, and the owner who sets
+// `context_len` to a value in this list is changing what their turns cost. The panel and the
+// tool say so instead of listing it beside the ordinary value as if the two were alike.
+export function maxModeContextValues(parameters: unknown, variants: unknown): string[] {
+  const parameter = contextParameter(parameters);
+  if (parameter === undefined || !Array.isArray(variants)) return [];
+  const rows = variants as ReadonlyArray<{ params?: unknown; isMaxMode?: unknown }>;
+  return parameter.values.filter((value) => {
+    const matching = rows.filter((variant) => Array.isArray(variant?.params)
+      && (variant.params as ReadonlyArray<{ id?: unknown; value?: unknown }>)
+        .some((param) => param?.id === parameter.id && param?.value === value));
+    return matching.length > 0 && matching.every((variant) => variant.isMaxMode === true);
+  });
+}

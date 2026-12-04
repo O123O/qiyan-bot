@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readAgentHistory, type LocalAgentStoreLike } from "../../src/cursor-host/history.ts";
+import {
+  cursorTranscriptPath, parseCursorTranscript, readAgentHistory, type LocalAgentStoreLike,
+} from "../../src/cursor-host/history.ts";
 import type { AppError } from "../../src/core/errors.ts";
 
 // The SDK's local store keeps one `runs` row per turn and the SDK message stream in
@@ -181,4 +183,350 @@ test("a successful turn with no output is left empty, not annotated", async () =
     [{ runId: "q", turnNumber: 1, status: "finished", result: null }], {},
   ), "agent-1");
   assert.deepEqual(history[0]!.items, []);
+});
+
+// Cursor's run event stream records the agent's side of a turn and the run's ids, and -- on a
+// real, measured store -- no user message at all: its message types are request, status,
+// thinking, tool_call, assistant and usage, and `request` carries only ids. So the owner's own
+// words were absent from every turn this reader built, and a reload rebuilt the web panel out
+// of the worker's replies alone: every message the owner had sent vanished from the page.
+//
+// The prompts live in Cursor's own transcript instead, one JSON object per line.
+const TRANSCRIPT = [
+  { role: "user", message: { content: [{ type: "text", text: "<timestamp>Friday, Dec 4, 2026, 1:20 AM (UTC)</timestamp>\n<user_query>\nwhat is it\n</user_query>" }] } },
+  { role: "assistant", message: { content: [{ type: "text", text: "**Weighing the question**\nThe user asks what it is." }] } },
+  { role: "assistant", message: { content: [{ type: "text", text: "forty-two" }] } },
+].map((entry) => JSON.stringify(entry)).join("\n");
+
+test("the owner's words are taken from cursor's transcript, which is the only place they are", async () => {
+  const transcript = parseCursorTranscript(TRANSCRIPT);
+  // The envelope Cursor wraps a prompt in is not the owner's message: only what is inside
+  // `<user_query>` is, and the reasoning entry before the reply is not an answer.
+  assert.deepEqual(transcript, [{ request: "what is it", answer: "forty-two" }]);
+
+  const history = await readAgentHistory(
+    store([{ runId: "run-1", turnNumber: 1, status: "finished", result: "forty-two" }], { "run-1": [] }),
+    "agent-1",
+    { transcript },
+  );
+  assert.deepEqual(history[0]!.items, [
+    {
+      type: "userMessage", id: "run-1:request", text: "what is it", phase: "request",
+      content: [{ type: "text", text: "what is it" }],
+    },
+    { type: "agentMessage", id: "run-1:0", text: "forty-two", phase: "final_answer" },
+  ]);
+});
+
+test("without the transcript the same turn loses the owner's message entirely", async () => {
+  // The negative control for the test above: with the event stream a real store actually keeps,
+  // the prompt has nowhere else to come from. If this ever starts carrying a user message, the
+  // test above is passing for a reason other than the one it claims.
+  const history = await readAgentHistory(
+    store([{ runId: "run-1", turnNumber: 1, status: "finished", result: "forty-two" }], { "run-1": [] }),
+    "agent-1",
+  );
+  assert.deepEqual(history[0]!.items.map((item) => item.type), ["agentMessage"]);
+});
+
+test("a run is paired with the exchange its own answer identifies, not the one in its position", async () => {
+  // Measured on a real store: a cancelled first run leaves a run row and NO transcript entry,
+  // so the second run is the first exchange. Counting would hand every turn the previous
+  // owner's message.
+  const transcript = parseCursorTranscript([
+    { role: "user", message: { content: [{ type: "text", text: "<user_query>hi</user_query>" }] } },
+    { role: "assistant", message: { content: [{ type: "text", text: "Hello." }] } },
+  ].map((entry) => JSON.stringify(entry)).join("\n"));
+
+  const history = await readAgentHistory(store([
+    { runId: "run-1", turnNumber: 1, status: "cancelled", result: "" },
+    { runId: "run-2", turnNumber: 2, status: "finished", result: "Hello." },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[0]!.items.length, 0);
+  assert.equal(history[1]!.items.find((item) => item.type === "userMessage")?.text, "hi");
+});
+
+test("an interrupted turn keeps the message the owner sent it, which no answer can identify", async () => {
+  // Steering is the case this protects. Cursor records the steer's run with a LOWER turn number
+  // than the run it interrupted, while the transcript keeps the interrupted prompt where the
+  // owner typed it -- so the two lists disagree on order, and the abandoned prompt is reachable
+  // only as the exchange that never got an answer.
+  const transcript = parseCursorTranscript([
+    { role: "user", message: { content: [{ type: "text", text: "<user_query>sleep 25 then say SLEPT</user_query>" }] } },
+    { role: "user", message: { content: [{ type: "text", text: "<user_query>stop waiting, say REDIRECTED</user_query>" }] } },
+    { role: "assistant", message: { content: [{ type: "text", text: "REDIRECTED" }] } },
+  ].map((entry) => JSON.stringify(entry)).join("\n"));
+  assert.deepEqual(transcript.map((exchange) => exchange.answer), ["", "REDIRECTED"]);
+
+  const history = await readAgentHistory(store([
+    { runId: "run-steer", turnNumber: 1, status: "finished", result: "REDIRECTED" },
+    { runId: "run-abandoned", turnNumber: 2, status: "cancelled", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[0]!.items.find((item) => item.type === "userMessage")?.text, "stop waiting, say REDIRECTED");
+  assert.equal(history[1]!.items.find((item) => item.type === "userMessage")?.text, "sleep 25 then say SLEPT");
+});
+
+test("a finished run whose answer matches nothing reports no request rather than someone else's", async () => {
+  // The one failure that would be worse than the missing text this fixes: an answered turn that
+  // did not match must not fall through to the unanswered-exchange pass and be handed a prompt
+  // that belongs to a different turn.
+  const transcript = parseCursorTranscript([
+    { role: "user", message: { content: [{ type: "text", text: "<user_query>the abandoned one</user_query>" }] } },
+  ].map((entry) => JSON.stringify(entry)).join("\n"));
+
+  const history = await readAgentHistory(
+    store([{ runId: "run-1", turnNumber: 1, status: "finished", result: "an answer nothing in the transcript has" }], {}),
+    "agent-1",
+    { transcript },
+  );
+  assert.deepEqual(history[0]!.items.map((item) => item.type), ["agentMessage"]);
+});
+
+test("a torn last line costs that line, not the whole transcript", async () => {
+  // Cursor appends to this file while a turn runs, so a read can land mid-write.
+  const transcript = parseCursorTranscript(`${TRANSCRIPT}\n{"role":"user","mess`);
+  assert.deepEqual(transcript, [{ request: "what is it", answer: "forty-two" }]);
+});
+
+test("the transcript path sits beside the store's own root, not under it", () => {
+  assert.equal(
+    cursorTranscriptPath({
+      agentId: "agent-1",
+      workspaceRef: "/home/me/work",
+      stateRoot: "/home/me/.cursor/projects/home-me-work/sdk-agent-store/0bad1dea",
+    }),
+    "/home/me/.cursor/projects/home-me-work/agent-transcripts/agent-1/agent-1.jsonl",
+  );
+});
+
+const jsonl = (entries: ReadonlyArray<Record<string, unknown>>): string =>
+  entries.map((entry) => JSON.stringify(entry)).join("\n");
+const said = (role: string, text: string): Record<string, unknown> =>
+  ({ role, message: { content: [{ type: "text", text }] } });
+
+test("an unanswered prompt is claimed only when the two lists line up exactly", async () => {
+  // The pairing of unanswered runs to unanswered exchanges has no evidence of its own: it zips
+  // two orders together. One cancelled run that left NO transcript entry -- the measured case --
+  // shifts every later pairing by one, which would caption each abandoned turn with the next
+  // owner's message. A gap the owner can see beats a prompt they cannot check.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>the interrupted one</user_query>"),
+    said("user", "<user_query>steer: say REDIRECTED</user_query>"),
+    said("assistant", "REDIRECTED"),
+  ]));
+
+  const history = await readAgentHistory(store([
+    { runId: "run-gone", turnNumber: 1, status: "cancelled", result: "" },
+    { runId: "run-steer", turnNumber: 2, status: "finished", result: "REDIRECTED" },
+    { runId: "run-interrupted", turnNumber: 3, status: "cancelled", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[1]!.items.find((item) => item.type === "userMessage")?.text, "steer: say REDIRECTED");
+  // Two unanswered runs, one unanswered exchange: neither is guessed at.
+  assert.equal(history[0]!.items.length, 0);
+  assert.equal(history[2]!.items.length, 0);
+});
+
+test("a live prompt is never captioned onto an older cancelled turn", async () => {
+  // A running turn has no result either, and its prompt is in the transcript already. Leaving it
+  // out of the count did not help: the exchange stayed in the pool, so an older cancelled run
+  // claimed the message the owner had just sent -- and the live stream showed it a second time
+  // under the turn that really has it.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>do the thing (live, still running)</user_query>"),
+  ]));
+
+  const history = await readAgentHistory(store([
+    { runId: "run-gone", turnNumber: 1, status: "cancelled", result: "" },
+    { runId: "run-live", turnNumber: 2, status: "running", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[0]!.items.length, 0, "the cancelled turn must not claim the live prompt");
+  assert.equal(history[1]!.items.length, 0, "the live turn's prompt belongs to the stream, not the store");
+});
+
+test("a running turn alone takes nothing, so the stream's copy stays the only one", async () => {
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>do the thing</user_query>"),
+  ]));
+  const history = await readAgentHistory(
+    store([{ runId: "run-live", turnNumber: 1, status: "running", result: "" }], {}),
+    "agent-1",
+    { transcript },
+  );
+  assert.equal(history[0]!.items.length, 0);
+});
+
+test("a steer that is still running captions nothing, because the two lists are inverted", async () => {
+  // The counts agree here and the lists do not. Cursor records the steer's run with a LOWER
+  // turn number than the run it interrupted -- and an earlier clock, so time does not break the
+  // tie either -- while the transcript keeps the interrupted prompt where the owner typed it.
+  // Pairing by position would caption the interrupted turn with the LIVE steer message, which
+  // the stream is showing at that same moment under the turn that really has it.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>sleep 25 then say SLEPT</user_query>"),
+    said("user", "<user_query>stop waiting, say REDIRECTED</user_query>"),
+  ]));
+
+  const history = await readAgentHistory(store([
+    { runId: "run-steer-live", turnNumber: 2, status: "running", result: "" },
+    { runId: "run-interrupted", turnNumber: 3, status: "cancelled", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[1]!.items.length, 0, "the interrupted turn must not take the live steer message");
+  assert.equal(history[0]!.items.length, 0);
+});
+
+test("and once the steer answers, the interrupted turn gets its own message back", async () => {
+  // The gap above heals rather than persisting: the steer's answer identifies it by text, which
+  // leaves the turn it interrupted as the only candidate for the only abandoned prompt.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>sleep 25 then say SLEPT</user_query>"),
+    said("user", "<user_query>stop waiting, say REDIRECTED</user_query>"),
+    said("assistant", "REDIRECTED"),
+  ]));
+
+  const history = await readAgentHistory(store([
+    { runId: "run-steer", turnNumber: 2, status: "finished", result: "REDIRECTED" },
+    { runId: "run-interrupted", turnNumber: 3, status: "cancelled", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[0]!.items.find((item) => item.type === "userMessage")?.text, "stop waiting, say REDIRECTED");
+  assert.equal(history[1]!.items.find((item) => item.type === "userMessage")?.text, "sleep 25 then say SLEPT");
+});
+
+test("an empty exchange cannot pad the counts into a false agreement", async () => {
+  // The block Cursor writes itself sits BEFORE the owner's prompt, which is where the real file
+  // on disk puts it. It has no request, so it can caption nothing -- but while it was counted,
+  // it made two unanswered runs look like they matched two abandoned prompts, and the run that
+  // left no transcript entry at all took the other run's message.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<agent_transcripts>a block nobody typed</agent_transcripts>"),
+    said("user", "<user_query>the interrupted one</user_query>"),
+  ]));
+  assert.deepEqual(transcript.map((exchange) => exchange.request), ["", "the interrupted one"]);
+
+  const history = await readAgentHistory(store([
+    { runId: "run-interrupted", turnNumber: 1, status: "cancelled", result: "" },
+    { runId: "run-gone", turnNumber: 2, status: "cancelled", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[1]!.items.length, 0, "the run with no transcript entry must claim nothing");
+  assert.equal(history[0]!.items.length, 0, "and with the counts disagreeing, neither is guessed at");
+});
+
+test("a block cursor wrote itself is not rendered as something the owner said", async () => {
+  // Real data: a transcript on this machine carries a two-kilobyte `<agent_transcripts>` block
+  // as a `user` entry, directly before the owner's actual question. `<user_query>` is what tells
+  // the two apart, and every genuine prompt has one.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<agent_transcripts>\nsubagent output nobody typed\n</agent_transcripts>"),
+    said("user", "<user_query>what did it say</user_query>"),
+    said("assistant", "It said nothing."),
+  ]));
+  assert.deepEqual(transcript, [
+    { request: "", answer: "" },
+    { request: "what did it say", answer: "It said nothing." },
+  ]);
+});
+
+test("a transcript that never uses user_query still yields the owner's words", () => {
+  // The envelope-stripping fallback is kept for a Cursor that does not wrap prompts at all --
+  // requiring the tag unconditionally would trade one silent emptiness for another.
+  assert.deepEqual(parseCursorTranscript(jsonl([
+    said("user", "<timestamp>Friday</timestamp>\nplain words"),
+    said("assistant", "ok"),
+  ])), [{ request: "plain words", answer: "ok" }]);
+});
+
+test("a prompt this reader cannot unwrap still ends the exchange before it", async () => {
+  // An attachment-only prompt yields no text. Leaving its exchange open would file the reply to
+  // it as the PREVIOUS exchange's answer, and the run holding that reply would then be captioned
+  // with the previous owner's message.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>first question</user_query>"),
+    said("assistant", "first answer"),
+    { role: "user", message: { content: [{ type: "image", source: "a photo" }] } },
+    said("assistant", "second answer"),
+  ]));
+  assert.deepEqual(transcript, [
+    { request: "first question", answer: "first answer" },
+    { request: "", answer: "second answer" },
+  ]);
+
+  const history = await readAgentHistory(store([
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "first answer" },
+    { runId: "run-2", turnNumber: 2, status: "finished", result: "second answer" },
+  ], {}), "agent-1", { transcript });
+  assert.equal(history[0]!.items.find((item) => item.type === "userMessage")?.text, "first question");
+  assert.equal(history[1]!.items.filter((item) => item.type === "userMessage").length, 0);
+});
+
+test("an exact answer wins over an earlier prefix of it", async () => {
+  // Run order and transcript order diverge whenever a turn is steered, so the first candidate
+  // from the pointer is not always the right one.
+  const long = "The deployment finished and every health check came back green.";
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>the truncated one</user_query>"),
+    said("assistant", long.slice(0, 40)),
+    said("user", "<user_query>the whole one</user_query>"),
+    said("assistant", long),
+  ]));
+
+  const history = await readAgentHistory(
+    store([{ runId: "run-1", turnNumber: 1, status: "finished", result: long }], {}),
+    "agent-1",
+    { transcript },
+  );
+  assert.equal(history[0]!.items.find((item) => item.type === "userMessage")?.text, "the whole one");
+});
+
+test("a settled steer and the turn it interrupted do not trade messages", async () => {
+  // The inversion belongs to STEERING, not to being in progress: Cursor files the steer's run
+  // with a lower turn number than the run it interrupted, and that stays true after the steer
+  // settles. A steer that ends without a matched answer -- stopped, errored, or finished with
+  // no output -- is settled, unanswered and inverted, and pairing by position gave each turn
+  // the OTHER turn's message. Both texts are real things the owner sent, so the panel would
+  // have shown them nothing to notice.
+  //
+  // The steer names its own prompt in its event stream. Claiming it on that evidence takes the
+  // inverted pair off both lists and leaves the interrupted turn alone with its own message.
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>sleep 25 then say SLEPT</user_query>"),
+    said("user", "<user_query>stop waiting, say REDIRECTED</user_query>"),
+  ]));
+
+  const history = await readAgentHistory(store([
+    { runId: "run-steer", turnNumber: 2, status: "cancelled", result: "" },
+    { runId: "run-interrupted", turnNumber: 3, status: "cancelled", result: "" },
+  ], {
+    "run-steer": [sdkMessage({
+      type: "user",
+      message: { role: "user", content: [{ type: "text", text: "stop waiting, say REDIRECTED" }] },
+    })],
+  }), "agent-1", { transcript });
+
+  assert.equal(history[0]!.items.find((item) => item.type === "userMessage")?.text, "stop waiting, say REDIRECTED");
+  assert.equal(history[1]!.items.find((item) => item.type === "userMessage")?.text, "sleep 25 then say SLEPT");
+});
+
+test("without that evidence the same pair is declined rather than guessed at", async () => {
+  // Pass 0 claims nothing when the run has no event stream to name its prompt with. Two
+  // candidates then face two candidates, order is the half a count cannot check, and neither is
+  // written. (The one real store of fifteen whose steer goes unclaimed declines by the COUNT
+  // instead -- its exchange is missing from the transcript, so it is two against one.)
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>sleep 25 then say SLEPT</user_query>"),
+    said("user", "<user_query>stop waiting, say REDIRECTED</user_query>"),
+  ]));
+
+  const history = await readAgentHistory(store([
+    { runId: "run-steer", turnNumber: 2, status: "cancelled", result: "" },
+    { runId: "run-interrupted", turnNumber: 3, status: "cancelled", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.equal(history[0]!.items.length, 0);
+  assert.equal(history[1]!.items.length, 0);
 });

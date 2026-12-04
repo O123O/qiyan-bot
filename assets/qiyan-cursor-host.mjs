@@ -111,8 +111,19 @@ function contextParameter(parameters) {
   }
   return void 0;
 }
+function maxModeContextValues(parameters, variants) {
+  const parameter = contextParameter(parameters);
+  if (parameter === void 0 || !Array.isArray(variants)) return [];
+  const rows = variants;
+  return parameter.values.filter((value) => {
+    const matching = rows.filter((variant) => Array.isArray(variant?.params) && variant.params.some((param) => param?.id === parameter.id && param?.value === value));
+    return matching.length > 0 && matching.every((variant) => variant.isMaxMode === true);
+  });
+}
 
 // src/cursor-host/history.ts
+import { basename, dirname, join } from "node:path";
+import { homedir } from "node:os";
 function turnStatus(status) {
   const value = status.toLowerCase();
   if (value === "cancelled" || value === "canceled") return "interrupted";
@@ -131,6 +142,97 @@ function failureText(run) {
     return `This turn expired before it finished${reason === void 0 ? "" : `: ${reason}`}.`;
   }
   return `This turn failed${reason === void 0 ? " without a reported reason" : `: ${reason}`}.`;
+}
+function unwrapRequest(text, requireQuery) {
+  const queries = [...text.matchAll(/<user_query>([\s\S]*?)<\/user_query>/giu)].map((match) => (match[1] ?? "").trim()).filter((part) => part.length > 0);
+  if (queries.length > 0) return queries.join("\n\n");
+  if (requireQuery) return "";
+  return text.replace(/<timestamp>[\s\S]*?<\/timestamp>/giu, "").replace(/<user_info>[\s\S]*?<\/user_info>/giu, "").trim();
+}
+function entryText(message) {
+  if (typeof message !== "object" || message === null) return "";
+  const content = message.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((part) => typeof part === "object" && part !== null && typeof part.text === "string" ? part.text : "").join("");
+}
+function parseCursorTranscript(text) {
+  const lines = text.split("\n").flatMap((line) => {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) return [];
+    try {
+      const entry = JSON.parse(trimmed);
+      return typeof entry === "object" && entry !== null ? [entry] : [];
+    } catch {
+      return [];
+    }
+  });
+  const requireQuery = lines.some((entry) => entry.role === "user" && /<user_query>/iu.test(entryText(entry.message)));
+  const exchanges = [];
+  for (const entry of lines) {
+    if (entry.role === "user") {
+      exchanges.push({ request: unwrapRequest(entryText(entry.message), requireQuery), answers: [] });
+      continue;
+    }
+    if (entry.role !== "assistant") continue;
+    const open = exchanges.at(-1);
+    const body = entryText(entry.message).trim();
+    if (open && body.length > 0) open.answers.push(body);
+  }
+  return exchanges.map((exchange) => ({ request: exchange.request, answer: exchange.answers.at(-1) ?? "" }));
+}
+function cursorTranscriptPath(input) {
+  const file = join("agent-transcripts", input.agentId, `${input.agentId}.jsonl`);
+  const root = input.stateRoot;
+  if (typeof root === "string" && root.length > 0) {
+    const parent = dirname(root);
+    if (basename(parent) === "sdk-agent-store") return join(dirname(parent), file);
+    if (basename(root) === "sdk-agent-store") return join(dirname(root), file);
+  }
+  const slug = input.workspaceRef.replace(/[^a-zA-Z0-9]/gu, "-").replace(/-+/gu, "-").replace(/^-+|-+$/gu, "");
+  return join(homedir(), ".cursor", "projects", slug, file);
+}
+function matchRequests(runs, exchanges, ownRequest) {
+  const requests = /* @__PURE__ */ new Map();
+  const claimed = /* @__PURE__ */ new Set();
+  for (const run of runs) {
+    const own = ownRequest(run.runId).trim();
+    if (own.length === 0) continue;
+    const index = exchanges.findIndex((exchange, at) => !claimed.has(at) && exchange.request === own);
+    if (index === -1) continue;
+    claimed.add(index);
+    requests.set(run.runId, own);
+  }
+  let next = 0;
+  for (const run of runs) {
+    if (requests.has(run.runId)) continue;
+    const target = String(run.result ?? "").trim();
+    if (target.length === 0) continue;
+    const exact = findExchange(exchanges, next, (answer) => answer === target);
+    const index = exact ?? findExchange(exchanges, next, (answer) => (
+      // The prefix arms cover a stored `result` that is a trimmed or extended copy of the
+      // transcript's text; the length floor keeps a short, common reply ("Yes.") from matching
+      // the wrong exchange by prefix.
+      Math.min(answer.length, target.length) >= 32 && (answer.startsWith(target) || target.startsWith(answer))
+    ));
+    if (index === void 0) continue;
+    next = index + 1;
+    claimed.add(index);
+    requests.set(run.runId, exchanges[index]?.request ?? "");
+  }
+  const abandoned = exchanges.map((exchange, index) => ({ exchange, index })).filter(({ exchange, index }) => exchange.answer.length === 0 && exchange.request.length > 0 && !claimed.has(index));
+  const unanswered = runs.filter((run) => !requests.has(run.runId) && String(run.result ?? "").trim().length === 0);
+  const settled = unanswered.every((run) => turnStatus(run.status) !== "inProgress");
+  if (settled && unanswered.length === 1 && abandoned.length === 1) {
+    requests.set(unanswered[0].runId, abandoned[0].exchange.request);
+  }
+  return requests;
+}
+function findExchange(exchanges, from, matches) {
+  for (let index = from; index < exchanges.length; index += 1) {
+    if (matches(exchanges[index]?.answer ?? "")) return index;
+  }
+  return void 0;
 }
 function requestText(events) {
   for (const event of events) {
@@ -182,12 +284,22 @@ async function readAgentHistory(store, agentId, options = {}) {
   }
   const ordered = [...runs].sort((left, right) => left.turnNumber - right.turnNumber);
   const turns = [];
+  const read = /* @__PURE__ */ new Map();
   for (const run of ordered) {
     const events = (await store.runEvents.list({
       runId: run.runId,
       ...options.eventLimit === void 0 ? {} : { limit: options.eventLimit }
     })).items;
-    const request = requestText(events);
+    read.set(run.runId, { request: requestText(events), answers: answerTexts(run.result, events) });
+  }
+  const requests = matchRequests(
+    ordered,
+    options.transcript ?? [],
+    (runId) => read.get(runId)?.request ?? ""
+  );
+  for (const run of ordered) {
+    const own = read.get(run.runId);
+    const request = (own?.request ?? "") || requests.get(run.runId) || "";
     const items = [];
     if (request.length > 0) {
       items.push({
@@ -198,7 +310,7 @@ async function readAgentHistory(store, agentId, options = {}) {
         content: [{ type: "text", text: request }]
       });
     }
-    const answers = answerTexts(run.result, events);
+    const answers = [...own?.answers ?? []];
     if (answers.length === 0 && endedBadly(run.status)) answers.push(failureText(run));
     answers.forEach((text, index) => {
       items.push({
@@ -220,6 +332,9 @@ async function readAgentHistory(store, agentId, options = {}) {
   }
   return turns;
 }
+
+// src/cursor-host/host.ts
+import { readFile } from "node:fs/promises";
 
 // src/cursor-host/session.ts
 var CURSOR_SETTING_SOURCES = ["all"];
@@ -504,9 +619,31 @@ var LocalCursorHost = class {
     }
     const store = await open(cwd);
     try {
-      return await readAgentHistory(store, agentId);
+      const transcript = await this.transcript(store, agentId, cwd);
+      return await readAgentHistory(store, agentId, { transcript });
     } finally {
       await store.dispose?.().catch(() => void 0);
+    }
+  }
+  // Cursor's own transcript for an agent, which is where the owner's prompts actually live:
+  // the SDK's run event stream records the agent's side of the turn and the run's ids, and no
+  // user message at all.
+  //
+  // A transcript that is missing or unreadable yields NOTHING rather than throwing. It is the
+  // source for one field of one item; a worker whose transcript was pruned still has a history
+  // worth serving, and failing the whole read would turn a missing prompt into a missing
+  // conversation.
+  async transcript(store, agentId, cwd) {
+    const stateRoot = store.stateRoot;
+    const path = cursorTranscriptPath({
+      agentId,
+      workspaceRef: cwd,
+      ...typeof stateRoot === "string" ? { stateRoot } : {}
+    });
+    try {
+      return parseCursorTranscript(await readFile(path, "utf8"));
+    } catch {
+      return [];
     }
   }
   // The account's model catalogue, asked of Cursor rather than assumed. Reporting only the
@@ -527,7 +664,8 @@ var LocalCursorHost = class {
         // refuses by name instead of accepting a setting with nowhere to go.
         supportedReasoningEfforts: parameter === void 0 ? [] : CANONICAL_EFFORTS.map((reasoningEffort) => ({ reasoningEffort })),
         ...parameter === void 0 ? {} : { effortParameter: parameter },
-        ...contextParameter(item.parameters) === void 0 ? {} : { contextLengths: contextParameter(item.parameters).values }
+        ...contextParameter(item.parameters) === void 0 ? {} : { contextLengths: contextParameter(item.parameters).values },
+        ...maxModeContextValues(item.parameters, item.variants).length === 0 ? {} : { maxModeContextLengths: maxModeContextValues(item.parameters, item.variants) }
       };
     });
   }
@@ -544,7 +682,8 @@ var LocalCursorHost = class {
     this.models_ = items.flatMap((item) => typeof item.id === "string" && item.id.length > 0 ? [{
       id: item.id,
       ...typeof item.displayName === "string" ? { displayName: item.displayName } : {},
-      parameters: item.parameters
+      parameters: item.parameters,
+      ...item.variants === void 0 ? {} : { variants: item.variants }
     }] : []);
     return this.models_;
   }
@@ -690,11 +829,11 @@ var LocalCursorHost = class {
 };
 
 // src/cursor-host/requirements.ts
-import { readFile } from "node:fs/promises";
+import { readFile as readFile2 } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { homedir } from "node:os";
-import { join } from "node:path";
-var CURSOR_SDK_AUTH_PATH = join(homedir(), ".cursor", "sdk", "auth.json");
+import { homedir as homedir2 } from "node:os";
+import { join as join2 } from "node:path";
+var CURSOR_SDK_AUTH_PATH = join2(homedir2(), ".cursor", "sdk", "auth.json");
 async function loadCursorSdk(importer) {
   let module;
   try {
@@ -716,7 +855,7 @@ async function readCursorApiKey(path = CURSOR_SDK_AUTH_PATH, env = process.env) 
   if (fromEnv) return { apiKey: fromEnv };
   let raw;
   try {
-    raw = await readFile(path, "utf8");
+    raw = await readFile2(path, "utf8");
   } catch {
     throw new AppError(
       "CONFIGURATION_ERROR",

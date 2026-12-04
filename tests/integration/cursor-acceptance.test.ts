@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { WebSocket } from "ws";
 import type { AssistantToolName, ToolHandler } from "../../src/assistant/tools.ts";
 import type { ConversationBinding, JsonValue } from "../../src/chat-apps/shared/binding.ts";
 import type { ChatAdapter } from "../../src/chat-apps/shared/contracts.ts";
@@ -441,6 +442,49 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
       .messages ?? []).slice(-6),
   }));
 
+
+  // ---- 6b. what a RELOAD shows. This is the page's own history endpoint, the one the client
+  // calls on mount, and it is served from Cursor's stored conversation rather than from the
+  // live stream the open page was following.
+  //
+  // It is asserted separately because the two paths failed differently: the live stream carried
+  // the owner's messages and the stored one did not, so everything above passed while reloading
+  // the page erased every message the owner had ever sent. Cursor's run event stream has no
+  // user message in it at all; the prompts come from its own transcript.
+  //
+  // Done the way the client does it: the page subscribes over the WebSocket first and reads its
+  // history with the subscription it was given, so this exercises the real reload path rather
+  // than a convenient shortcut around it.
+  const socket = new WebSocket(`${base.replace("http", "ws")}/ws?token=${webToken}`);
+  const subscriptionId = await new Promise<string>((resolve, reject) => {
+    const fail = setTimeout(() => reject(new Error("the web socket never confirmed a subscription")), 30_000);
+    socket.on("error", (error) => { clearTimeout(fail); reject(error); });
+    socket.on("open", () => socket.send(JSON.stringify({
+      type: "worker/subscribe", nickname, requestId: crypto.randomUUID(),
+    })));
+    socket.on("message", (data) => {
+      const event = JSON.parse(String(data)) as { type?: string; subscriptionId?: string; reason?: string };
+      if (event.type === "worker/subscribed" && typeof event.subscriptionId === "string") {
+        clearTimeout(fail);
+        resolve(event.subscriptionId);
+      }
+      if (event.type === "worker/error") { clearTimeout(fail); reject(new Error(`subscribe failed: ${event.reason}`)); }
+    });
+  });
+  const reloaded = await fetch(
+    `${base}/api/sessions/${encodeURIComponent(nickname)}/messages`
+    + `?limit=20&subscriptionId=${subscriptionId}&token=${webToken}`,
+  );
+  assert.equal(reloaded.status, 200, "the page's own history endpoint must answer");
+  const reloadedMessages = ((await reloaded.json()) as {
+    messages?: Array<{ role?: string; body?: string }>;
+  }).messages ?? [];
+  const ownWords = reloadedMessages.filter((message) => message.role === "you").map((message) => message.body ?? "");
+  assert.ok(ownWords.some((body) => body.includes("WEBOK")),
+    `a reload lost the owner's own messages: ${JSON.stringify(reloadedMessages.slice(-8))}`);
+  assert.ok(ownWords.some((body) => body.includes("ACCEPTED")),
+    `a reload kept only the last prompt: ${JSON.stringify(ownWords)}`);
+  socket.close();
 
   // ---- 7. and the worker is left clean: idle, and therefore swappable
   const final = await call("get_session_status", { nickname });

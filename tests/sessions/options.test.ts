@@ -458,3 +458,33 @@ test("sessions held back during one refresh are served by a single re-run", asyn
   }
   assert.equal(fetches, 2, "the first fetch, then one re-run covering both held sessions");
 });
+
+test("a context length that switches the model into max mode is marked, and the others are not", async () => {
+  // Cursor's `1m` is not a bigger window at the same price: it is a billing tier. The panel and
+  // the tool listed it beside `300k` with nothing to tell them apart, so choosing it read as a
+  // context tweak.
+  const { service: sessions } = service({
+    models: { cursor: [{ ...CURSOR[0]!, maxModeContextLengths: ["1m"] }] },
+    settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+
+  const [context] = await sessions.optionsForIdentity("cursor", "t", "m", "context_len");
+  assert.deepEqual(context!.values, ["300k", "1m"]);
+  assert.deepEqual(context!.maxModeValues, ["1m"]);
+  assert.match(context!.note ?? "", /1m switch(es)? this model into max mode/u);
+
+  // The option that costs nothing extra carries no warning, so the warning keeps its meaning.
+  const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
+  assert.equal(effort!.maxModeValues, undefined);
+});
+
+test("a model whose catalogue marks no max mode carries no cost note", async () => {
+  const { service: sessions } = service({
+    models: { cursor: CURSOR }, settable: { cursor: ["model", "effort", "context_len"] },
+    observed: { model: "kimi-k3" },
+  });
+  const [context] = await sessions.optionsForIdentity("cursor", "t", "m", "context_len");
+  assert.equal(context!.maxModeValues, undefined);
+  assert.equal(context!.note, undefined);
+});

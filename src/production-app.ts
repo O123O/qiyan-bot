@@ -5233,13 +5233,19 @@ export async function buildProductionApp(
         const identity = args.nickname === "assistant"
           ? (() => { const it = registry.snapshot().assistant; return { endpoint: it.endpoint, thread_id: it.thread_id, mapping_id: assistantMappingId }; })()
           : undefined;
-        if (identity) await sessions.setOptionForIdentity(identity.endpoint, identity.thread_id, identity.mapping_id, args.option, args.value);
+        let view;
+        if (identity) view = await sessions.setOptionForIdentity(identity.endpoint, identity.thread_id, identity.mapping_id, args.option, args.value);
         else {
-          await sessions.setOption(args.nickname, args.option, args.value);
+          view = await sessions.setOption(args.nickname, args.option, args.value);
           dashboardStore.markDirty();
           await renderDashboardSafely();
         }
-        const body = `${args.nickname} will use ${args.option} ${args.value} on its next turn`;
+        // A value that moves the provider to a higher billing tier says so in the notice. On
+        // Cursor, `context_len: 1m` is max mode, and the owner reading "will use context_len 1m"
+        // has no way to tell that from a free size change.
+        const costs = (view.maxModeValues ?? []).includes(args.value);
+        const body = `${args.nickname} will use ${args.option} ${args.value} on its next turn`
+          + (costs ? ` -- ${args.value} is max mode, which is billed at a higher rate` : "");
         prepareToolSystemNotice(context.operationId, context.attemptId, body);
         refreshOptionProjectionFor(identity?.endpoint ?? registry.get(args.nickname)?.endpoint);
         return { pending: true };

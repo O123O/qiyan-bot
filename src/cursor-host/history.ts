@@ -1,4 +1,6 @@
 import { AppError } from "../core/errors.ts";
+import { basename, dirname, join } from "node:path";
+import { homedir } from "node:os";
 
 // A Cursor agent's own conversation, read from the SDK's local store.
 //
@@ -98,6 +100,233 @@ function failureText(run: RunDocument): string {
   return `This turn failed${reason === undefined ? " without a reported reason" : `: ${reason}`}.`;
 }
 
+// One committed exchange in Cursor's own transcript: what the owner asked, and the last thing
+// the agent said in reply.
+export interface CursorTranscriptExchange {
+  readonly request: string;
+  readonly answer: string;
+}
+
+// The owner's words, unwrapped from the envelope Cursor stores them in.
+//
+// Cursor does not persist the prompt as the owner typed it. It stores the string it sent the
+// model: a `<timestamp>` line, sometimes a `<user_info>` block, and the real text inside
+// `<user_query>`. Rendering the envelope would put a wall of machine text where the owner's
+// sentence belongs.
+//
+// `<user_query>` is also the only thing that tells a prompt apart from a `user` entry CURSOR
+// wrote. Those exist: a real transcript on this machine carries a two-kilobyte
+// `<agent_transcripts>` block as a `user` entry, directly before the owner's actual question.
+// Taking the fallback for it would caption a machine's context dump onto the panel as something
+// the owner said. So where a transcript uses `<user_query>` at all, an entry without one is not
+// the owner speaking; the stripping fallback is kept only for a transcript that uses it
+// nowhere, which is the shape an older or newer Cursor could still write.
+function unwrapRequest(text: string, requireQuery: boolean): string {
+  const queries = [...text.matchAll(/<user_query>([\s\S]*?)<\/user_query>/giu)]
+    .map((match) => (match[1] ?? "").trim())
+    .filter((part) => part.length > 0);
+  if (queries.length > 0) return queries.join("\n\n");
+  if (requireQuery) return "";
+  return text
+    .replace(/<timestamp>[\s\S]*?<\/timestamp>/giu, "")
+    .replace(/<user_info>[\s\S]*?<\/user_info>/giu, "")
+    .trim();
+}
+
+function entryText(message: unknown): string {
+  if (typeof message !== "object" || message === null) return "";
+  const content = (message as { content?: unknown }).content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => (typeof part === "object" && part !== null && typeof (part as { text?: unknown }).text === "string"
+      ? (part as { text: string }).text
+      : ""))
+    .join("");
+}
+
+// Cursor's `agent-transcripts/<agentId>/<agentId>.jsonl`, one JSON object per line, in order.
+//
+// A `user` line opens an exchange and every `assistant` line until the next `user` belongs to
+// it. Those assistant lines are NOT all answers -- a reasoning model writes its thinking
+// summaries as assistant entries too, and only the last one is the reply the owner received --
+// so the last is what identifies the exchange below.
+export function parseCursorTranscript(text: string): CursorTranscriptExchange[] {
+  const lines = text.split("\n").flatMap((line) => {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) return [];
+    // A half-written last line is skipped, not fatal: Cursor appends to this file while a turn
+    // runs, and refusing the whole transcript over one torn line would lose every prompt in it.
+    try {
+      const entry: unknown = JSON.parse(trimmed);
+      return typeof entry === "object" && entry !== null ? [entry as { role?: unknown; message?: unknown }] : [];
+    } catch { return []; }
+  });
+  const requireQuery = lines.some((entry) => entry.role === "user" && /<user_query>/iu.test(entryText(entry.message)));
+  const exchanges: Array<{ request: string; answers: string[] }> = [];
+  for (const entry of lines) {
+    if (entry.role === "user") {
+      // ALWAYS opened, even when nothing readable comes out of it. A user entry this reader
+      // cannot unwrap -- an attachment-only prompt, a block Cursor wrote itself -- still ENDS
+      // the exchange before it. Letting the replies that follow fall into the previous exchange
+      // would overwrite its answer with the answer to a different question, and the run holding
+      // that answer would then be captioned with the previous owner's message.
+      exchanges.push({ request: unwrapRequest(entryText(entry.message), requireQuery), answers: [] });
+      continue;
+    }
+    if (entry.role !== "assistant") continue;
+    const open = exchanges.at(-1);
+    const body = entryText(entry.message).trim();
+    // Not every assistant entry is an answer: a reasoning model writes its thinking summaries as
+    // assistant entries too, and only the last one is the reply the owner received.
+    if (open && body.length > 0) open.answers.push(body);
+  }
+  return exchanges.map((exchange) => ({ request: exchange.request, answer: exchange.answers.at(-1) ?? "" }));
+}
+
+// Where Cursor keeps that transcript for an agent.
+//
+// Derived from the store's OWN `stateRoot` where it has one, because that path is a fact this
+// process was handed rather than a guess: it is `<project>/sdk-agent-store/<workspace hash>`,
+// and the transcripts sit beside `sdk-agent-store`, not under it. The fallback repeats the
+// SDK's published slug rule against `~/.cursor/projects`, which is what `SqliteLocalAgentStore`
+// itself does when it builds that root.
+export function cursorTranscriptPath(input: {
+  readonly agentId: string;
+  readonly workspaceRef: string;
+  readonly stateRoot?: string;
+}): string {
+  const file = join("agent-transcripts", input.agentId, `${input.agentId}.jsonl`);
+  const root = input.stateRoot;
+  if (typeof root === "string" && root.length > 0) {
+    const parent = dirname(root);
+    if (basename(parent) === "sdk-agent-store") return join(dirname(parent), file);
+    if (basename(root) === "sdk-agent-store") return join(dirname(root), file);
+  }
+  const slug = input.workspaceRef.replace(/[^a-zA-Z0-9]/gu, "-").replace(/-+/gu, "-").replace(/^-+|-+$/gu, "");
+  return join(homedir(), ".cursor", "projects", slug, file);
+}
+
+// Pairs each run with the exchange that produced it, by matching the run's own `result` against
+// the transcript's answers.
+//
+// Position alone will not do it, in either direction. A cancelled turn can leave a run row and
+// no transcript entry at all -- measured on a real worker whose first run was cancelled and
+// wrote nothing -- and steering reorders the two lists against each other: the steer's run is
+// recorded with a LOWER turn number than the run it interrupted, while the transcript keeps the
+// interrupted prompt in the place the owner typed it. So the Nth run is not the Nth exchange.
+//
+// Matching on the answer text is self-checking, and it runs first. What is left over is the
+// second pass: an exchange with NO answer is a prompt that was never replied to, which is
+// exactly what a cancelled or failed run is, so those are paired off in order. A run whose
+// answer matched nothing reports no request rather than the WRONG owner's message, which is the
+// one failure that would be worse than the missing text this fixes.
+function matchRequests(
+  runs: readonly RunDocument[],
+  exchanges: readonly CursorTranscriptExchange[],
+  ownRequest: (runId: string) => string,
+): Map<string, string> {
+  const requests = new Map<string, string>();
+  const claimed = new Set<number>();
+  // Pass 0: a run that carries the owner's words in its OWN event stream identifies its
+  // exchange by them. This is the steer, and it is the whole reason the lists below can be out
+  // of order -- Cursor files a steer's run with a lower turn number than the run it interrupted.
+  // Claiming it here on evidence takes the inverted pair off BOTH lists, which leaves the turn
+  // it interrupted alone with its own prompt instead of trading messages with it.
+  //
+  // Measured: the steer's user event text is exactly the exchange's unwrapped request in 14 of
+  // the 15 real stores on this machine that have one, and in the 15th the exchange is not in
+  // the transcript at all, so nothing matches and nothing is claimed.
+  for (const run of runs) {
+    const own = ownRequest(run.runId).trim();
+    if (own.length === 0) continue;
+    const index = exchanges.findIndex((exchange, at) => !claimed.has(at) && exchange.request === own);
+    if (index === -1) continue;
+    claimed.add(index);
+    requests.set(run.runId, own);
+  }
+  let next = 0;
+  for (const run of runs) {
+    if (requests.has(run.runId)) continue;
+    const target = String(run.result ?? "").trim();
+    if (target.length === 0) continue;
+    // Exact first, across the whole remaining list, and only then a prefix. The loop used to
+    // break on whichever came first from the pointer, so a 32-character prefix match could beat
+    // an exact match further along -- and run order diverges from transcript order whenever a
+    // turn is steered, which is exactly when that can happen.
+    const exact = findExchange(exchanges, next, (answer) => answer === target);
+    const index = exact ?? findExchange(exchanges, next, (answer) =>
+      // The prefix arms cover a stored `result` that is a trimmed or extended copy of the
+      // transcript's text; the length floor keeps a short, common reply ("Yes.") from matching
+      // the wrong exchange by prefix.
+      Math.min(answer.length, target.length) >= 32
+      && (answer.startsWith(target) || target.startsWith(answer)));
+    if (index === undefined) continue;
+    next = index + 1;
+    claimed.add(index);
+    requests.set(run.runId, exchanges[index]?.request ?? "");
+  }
+  // Both sides of the guard below must describe the SAME population, or the count stops being
+  // evidence of anything.
+  //
+  // An exchange with no request can caption nothing -- it is a block Cursor wrote itself, or a
+  // prompt this reader could not unwrap -- so it is not a candidate. Dropping it is also what
+  // keeps the guard honest when it DID belong to a run: that run is still counted below, the
+  // two numbers disagree, and the pass refuses rather than shifting every later pairing.
+  const abandoned = exchanges
+    .map((exchange, index) => ({ exchange, index }))
+    .filter(({ exchange, index }) =>
+      exchange.answer.length === 0 && exchange.request.length > 0 && !claimed.has(index));
+  // EVERY run that produced no answer is counted, whatever its status, because every one of
+  // them could have left an unanswered prompt behind. A run that DID answer but matched nothing
+  // is not: that is a matching gap, not an abandoned turn, and it already had its chance above.
+  const unanswered = runs.filter((run) =>
+    !requests.has(run.runId) && String(run.result ?? "").trim().length === 0);
+  // And only when nothing is still moving, and the two lists line up EXACTLY.
+  //
+  // This pass has no evidence of its own: it zips runs in turn order against exchanges in
+  // transcript order, so it is sound only when both lists hold the same turns in the same
+  // order. Two things break that, and a count can detect only one of them.
+  //
+  // LENGTH: a cancelled run can leave a run row and no transcript entry at all, and one such
+  // run shifts every later pairing by one, captioning each abandoned turn with the next owner's
+  // message.
+  //
+  // ORDER: a steer and the turn it interrupted can both be unanswered, and then the counts
+  // agree while the lists are inverted -- Cursor records the steer's run with a LOWER turn
+  // number than the run it interrupted, and with an earlier clock too (measured on a real
+  // steered store: the steer's run started at ...147571 and the run it interrupted at
+  // ...149483), so sorting by time does not recover the truth either. Each turn would be
+  // captioned with the other turn's message, and both texts are real things the owner sent, so
+  // there is nothing in the panel to tell them it happened.
+  //
+  // Pass 0 takes that pair off both lists wherever the steer's own event stream names it. What
+  // is left is guarded twice: nothing in progress, and one candidate on each side.
+  //
+  // And ONE candidate on each side. Order is the half a count cannot check, and with a single
+  // candidate each an inversion is impossible by construction. A steer is already off both
+  // lists by then -- pass 0 claimed it on evidence -- so what reaches here is a conversation
+  // with exactly one unanswered turn and exactly one unanswered prompt, which is every case in
+  // the real stores on this machine. More than one of either is the arrangement with no
+  // evidence behind it, and it is declined.
+  const settled = unanswered.every((run) => turnStatus(run.status) !== "inProgress");
+  if (settled && unanswered.length === 1 && abandoned.length === 1) {
+    requests.set(unanswered[0]!.runId, abandoned[0]!.exchange.request);
+  }
+  return requests;
+}
+
+function findExchange(
+  exchanges: readonly CursorTranscriptExchange[],
+  from: number,
+  matches: (answer: string) => boolean,
+): number | undefined {
+  for (let index = from; index < exchanges.length; index += 1) {
+    if (matches(exchanges[index]?.answer ?? "")) return index;
+  }
+  return undefined;
+}
+
 // The owner's own words for a run, from the first user message in its event stream.
 function requestText(events: ReadonlyArray<{ payload: unknown }>): string {
   for (const event of events) {
@@ -166,7 +395,12 @@ function epochMs(value: number | null | undefined): number | undefined {
 export async function readAgentHistory(
   store: LocalAgentStoreLike,
   agentId: string,
-  options: { readonly eventLimit?: number } = {},
+  options: {
+    readonly eventLimit?: number;
+    // Cursor's own transcript for this agent, already parsed. Injected rather than read here so
+    // this function stays free of the filesystem and the pairing stays testable.
+    readonly transcript?: readonly CursorTranscriptExchange[];
+  } = {},
 ): Promise<CursorHistoryTurn[]> {
   let runs;
   try {
@@ -181,12 +415,35 @@ export async function readAgentHistory(
   }
   const ordered = [...runs].sort((left, right) => left.turnNumber - right.turnNumber);
   const turns: CursorHistoryTurn[] = [];
+  // Every run's stream is read BEFORE the turns are built, because the pairing needs it: a
+  // steered run names its own prompt in its event stream, and that is the evidence that keeps
+  // the steer and the turn it interrupted from trading messages.
+  //
+  // Only what each stream YIELDS is kept, never the stream. A short answer arrives as dozens of
+  // token-level deltas, so holding every run's raw events for the length of the call would make
+  // a long worker's reload cost memory in proportion to its whole history; these two strings
+  // are what the turns are built from either way. Same reads as before, ordered so the matcher
+  // can see them.
+  const read = new Map<string, { request: string; answers: string[] }>();
   for (const run of ordered) {
     const events = (await store.runEvents.list({
       runId: run.runId,
       ...(options.eventLimit === undefined ? {} : { limit: options.eventLimit }),
     })).items;
-    const request = requestText(events);
+    read.set(run.runId, { request: requestText(events), answers: answerTexts(run.result, events) });
+  }
+  const requests = matchRequests(ordered, options.transcript ?? [],
+    (runId) => read.get(runId)?.request ?? "");
+  for (const run of ordered) {
+    const own = read.get(run.runId);
+    // The event stream FIRST, and Cursor's transcript when it has nothing.
+    //
+    // Measured against a real worker: the stored stream carries no user message whatsoever --
+    // its types are request, status, thinking, tool_call, assistant, usage, and `request` holds
+    // only ids. So every reload rebuilt the panel out of the worker's replies alone and the
+    // owner's own messages vanished. The event stream is still consulted first because a
+    // version of the SDK that does record the prompt there needs no transcript to be right.
+    const request = (own?.request ?? "") || requests.get(run.runId) || "";
     const items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown }> = [];
     if (request.length > 0) {
       // A userMessage carries `content` as typed parts, NOT a bare `text` field: the reader that
@@ -197,7 +454,7 @@ export async function readAgentHistory(
         content: [{ type: "text", text: request }],
       });
     }
-    const answers = answerTexts(run.result, events);
+    const answers = [...(own?.answers ?? [])];
     if (answers.length === 0 && endedBadly(run.status)) answers.push(failureText(run));
     answers.forEach((text, index) => {
       items.push({

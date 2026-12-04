@@ -69,7 +69,11 @@ export interface WebSessionSummary {
   // Every settable option this session's CURRENT model declares, or undefined when the
   // projection has not been refreshed yet -- which the panel shows as unknown rather than as
   // "this model has no options".
-  options?: Array<{ name: string; settable: boolean; requested: string | null; applied: string | null }>;
+  options?: Array<{
+    name: string; settable: boolean; requested: string | null; applied: string | null;
+    // Values that cost more, not just values that differ. The panel marks them.
+    maxModeValues?: readonly string[];
+  }>;
   host: string;
   goal: { objective: string; status: string } | null;
 }

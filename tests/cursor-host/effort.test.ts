@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { LocalCursorHost } from "../../src/cursor-host/host.ts";
-import { declaredEffortValues, effortParameter, resolveEffort } from "../../src/cursor-host/effort.ts";
+import {
+  declaredEffortValues, effortParameter, maxModeContextValues, resolveEffort,
+} from "../../src/cursor-host/effort.ts";
 import type { CursorAgent, CursorRun, CursorRunResult, CursorSdk } from "../../src/cursor-host/sdk.ts";
 
 // A catalogue-bearing stand-in. The session fakes elsewhere have no `Cursor.models`, because
@@ -163,4 +165,37 @@ test("a model with no context parameter refuses one by name", async () => {
   await host.open({ sessionId: "s1", cwd: "/w", model: "gemini-3.1-pro" });
 
   await assert.rejects(host.send("s1", "u1", "hi", { contextLen: "1m" }), /no context length/u);
+});
+
+// Max mode is a BILLING tier, and Cursor's catalogue hides it one level down from the values
+// the owner picks between: `context` offers `272k` and `1m` side by side, and only the model's
+// variants say that every `1m` of them is `isMaxMode`.
+//
+// The rule below is the SDK resolver's own, read from its bundle: no params means max mode is
+// off outright, and with params it is on only when EVERY matching variant is a max-mode one.
+test("a context value is called max mode only when every variant it selects is one", () => {
+  const parameters = [{ id: "context", values: [{ value: "272k" }, { value: "1m" }] }];
+  const variants = [
+    { params: [{ id: "context", value: "272k" }, { id: "reasoning", value: "high" }] },
+    { params: [{ id: "context", value: "1m" }, { id: "reasoning", value: "low" }], isMaxMode: true },
+    { params: [{ id: "context", value: "1m" }, { id: "reasoning", value: "high" }], isMaxMode: true },
+  ];
+  assert.deepEqual(maxModeContextValues(parameters, variants), ["1m"]);
+});
+
+test("a value with one ordinary variant among its max-mode ones is not called max mode", () => {
+  // Over-claiming here would put a cost warning on a setting that has none, and an owner who
+  // learns the warning is wrong stops reading it on the value that does cost.
+  const parameters = [{ id: "context", values: [{ value: "1m" }] }];
+  assert.deepEqual(maxModeContextValues(parameters, [
+    { params: [{ id: "context", value: "1m" }], isMaxMode: true },
+    { params: [{ id: "context", value: "1m" }] },
+  ]), []);
+});
+
+test("a catalogue that declares no variants claims no max mode", () => {
+  // Absent is not false-with-confidence: with nothing to read, nothing is marked.
+  const parameters = [{ id: "context", values: [{ value: "1m" }] }];
+  assert.deepEqual(maxModeContextValues(parameters, undefined), []);
+  assert.deepEqual(maxModeContextValues(undefined, [{ params: [{ id: "context", value: "1m" }], isMaxMode: true }]), []);
 });
