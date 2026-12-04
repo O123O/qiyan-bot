@@ -496,12 +496,23 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       const state = this.threads.get(threadId);
       const turnId = state?.running[0];
       if (!state || !turnId) return;
+      // CURSOR STREAMS TOKEN-LEVEL DELTAS, NOT MESSAGES. Measured against a real run: one short
+      // answer arrived as 66 parts -- "No", " personal", " Git", "/de", "velopment". Completing
+      // an item per part published 66 messages of a word or half a word each, so the owner's
+      // panel showed "Hi! How can I" and "help you today?" as two separate messages of one turn.
+      //
+      // A delta is what the protocol already has for this: `item/agentMessage/delta` streams
+      // into ONE open item, which the Web UI appends to and the relay ignores, and the single
+      // `item/completed` at settle is what both of them finally keep. That is also the shape the
+      // stored-history reader returns for the same turn, so the live view and the view rebuilt
+      // after a restart no longer disagree about how many messages a turn contained.
       const items = state.items.get(turnId) ?? [];
-      items.push({ type: "agentMessage", id: `${turnId}:${items.length}`, text, phase: "response" });
+      const itemId = `${turnId}:0`;
+      const open = items[0];
+      if (open) open.text += text;
+      else items.push({ type: "agentMessage", id: itemId, text, phase: "response" });
       state.items.set(turnId, items);
-      this.emitter.emit("notification", "item/completed", {
-        threadId, turnId, item: { type: "agentMessage", id: `${turnId}:${items.length - 1}`, text },
-      });
+      this.emitter.emit("notification", "item/agentMessage/delta", { threadId, turnId, itemId, delta: text });
       return;
     }
     if (event.type === "turn/completed" && event.uuid) {
@@ -541,14 +552,18 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     state.running = state.running.filter((id) => id !== turnId);
     state.generation += 1;
     state.lastTurnId = turnId;
-    const items = state.items.get(turnId) ?? [];
+    const items = finalAnswer(state.items.get(turnId) ?? [], status);
     state.items.delete(turnId);
+    // The turn's text was streamed as deltas into an item nothing has completed yet. This is
+    // that item's completion -- one per turn, carrying the whole answer -- and it has to precede
+    // the terminal below, because the terminal is what stops the relay waiting for more.
+    for (const item of items) this.emitter.emit("notification", "item/completed", { threadId, turnId, item });
     // The terminal carries the turn's text when this endpoint streamed it, so the relay reads
     // what Cursor actually said rather than going looking for a transcript it cannot read.
     this.emitter.emit("notification", "turn/completed", {
       threadId,
       turn: items.length > 0
-        ? { id: turnId, status, itemsView: "full", items: finalAnswer(items, status) }
+        ? { id: turnId, status, itemsView: "full", items }
         : { id: turnId, status },
     });
     this.emitter.emit("notification", "thread/status/changed", { threadId, status: { type: "idle" } });

@@ -126,6 +126,41 @@ test("a turn is announced, streamed and settled with the caller's own id", async
   assert.equal(notes.at(-1)?.method, "thread/status/changed");
 });
 
+// Cursor streams TOKEN-LEVEL deltas, not messages: one short answer arrived as 66 parts in a
+// real run. Completing an item per part published one message per fragment -- the owner's panel
+// showed "Hi! How can I" and "help you today?" as two separate messages of a single turn. A
+// delta streams into ONE open item; exactly one completion follows, carrying the whole answer.
+test("streamed deltas become one message, not one message per fragment", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "t1", input: [{ text: "hi" }] });
+
+  plugin.say(session, "Hi! How can I");
+  plugin.say(session, " help you today?");
+
+  assert.deepEqual(
+    notes.filter((note) => note.method === "item/agentMessage/delta")
+      .map((note) => [note.params.itemId, note.params.delta]),
+    [["t1:0", "Hi! How can I"], ["t1:0", " help you today?"]],
+    "both fragments stream into the same open item",
+  );
+  assert.equal(notes.some((note) => note.method === "item/completed"), false,
+    "nothing is completed while the answer is still arriving");
+
+  plugin.finish(session, "t1", "completed");
+
+  const completions = notes.filter((note) => note.method === "item/completed");
+  assert.equal(completions.length, 1, "one message for the turn, whatever the fragment count");
+  assert.deepEqual(completions[0]!.params.item,
+    { type: "agentMessage", id: "t1:0", text: "Hi! How can I help you today?", phase: "final_answer" });
+  // The terminal carries the same single item, so a client that rebuilds from it agrees with
+  // the one that followed the stream.
+  const completed = notes.find((note) => note.method === "turn/completed")!;
+  assert.deepEqual(completed.params.turn.items, [completions[0]!.params.item]);
+});
+
 // The SDK runs one turn per agent. A queue here would be QiYan's own invention, and one the
 // dispatcher could not observe.
 test("a second turn on a busy thread is refused rather than queued", async () => {
