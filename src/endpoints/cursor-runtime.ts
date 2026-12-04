@@ -503,9 +503,26 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       //
       // A delta is what the protocol already has for this: `item/agentMessage/delta` streams
       // into ONE open item, which the Web UI appends to and the relay ignores, and the single
-      // `item/completed` at settle is what both of them finally keep. That is also the shape the
-      // stored-history reader returns for the same turn, so the live view and the view rebuilt
-      // after a restart no longer disagree about how many messages a turn contained.
+      // `item/completed` at settle is what both of them finally keep.
+      //
+      // One item per TURN, rather than one per message, because Cursor publishes NO MESSAGE ID
+      // to split on. What this reads is `event.message`, the inner record the plugin forwards
+      // verbatim, and `SDKAssistantMessage.message` is declared `{ role, content }`
+      // (`@cursor/sdk/dist/esm/messages.d.ts:25-32`); no assistant event in a real local store
+      // carries an id either. So unlike `claude-runtime`, which keys its items by
+      // `messageUuid(event.message)`, there is no message boundary here to honour.
+      //
+      // Not "no boundary at all": the envelope around it has a `run_id`, which the plugin drops.
+      // That is the boundary that would separate a queued steer's follow-up run from the turn it
+      // was steered into -- this keys the open item on the RUNNING turn id, which stays the
+      // original, so two runs' answers DO join into one item whenever a steer is queued.
+      //
+      // On the one finished run measured, `result` ("Hi! How can I help you today?") is exactly
+      // its two parts concatenated, so the join reproduced what Cursor itself called the answer.
+      // That run had no tool calls; `content` can also carry `ToolUseBlock`, and a turn that
+      // narrates between tool calls has NOT been measured. If one turns out to hold what are
+      // really two messages, they will join without a separator, and the fix is a boundary --
+      // which needs something from the SDK to key on that does not exist today.
       const items = state.items.get(turnId) ?? [];
       const itemId = `${turnId}:0`;
       const open = items[0];

@@ -362,3 +362,99 @@ test("concurrent refreshes of one endpoint collapse into a single catalogue fetc
   assert.equal(fetches, 1, "the second refresh must not issue its own catalogue read");
   assert.ok(sessions.sessionOptions("cursor", "t", "m"));
 });
+
+// ...but a session the running pass never saw is NOT the same work. A refresh walks the list it
+// was handed at call time, so a session created after that snapshot is not in it, and dropping
+// its request left a brand new worker reading "unknown" in the panel until its first turn --
+// which is the exact state `create_session`'s refresh exists to prevent. Two workers created on
+// one endpoint inside a single catalogue read (~14s against Cursor) is all it takes.
+test("a session the running refresh never saw is refreshed after it, not dropped", async () => {
+  let fetches = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const db = createTestDatabase();
+  const controls = new SessionControlStore(db);
+  const pool = { request: async () => { fetches += 1; await gate; return { data: CURSOR, nextCursor: null }; } };
+  const sessions = new SessionService(
+    pool as never, {} as never, {} as never, controls, {} as never, {} as never,
+    {} as never, {} as never, undefined, () => true, () => undefined,
+    () => ({ model: "kimi-k3" }), () => true, () => ["model", "effort", "context_len"],
+  );
+
+  const first = sessions.refreshSessionOptions("cursor", [{ thread_id: "first", mapping_id: "m1" }]);
+  // The second worker was created while the first fetch was still in the air.
+  const second = sessions.refreshSessionOptions("cursor", [{ thread_id: "second", mapping_id: "m2" }]);
+  release();
+  await Promise.all([first, second]);
+
+  assert.ok(sessions.sessionOptions("cursor", "second", "m2"),
+    "the worker created mid-fetch must still reach the panel projected");
+  assert.ok(sessions.sessionOptions("cursor", "first", "m1"), "and the first one is unaffected");
+  assert.equal(fetches, 2, "one re-run for everything held back, not one fetch per caller");
+});
+
+// The queue must survive the pass it was waiting on FAILING. A catalogue read failing is when
+// refreshes cluster -- an endpoint coming back is what triggers them -- so abandoning the held
+// sessions there would reinstate the bug exactly where it is most likely.
+test("a session held during a refresh that fails is still refreshed afterwards", async () => {
+  let fetches = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const db = createTestDatabase();
+  const controls = new SessionControlStore(db);
+  const pool = {
+    request: async () => {
+      fetches += 1;
+      if (fetches === 1) { await gate; throw new Error("endpoint went away"); }
+      return { data: CURSOR, nextCursor: null };
+    },
+  };
+  const sessions = new SessionService(
+    pool as never, {} as never, {} as never, controls, {} as never, {} as never,
+    {} as never, {} as never, undefined, () => true, () => undefined,
+    () => ({ model: "kimi-k3" }), () => true, () => ["model", "effort", "context_len"],
+  );
+
+  const first = sessions.refreshSessionOptions("cursor", [{ thread_id: "first", mapping_id: "m1" }]);
+  const second = sessions.refreshSessionOptions("cursor", [{ thread_id: "second", mapping_id: "m2" }]);
+  release();
+
+  // The failure still reaches the caller -- the drain must not swallow the error it ran after.
+  await assert.rejects(() => first, /endpoint went away/u);
+  await second;
+
+  assert.ok(sessions.sessionOptions("cursor", "second", "m2"),
+    "the held session is refreshed even though the pass it waited on failed");
+  assert.equal(sessions.sessionOptions("cursor", "first", "m1"), undefined,
+    "and the session whose own fetch failed stays unprojected, not invented");
+});
+
+// Three callers, one of them for a session already covered: the re-run is still single, and the
+// request that was genuinely the same work adds nothing to it.
+test("sessions held back during one refresh are served by a single re-run", async () => {
+  let fetches = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const db = createTestDatabase();
+  const controls = new SessionControlStore(db);
+  const pool = { request: async () => { fetches += 1; await gate; return { data: CURSOR, nextCursor: null }; } };
+  const sessions = new SessionService(
+    pool as never, {} as never, {} as never, controls, {} as never, {} as never,
+    {} as never, {} as never, undefined, () => true, () => undefined,
+    () => ({ model: "kimi-k3" }), () => true, () => ["model", "effort", "context_len"],
+  );
+
+  const calls = [
+    sessions.refreshSessionOptions("cursor", [{ thread_id: "a", mapping_id: "m" }]),
+    sessions.refreshSessionOptions("cursor", [{ thread_id: "b", mapping_id: "m" }]),
+    sessions.refreshSessionOptions("cursor", [{ thread_id: "c", mapping_id: "m" }]),
+    sessions.refreshSessionOptions("cursor", [{ thread_id: "a", mapping_id: "m" }]),
+  ];
+  release();
+  await Promise.all(calls);
+
+  for (const thread of ["a", "b", "c"]) {
+    assert.ok(sessions.sessionOptions("cursor", thread, "m"), `${thread} must be projected`);
+  }
+  assert.equal(fetches, 2, "the first fetch, then one re-run covering both held sessions");
+});

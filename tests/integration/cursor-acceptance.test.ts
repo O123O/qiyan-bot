@@ -274,6 +274,42 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   assert.equal(row.endpoint, "cursor-local");
   assert.equal(row.provider, "cursor");
 
+  // ---- 1b. the worker's options are PROJECTED before it has ever run a turn.
+  //
+  // This is the first thing anyone looks at, and it used to read "unknown" until the session's
+  // first turn: the resume loop that builds projections ran before the session existed, nothing
+  // had been set, and no turn had happened, so no trigger had ever fired for it. Asserted on the
+  // observable state -- what the panel would show -- not on create_session's return value.
+  //
+  // Read from the WEB session row, which is what the panel renders -- NOT from `get_options`,
+  // which computes its answer live and therefore passes whether or not a projection was ever
+  // stored. An assertion against it agreed with the broken build, which is the one thing a
+  // regression test must never do.
+  //
+  // Polled rather than read once: the refresh is deliberately backgrounded so creation does not
+  // wait on an endpoint read.
+  // Validated HERE rather than at the web step below, because this is now the first read of it:
+  // a malformed url would otherwise slice into a truncated string and die inside `fetch` with
+  // something opaque instead of this assertion.
+  assert.match(webUrl, /^http:\/\/127\.0\.0\.1:\d+\/\?token=.+/u);
+  const base = webUrl.slice(0, webUrl.indexOf("/?"));
+  const webToken = new URL(webUrl).searchParams.get("token")!;
+  const panelRow = async (): Promise<{ nickname: string; options?: Array<{ name: string; applied: string | null }> } | undefined> => {
+    const payload = await (await fetch(`${base}/api/sessions?token=${webToken}`)).json() as {
+      sessions?: Array<{ nickname: string; options?: Array<{ name: string; applied: string | null }> }>;
+    };
+    return payload.sessions?.find((session) => session.nickname === nickname);
+  };
+  // `describe` matters here: "no row at all", "a row with no options" and "a row whose model
+  // resolved to nothing" are a registry bug, a dropped refresh and a catalogue bug, and a bare
+  // "timed out" cannot tell them apart.
+  const projected = await until("the new worker's options to reach the panel", async () => {
+    const options = (await panelRow())?.options;
+    return options?.some((option) => option.name === "model" && option.applied) ? options : undefined;
+  }, 60_000, panelRow);
+  assert.deepEqual(projected.map((option) => option.name).sort(), ["context_len", "effort", "model"],
+    "a cursor session offers all three dials, context length included");
+
   // ---- 2. a real turn, and a real answer. This is the whole point.
   const sent = await call("send_to_session", {
     nickname, content: "Reply with exactly the word ACCEPTED and nothing else.",
@@ -348,10 +384,8 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   assert.ok(ids.includes(cursorModel), `the configured model ${cursorModel} must be one Cursor offers`);
 
   // ---- 6. the WEB surface, over plain HTTP with a token: what a browser (or curl) does
-  assert.match(webUrl, /^http:\/\/127\.0\.0\.1:\d+\/\?token=.+/u);
-  const base = webUrl.slice(0, webUrl.indexOf("/?"));
-  const webToken = new URL(webUrl).searchParams.get("token")!;
-
+  // `webUrl`, `base` and `webToken` were validated and derived at step 1b, which is the first
+  // read of them.
   assert.equal((await fetch(`${base}/api/sessions`)).status, 401, "the web API must require a token");
   const sessions = await fetch(`${base}/api/sessions?token=${webToken}`);
   assert.equal(sessions.status, 200);
