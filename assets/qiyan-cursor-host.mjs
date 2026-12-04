@@ -111,6 +111,15 @@ function contextParameter(parameters) {
   }
   return void 0;
 }
+function maxModeContextValues(parameters, variants) {
+  const parameter = contextParameter(parameters);
+  if (parameter === void 0 || !Array.isArray(variants)) return [];
+  const rows = variants;
+  return parameter.values.filter((value) => {
+    const matching = rows.filter((variant) => Array.isArray(variant?.params) && variant.params.some((param) => param?.id === parameter.id && param?.value === value));
+    return matching.length > 0 && matching.every((variant) => variant.isMaxMode === true);
+  });
+}
 
 // src/cursor-host/history.ts
 import { basename, dirname, join } from "node:path";
@@ -631,7 +640,8 @@ var LocalCursorHost = class {
         // refuses by name instead of accepting a setting with nowhere to go.
         supportedReasoningEfforts: parameter === void 0 ? [] : CANONICAL_EFFORTS.map((reasoningEffort) => ({ reasoningEffort })),
         ...parameter === void 0 ? {} : { effortParameter: parameter },
-        ...contextParameter(item.parameters) === void 0 ? {} : { contextLengths: contextParameter(item.parameters).values }
+        ...contextParameter(item.parameters) === void 0 ? {} : { contextLengths: contextParameter(item.parameters).values },
+        ...maxModeContextValues(item.parameters, item.variants).length === 0 ? {} : { maxModeContextLengths: maxModeContextValues(item.parameters, item.variants) }
       };
     });
   }
@@ -648,7 +658,8 @@ var LocalCursorHost = class {
     this.models_ = items.flatMap((item) => typeof item.id === "string" && item.id.length > 0 ? [{
       id: item.id,
       ...typeof item.displayName === "string" ? { displayName: item.displayName } : {},
-      parameters: item.parameters
+      parameters: item.parameters,
+      ...item.variants === void 0 ? {} : { variants: item.variants }
     }] : []);
     return this.models_;
   }

@@ -1,7 +1,9 @@
 import { AppError } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorModelSelection, CursorSdk } from "./sdk.ts";
-import { CANONICAL_EFFORTS, contextParameter, effortParameter, resolveStoredEffort } from "./effort.ts";
+import {
+  CANONICAL_EFFORTS, contextParameter, effortParameter, maxModeContextValues, resolveStoredEffort,
+} from "./effort.ts";
 import {
   cursorTranscriptPath, parseCursorTranscript, readAgentHistory,
   type CursorHistoryTurn, type CursorTranscriptExchange, type LocalAgentStoreLike,
@@ -54,12 +56,16 @@ export interface CursorModelView {
   // real cost, and it buys that tool's unchanged behaviour.
   readonly effortParameter?: { readonly id: string; readonly values: readonly string[] };
   readonly contextLengths?: readonly string[];
+  // The subset of `contextLengths` that switches the model into max mode -- a billing tier, not
+  // only a bigger window. Reported so the owner choosing one is told what it costs.
+  readonly maxModeContextLengths?: readonly string[];
 }
 
 interface CursorCatalogueEntry {
   readonly id: string;
   readonly displayName?: string;
   readonly parameters?: unknown;
+  readonly variants?: unknown;
 }
 
 export interface CursorHostOptions {
@@ -177,6 +183,9 @@ export class LocalCursorHost {
         ...(contextParameter(item.parameters) === undefined
           ? {}
           : { contextLengths: contextParameter(item.parameters)!.values }),
+        ...(maxModeContextValues(item.parameters, item.variants).length === 0
+          ? {}
+          : { maxModeContextLengths: maxModeContextValues(item.parameters, item.variants) }),
       };
     });
   }
@@ -196,6 +205,7 @@ export class LocalCursorHost {
         id: item.id,
         ...(typeof item.displayName === "string" ? { displayName: item.displayName } : {}),
         parameters: item.parameters,
+        ...(item.variants === undefined ? {} : { variants: item.variants }),
       }]
       : []));
     return this.models_;

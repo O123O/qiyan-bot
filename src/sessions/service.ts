@@ -37,6 +37,9 @@ export interface SessionOptionView {
   // with it. There is deliberately no third field claiming provider confirmation: for two of
   // three providers nothing could write it.
   readonly applied: string | null;
+  // Values in `values` that change the provider's billing tier rather than only the setting.
+  // Named so the panel and the tool can mark them; empty and absent mean the same thing.
+  readonly maxModeValues?: readonly string[];
   readonly note?: string;
 }
 
@@ -737,8 +740,18 @@ export class SessionService {
     }
     if (name === "context_len") {
       const declared = row.contextLengths ?? [];
+      // Which of those values is a PRICING change. Cursor's own resolver turns max mode on when
+      // the chosen params match only max-mode variants, so `1m` is not a bigger window with the
+      // same bill -- and listing it beside `272k` with nothing to tell them apart is what made
+      // it look like one.
+      const maxMode: string[] = (row.maxModeContextLengths ?? []).filter((value: string) => declared.includes(value));
       return {
         name, settable: declared.length > 0, values: [...declared],
+        ...(maxMode.length === 0 ? {} : {
+          maxModeValues: maxMode,
+          note: `${maxMode.join(", ")} ${maxMode.length === 1 ? "switches" : "switch"} this model`
+            + " into max mode, which is billed at a higher rate",
+        }),
         requested: this.recordedOption(pending, name),
         // Cursor applies its default server-side and reports nothing back, so there is no
         // observation to echo: what QiYan sent is all it knows, and before a turn it has sent
@@ -754,14 +767,15 @@ export class SessionService {
     return pending.options?.[name] ?? null;
   }
 
-  async setOption(nickname: string, option: string, value: string): Promise<void> {
+  /** Returns the option as it was validated, so the caller can say what the value implies. */
+  async setOption(nickname: string, option: string, value: string): Promise<SessionOptionView> {
     const session = this.managed(nickname);
-    await this.setOptionForIdentity(session.endpoint, session.thread_id, session.mapping_id, option, value);
+    return await this.setOptionForIdentity(session.endpoint, session.thread_id, session.mapping_id, option, value);
   }
 
   // Validates against the model's DECLARED values and stores exactly what it validated, so the
   // send path's check is a guard rather than a translation.
-  async setOptionForIdentity(endpointId: string, threadId: string, mappingId: string, option: string, value: string): Promise<void> {
+  async setOptionForIdentity(endpointId: string, threadId: string, mappingId: string, option: string, value: string): Promise<SessionOptionView> {
     const [view] = await this.optionsForIdentity(endpointId, threadId, mappingId, option);
     if (!view) throw new AppError("UNSUPPORTED_CAPABILITY", `${endpointId} has no option ${option}`);
     if (!view.settable) {
@@ -771,6 +785,7 @@ export class SessionService {
       throw new AppError("UNSUPPORTED_CAPABILITY", `${option} must be one of ${view.values.join(", ")}; got ${value}`);
     }
     this.controls.setOption(endpointId, threadId, mappingId, option, value);
+    return view;
   }
 
   /** Options recorded for a model that no longer declares them. Read BEFORE a model change. */
