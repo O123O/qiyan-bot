@@ -2,7 +2,11 @@ import { AppError } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorModelSelection, CursorSdk } from "./sdk.ts";
 import { CANONICAL_EFFORTS, contextParameter, effortParameter, resolveStoredEffort } from "./effort.ts";
-import { readAgentHistory, type CursorHistoryTurn, type LocalAgentStoreLike } from "./history.ts";
+import {
+  cursorTranscriptPath, parseCursorTranscript, readAgentHistory,
+  type CursorHistoryTurn, type CursorTranscriptExchange, type LocalAgentStoreLike,
+} from "./history.ts";
+import { readFile } from "node:fs/promises";
 import {
   CursorSession, type CursorSessionEvent, type CursorSessionStatus, type CursorSteerResult,
 } from "./session.ts";
@@ -117,9 +121,36 @@ export class LocalCursorHost {
     }
     const store = await open(cwd);
     try {
-      return await readAgentHistory(store, agentId);
+      const transcript = await this.transcript(store, agentId, cwd);
+      return await readAgentHistory(store, agentId, { transcript });
     } finally {
       await store.dispose?.().catch(() => undefined);
+    }
+  }
+
+  // Cursor's own transcript for an agent, which is where the owner's prompts actually live:
+  // the SDK's run event stream records the agent's side of the turn and the run's ids, and no
+  // user message at all.
+  //
+  // A transcript that is missing or unreadable yields NOTHING rather than throwing. It is the
+  // source for one field of one item; a worker whose transcript was pruned still has a history
+  // worth serving, and failing the whole read would turn a missing prompt into a missing
+  // conversation.
+  private async transcript(
+    store: LocalAgentStoreLike,
+    agentId: string,
+    cwd: string,
+  ): Promise<readonly CursorTranscriptExchange[]> {
+    const stateRoot = (store as { stateRoot?: unknown }).stateRoot;
+    const path = cursorTranscriptPath({
+      agentId,
+      workspaceRef: cwd,
+      ...(typeof stateRoot === "string" ? { stateRoot } : {}),
+    });
+    try {
+      return parseCursorTranscript(await readFile(path, "utf8"));
+    } catch {
+      return [];
     }
   }
 
