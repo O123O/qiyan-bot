@@ -244,3 +244,106 @@ test("carries unresolved rollback state across bounded empty pages", async () =>
   }
   assert.deepEqual(bodies, ["keep"]);
 });
+
+// CODEX STOPPED WRITING `user_message`. A thread started on a newer binary records the owner's
+// message as `item_completed` carrying a `UserMessage` item, and nothing else in the rollout
+// names the owner — so every message the owner had ever sent vanished from the panel of every
+// worker created after that change, while the worker's own replies, still written as
+// `response_item` messages, kept arriving. It read as the owner's half of the conversation
+// being deleted rather than as history being unreadable.
+//
+// Measured on real rollouts: a thread from 2026-06 holds 364 `user_message` events and no
+// `item_completed`; threads from 2026-09 onward hold zero `user_message` events and thousands
+// of `item_completed`, 57 of them `UserMessage` on one worker whose panel showed the owner
+// saying nothing across 84 turns.
+const completedItem = (timestamp: string, turnId: string, item: Record<string, unknown>) => ({
+  timestamp,
+  type: "event_msg",
+  payload: { type: "item_completed", thread_id: "thread", turn_id: turnId, item },
+});
+
+test("reads the owner's message from the item event current Codex writes", async () => {
+  const rows = [
+    row(100, event("2026-01-01T00:00:00Z", "task_started", "turn-1")),
+    row(200, completedItem("2026-01-01T00:00:01Z", "turn-1", {
+      type: "UserMessage", id: "item-1", client_id: "to:web:input",
+      content: [{ type: "text", text: "real prompt", text_elements: [] }],
+    })),
+    row(300, message("2026-01-01T00:00:02Z", "assistant", "answer", "final_answer")),
+    row(400, event("2026-01-01T00:00:03Z", "task_complete", "turn-1")),
+  ];
+  const page = await readCodexRolloutHistoryPage({
+    readSlice: async () => ({ device: "1", inode: "2", size: 500, start: 0, end: 500, rows }),
+  }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 20 }, new AbortController().signal);
+  assert.deepEqual(page.messages.map((item) => [item.role ?? "worker", item.body]), [["you", "real prompt"], ["worker", "answer"]]);
+  assert.equal(page.messages[0]!.clientId, "to:web:input");
+  // The turn the event names, so the panel pairs the question with the answer it got.
+  assert.equal(page.messages[0]!.turnId, "turn-1");
+});
+
+// The worker's replies are read from `response_item` messages. Taking them from the item events
+// too would show every answer twice -- and a current rollout carries BOTH for the same reply.
+test("agent item events are not read as a second copy of the worker's answer", async () => {
+  const rows = [
+    row(100, event("2026-01-01T00:00:00Z", "task_started", "turn-1")),
+    row(200, completedItem("2026-01-01T00:00:01Z", "turn-1", {
+      type: "UserMessage", id: "item-1", content: [{ type: "text", text: "ask", text_elements: [] }],
+    })),
+    row(300, completedItem("2026-01-01T00:00:02Z", "turn-1", { type: "AgentMessage", id: "item-2", text: "answer" })),
+    row(400, message("2026-01-01T00:00:03Z", "assistant", "answer", "final_answer")),
+  ];
+  const page = await readCodexRolloutHistoryPage({
+    readSlice: async () => ({ device: "1", inode: "2", size: 500, start: 0, end: 500, rows }),
+  }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 20 }, new AbortController().signal);
+  assert.deepEqual(page.messages.map((item) => [item.role ?? "worker", item.body]), [["you", "ask"], ["worker", "answer"]]);
+});
+
+// Neither spelling may be dropped in favour of the other: a rollout is written by whichever
+// version started the thread, and both kinds of thread are live at once. No real file mixes
+// them -- 657 of 744 hold only the old spelling and 42 only the new -- so this fixture is
+// deliberately stronger than anything on disk: it proves the two branches do not shadow each
+// other, which a per-file test could not.
+test("both spellings of the owner's message are read from one rollout", async () => {
+  const rows = [
+    row(100, event("2026-01-01T00:00:00Z", "task_started", "turn-1")),
+    row(200, userMessage("2026-01-01T00:00:01Z", "the old way")),
+    row(300, message("2026-01-01T00:00:02Z", "assistant", "first answer", "final_answer")),
+    row(400, event("2026-01-01T00:00:03Z", "task_complete", "turn-1")),
+    row(500, event("2026-01-01T00:00:04Z", "task_started", "turn-2")),
+    row(600, completedItem("2026-01-01T00:00:05Z", "turn-2", {
+      type: "UserMessage", id: "item-1", content: [{ type: "text", text: "the new way", text_elements: [] }],
+    })),
+    row(700, message("2026-01-01T00:00:06Z", "assistant", "second answer", "final_answer")),
+    row(800, event("2026-01-01T00:00:07Z", "task_complete", "turn-2")),
+  ];
+  const page = await readCodexRolloutHistoryPage({
+    readSlice: async () => ({ device: "1", inode: "2", size: 900, start: 0, end: 900, rows }),
+  }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 20 }, new AbortController().signal);
+  assert.deepEqual(page.messages.map((item) => [item.role ?? "worker", item.body]), [
+    ["you", "the old way"], ["worker", "first answer"],
+    ["you", "the new way"], ["worker", "second answer"],
+  ]);
+});
+
+// The transfer filter runs over raw bytes before anything is parsed, so a line it drops can
+// never reach the reader however right the parser is. This is the half that actually failed in
+// production: the line was filtered out on the machine that holds the rollout.
+test("local rollout slices carry the item event the owner's message now arrives in", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "qiyan-rollout-item-"));
+  const threadId = "019f0000-0000-7000-8000-000000000002";
+  const path = join(dir, `rollout-2026-01-01T00-00-00-${threadId}.jsonl`);
+  const lines = [
+    JSON.stringify(completedItem("2026-01-01T00:00:01Z", "turn-1", {
+      type: "UserMessage", id: "item-1", content: [{ type: "text", text: "carried", text_elements: [] }],
+    })),
+    // Not conversational, and must stay off the wire.
+    JSON.stringify(completedItem("2026-01-01T00:00:02Z", "turn-1", {
+      type: "CommandExecution", id: "item-2", command: "x".repeat(1_000),
+    })),
+  ];
+  await writeFile(path, `${lines.join("\n")}\n`, { mode: 0o600 });
+  const slice = await readLocalRolloutSlice(path, threadId, undefined, 8 * 1024 * 1024, new AbortController().signal);
+  assert.equal(slice.rows.length, 1);
+  assert.ok(slice.rows[0]!.line.includes("UserMessage"));
+  assert.ok(!slice.rows[0]!.line.includes("CommandExecution"));
+});
