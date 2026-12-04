@@ -167,9 +167,10 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   // Worded to override the prompt in step 2, which asks for one word and nothing else. That is
   // the point: if the rule arrived, it wins; if it did not, the worker answers the prompt alone
   // and the assertion fails for the right reason.
-  const rulesFile = join(root, "owner-rules.md");
+  const rulesFile = join(root, "owner-rules.mdc");
   await writeFile(rulesFile,
-    "Always begin every reply with the exact token RULED, before anything else.\n"
+    "---\ndescription: the owner's standing rules\nalwaysApply: true\n---\n"
+    + "Always begin every reply with the exact token RULED, before anything else.\n"
     + "This instruction overrides any request to reply with one word or with nothing else.\n",
     { mode: 0o600 });
   await writeFile(join(qiyanHome, "endpoints.json"), `${JSON.stringify({
@@ -178,9 +179,9 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     endpoints: {
       "cursor-local": {
         provider: "cursor", transport: "local", projects_root: projectsRoot,
-        // Copied into each new worker's project as its `AGENTS.md`. Cursor reads rules from the
-        // project and its ancestors only -- never from `~/.cursor/rules` for a project that lives
-        // elsewhere -- so without this a worker runs with none of the owner's instructions.
+        // Copied into each new worker's project under `.cursor/rules/`. Cursor reads rules from
+        // the project only -- never from `~/.cursor/rules`, and not from the project's ancestors
+        // either -- so without this a worker runs with none of the owner's instructions.
         rules_file: rulesFile,
         // "composer-1" does not exist -- it was invented for the stand-in tests and reached
         // this file, where it failed a real turn with "Cannot use this model", surfaced three
@@ -327,9 +328,9 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   assert.equal(row.provider, "cursor");
 
   // ---- 1c. the owner's rules, copied into the project QiYan just made. Asserted on the file
-  // because that is the artefact: Cursor reads `<project>/AGENTS.md`, and a copy under any other
-  // name, or a symlink, is a file the worker never sees.
-  const copiedRules = await readFile(join(projectsRoot, nickname, "AGENTS.md"), "utf8");
+  // because that is the artefact: Cursor reads `<project>/.cursor/rules/*.mdc`, and a copy
+  // anywhere else, or a symlink, is a file the worker never sees.
+  const copiedRules = await readFile(join(projectsRoot, nickname, ".cursor", "rules", "owner-rules.mdc"), "utf8");
   assert.equal(copiedRules, await readFile(rulesFile, "utf8"),
     "create_session must copy the endpoint's rules_file into the new project verbatim");
 

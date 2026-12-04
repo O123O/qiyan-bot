@@ -28,14 +28,27 @@ A Claude worker is an ordinary Claude Code session, so it keeps its own scheduli
 
 A Cursor worker is a local `@cursor/sdk` agent. Its whole past lives in the SDK's own store rather than in QiYan's, so a worker's history survives QiYan restarting, and an agent you unadopt stays an ordinary Cursor agent. Adopting an existing Cursor agent back is the one lifecycle step that does not work yet: the metadata scan adoption relies on lists threads without a working directory, while Cursor's local agent list is per-workspace, so the scan never finds the agent. Archiving marks the native agent archived, as it does for Codex. Three dials are settable per session and applied on the next turn: `model`, `effort`, and Cursor's own `context_len` (`300k` or `1m` — every `1m` variant is max mode, which changes what a turn costs as well as how much it holds). Each model declares its own effort levels, and a model with no effort parameter refuses the dial rather than recording a setting it would never send. Goals are the one gap: in Cursor they are created and cleared by tools the MODEL calls, with no client entry point on any transport, so QiYan refuses `set_goal` and will not claim a session has no goal — it cannot see one either way. Context compaction, steer, and interrupt work as they do elsewhere.
 
-Cursor reads rules from the project and its ancestors only -- `<project>/AGENTS.md` and
-`<project>/.cursor/rules/*.mdc` -- and never from `~/.cursor/rules` for a project that lives
-elsewhere, which is where a worker's project lives. A Cursor endpoint may therefore name a
-`rules_file`, copied verbatim into each project QiYan creates as its `AGENTS.md`. The copy is
-made once, at creation, into a directory QiYan has just made; it is an ordinary project file
-afterwards, never rewritten, and a directory that already existed is never touched. A symlink
-would not do: Cursor drops symlinked rule files and symlinked skills whose target resolves
-outside `$HOME`.
+Cursor reads rules from the project and nowhere else: `<project>/AGENTS.md` and
+`<project>/.cursor/rules/*.mdc`. Neither `~/.cursor/rules` nor an `AGENTS.md` in the project's
+parent reaches the model -- both are loaded by its rules service and neither is injected, which
+was measured rather than assumed. A Cursor endpoint may therefore name a `rules_file`: a `.mdc`
+rule with `alwaysApply: true` in its frontmatter (without it Cursor silently ignores the file,
+as it does any plain `.md` under `.cursor/rules`, so QiYan refuses both at configuration time).
+It is copied verbatim into every project a Cursor worker is CREATED in, under `.cursor/rules/`
+and never as `AGENTS.md`, so a project that has its own `AGENTS.md` keeps it and gains the
+owner's rules beside it. Adopting or resuming a session copies nothing: the copy is made once,
+at creation, before the first turn. A rule already under that name is the project's own and is
+never replaced, and the file is never rewritten afterwards -- which also means it stays behind
+when the worker is archived or unadopted, deliberately: it is an ordinary project file by then.
+
+The project may be one of your own checkouts, and two consequences follow. That one copied file
+is added to the checkout's `.git/info/exclude` -- the exact path, not `.cursor/`, so your own
+`.cursor/mcp.json` and your own rules stay visible to `git status` and to `git add` -- which is
+local to the clone and never committed or pushed. And your own interactive Cursor sessions in
+that repository will apply the rule too, since it is now one of the project's rules.
+
+A symlink would not do: Cursor drops symlinked rule files and symlinked skills whose target
+resolves outside `$HOME`.
 
 Cursor endpoints are local only, and a remote one is refused at configuration time rather than at its first turn: the plugin runs beside QiYan and dies with it, and the tmux-supervised remote runtime that remote Claude has does not exist for this provider. Authentication is its own: the SDK accepts a minted user API key and nothing else, so run `qiyan-bot cursor-login` once — the Cursor CLI's own login does not produce one.
 

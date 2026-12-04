@@ -11,6 +11,12 @@ export type OperationalEventCode =
   | "owner_transcript_record_failed"
   // A created worker whose thread was not materialized is one reconcile away from being reaped.
   | "worker_thread_not_materialized"
+  // A Cursor worker that did NOT get the endpoint's rules_file (a rule of that name was already
+  // in the project), or got it without the local git ignore. Both are silent otherwise, and a
+  // worker that quietly lacks the owner's standing instructions looks exactly like one that has
+  // them.
+  | "cursor_rules_not_copied"
+  | "cursor_rules_not_ignored"
   | "chat_ingress_started"
   | "chat_input_accepted"
   | "direct_to_delivered"
