@@ -139,6 +139,17 @@ async function workerSaidCount(
 }
 
 test("a cursor worker answers through the deployed tool and web surfaces", { skip, timeout: 600_000 }, async (t) => {
+  // Every worker this file creates owns a REAL Cursor agent in the user's account, and nothing
+  // outside this process will ever clean one up. The happy path archives them as it goes, but a
+  // failure anywhere in the middle abandons one per run. This hook is registered FIRST, before
+  // anything else it depends on exists, because node runs after-hooks in REGISTRATION order:
+  // every hook below tears a piece of the deployment down (the temp root, the app, the database,
+  // the MCP server), and a cleanup registered after them would run against a closed database and
+  // fail silently. The body is filled in further down, once `call` exists.
+  const leftOver = new Set<string>();
+  let archiveLeftOver: (() => Promise<void>) | undefined;
+  t.after(async () => { await archiveLeftOver?.(); });
+
   const root = await mkdtemp(join(tmpdir(), "qiyan-cursor-acceptance-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const qiyanHome = join(root, "qiyan-home");
@@ -280,10 +291,22 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     }
   };
 
+  // The cleanup hook registered at the top of this test can run now: `call` exists. A name the
+  // test already archived is gone from the registry and refuses, which is why this is best
+  // effort -- but the refusal is REPORTED rather than swallowed, because a cleanup that cannot
+  // run is exactly the kind of thing that stays invisible behind a green test.
+  archiveLeftOver = async () => {
+    for (const name of leftOver) {
+      await call("archive_session", { nickname: name })
+        .catch((error: unknown) => console.error(`leftover cleanup failed for ${name}:`, error));
+    }
+  };
+
   const nickname = `cursor-${process.pid.toString(36)}`;
 
   // ---- 1. the worker exists, on the cursor endpoint, with a project of its own
   const created = await call("create_session", { nickname, endpoint: "cursor-local" });
+  leftOver.add(nickname);
   assert.equal(created.nickname, nickname);
   const listed = await call("list_managed_sessions", {});
   const row = (listed.sessions as Record<string, { endpoint: string; provider: string }>)[nickname];
@@ -375,18 +398,23 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     nickname, content: "Stop waiting and reply with exactly the word REDIRECTED.",
     attachment_ids: [], mode: "steer",
   });
-  await until("the steered turn to settle", async () => {
+  // Idle AND said, in ONE sample -- never a settle-wait followed by a separate assertion. When a
+  // steer lands just as the turn it aimed at ends, the dispatcher sends it as a NEW turn, and
+  // between `turn/start` being accepted and `native_status` flipping to active there is a window
+  // where a lone idle probe returns immediately and the assertion then runs against a
+  // conversation REDIRECTED has not been written to yet. One sample at a 500 ms interval is
+  // enough to hit it, which is exactly the one-off failure this step produced.
+  //
+  // The diagnostic prints the conversation, because "the steer vanished", "the worker answered
+  // something else" and "the prompt was captioned onto the wrong turn" are three different
+  // defects and a timeout alone cannot tell them apart.
+  await until("the steered words to reach the worker", async () => {
     const status = await call("get_session_status", { nickname }) as { auto_session_info?: { native_status?: unknown } };
-    return String(status.auto_session_info?.native_status ?? "").toLowerCase().includes("idle") ? "idle" : undefined;
-  }, 120_000);
-  if (!await workerSaid(call, nickname, /REDIRECTED/u)) {
-    // The conversation, not a bare boolean: "the steer vanished", "the worker answered something
-    // else" and "the prompt was captioned onto the wrong turn" are three different defects and
-    // the assertion alone cannot tell them apart.
-    const seen = await call("inspect_worker_conversation", { nickname, count: 20 }) as { messages?: unknown[] };
-    assert.fail(`the steered words must reach the turn in flight, not arrive after it or vanish: ${
-      JSON.stringify(seen.messages)}`);
-  }
+    const idle = String(status.auto_session_info?.native_status ?? "").toLowerCase().includes("idle");
+    return idle && await workerSaid(call, nickname, /REDIRECTED/u) ? "said" : undefined;
+  }, 120_000, async () => ({
+    conversation: (await call("inspect_worker_conversation", { nickname, count: 20 }) as { messages?: unknown[] }).messages,
+  }));
 
   // ---- 4b. and a turn is still interruptible
   await call("send_to_session", {
@@ -444,7 +472,9 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     const status = await call("get_session_status", { nickname }) as { auto_session_info?: { native_status?: unknown } };
     const idle = String(status.auto_session_info?.native_status ?? "").toLowerCase().includes("idle");
     return idle && await workerSaid(call, nickname, /WEBOK/u) ? "said" : undefined;
-  }, 120_000, async () => ({
+    // 180s, like the compaction wait below and unlike every other answer-wait here: this one
+    // follows an interrupt, and it is the only step that has ever timed out.
+  }, 180_000, async () => ({
     status: (await call("get_session_status", { nickname }) as { auto_session_info?: unknown }).auto_session_info,
     // The LAST few messages, which is where the web-submitted turn would be.
     conversation: ((await call("inspect_worker_conversation", { nickname, count: 6 }) as { messages?: unknown[] })
@@ -565,6 +595,8 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   const setGoal = await call("set_goal", { nickname, objective: "nothing" })
     .then(() => undefined, (error: unknown) => error);
   assert.ok(setGoal instanceof Error, "cursor has no goals, so setting one must be refused rather than silently kept");
+  assert.match(String(setGoal.message), /does not implement thread\/goal/u,
+    `set_goal must refuse by naming the capability Cursor lacks: ${setGoal.message}`);
 
   // Notes are QiYan's own durable state about the worker, so the read that settles it is the
   // row on disk -- not what the tool returned, which is produced by the same code that wrote it.
@@ -638,6 +670,9 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
 
   // ---- 6e. renaming, which is QiYan's own bookkeeping and must move the whole row.
   const renamed = `${nickname}-r`;
+  // Both names are tracked across the window: a failure between the two renames would otherwise
+  // leave the cleanup set holding a name the registry no longer has, and leak the agent.
+  leftOver.add(renamed);
   await call("rename_session", { old_nickname: nickname, new_nickname: renamed });
   const afterRename = await call("list_managed_sessions", {}) as {
     sessions?: Record<string, unknown>;
@@ -648,26 +683,39 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   const renamedStatus = await call("get_session_status", { nickname: renamed }) as { auto_session_info?: unknown };
   assert.ok(renamedStatus.auto_session_info, "the renamed worker must still be answerable");
   await call("rename_session", { old_nickname: renamed, new_nickname: nickname });
+  leftOver.delete(renamed);
 
   // ---- 6f. the rest of the goal surface, which Cursor does not have. Each refusal must NAME
   // the gap: a silent success would leave the owner believing a goal is bounding this worker.
   for (const tool of ["pause_goal", "cancel_goal"] as const) {
     const refused = await call(tool, { nickname }).then(() => undefined, (error: unknown) => error);
     assert.ok(refused instanceof Error, `${tool} must be refused on a provider with no goals`);
+    // The MESSAGE, not merely that something threw. `call` turns a transport failure into an
+    // Error too, so `instanceof Error` alone is satisfied identically by a 300-second MCP
+    // timeout -- which would let a hung tool pass as a correct refusal.
+    assert.match(String(refused.message), /does not implement thread\/goal/u,
+      `${tool} must refuse by naming the capability Cursor lacks: ${refused.message}`);
   }
 
-  // ---- 6g. the effort dial through its OWN tool. `set_option` reaches a different handler, so
-  // covering one does not cover the other -- and on a model with no effort to set, the honest
-  // answer is a refusal rather than a value quietly recorded and never sent.
+  // ---- 6g. the effort dial through its OWN tool entry. What this adds over `dial("effort")`
+  // above is narrow and worth stating exactly: `set_option` with `option: "effort"` DELEGATES to
+  // this same handler, so the recording path is already covered. What is not covered until here
+  // is the MCP tool named `set_reasoning_effort` being reachable and behaving the same.
   const effortValues = ((await call("get_options", { nickname, option: "effort" }) as {
     options?: Array<{ values?: string[] }>;
   }).options?.[0]?.values) ?? [];
   if (effortValues.length > 0) {
-    await call("set_reasoning_effort", { nickname, effort: effortValues[0]! });
+    // Compared against what the call RESOLVED to, never against the word passed in. QiYan maps a
+    // provider's vocabulary onto its own canonical ladder and rounds DOWN, so on a model whose
+    // efforts do not line up one-to-one the recorded value is legitimately not the one sent --
+    // and an equality against the input would fail on a correct build. Only reachable when the
+    // configured model has efforts, which `composer-2.5` does not.
+    const set = await call("set_reasoning_effort", { nickname, effort: effortValues[0]! }) as { resolved?: string };
     const applied = await call("get_options", { nickname, option: "effort" }) as {
       options?: Array<{ requested?: string | null }>;
     };
-    assert.equal(applied.options?.[0]?.requested, effortValues[0], "the effort its own tool set must read back");
+    assert.equal(applied.options?.[0]?.requested, set.resolved ?? effortValues[0],
+      "the effort its own tool set must read back");
   } else {
     const refused = await call("set_reasoning_effort", { nickname, effort: "high" })
       .then(() => undefined, (error: unknown) => error);
@@ -678,13 +726,28 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   // other half, and the pair is what a worker survives when its host is cycled. Asserted on the
   // worker answering again, not on the calls returning: a recover that brought nothing back
   // looks identical to a healthy one from the call site.
-  await call("disconnect_endpoint", { endpoint: "cursor-local" });
-  await call("recover_endpoint", { endpoint: "cursor-local" });
-  await until("the recovered endpoint to answer for the worker", async () => {
+  const disconnected = await call("disconnect_endpoint", { endpoint: "cursor-local" }) as { state?: string };
+  assert.equal(disconnected.state, "disconnected", "the endpoint must report that it stopped");
+
+  // The ORDER matters, and an earlier version of this step got it wrong in a way that made the
+  // whole thing vacuous. `recover_endpoint` takes a ready-work lease, which throws
+  // ENDPOINT_UNAVAILABLE on an endpoint that is still down, so calling it straight after a
+  // disconnect answers "unreachable" and recovers nothing -- while the worker comes back anyway,
+  // because the next `get_session_status` goes through `ensureReady`, which flips the admission
+  // gate and reconnects. Asserted that way, replacing the entire recover_endpoint handler with a
+  // hardcoded success still passed. So: let the gate re-ready the endpoint first, and only then
+  // ask recovery to do its job and say so.
+  await until("the endpoint to come back for the worker", async () => {
     const status = await call("get_session_status", { nickname }).catch(() => undefined) as
       { auto_session_info?: { native_status?: unknown } } | undefined;
     return String(status?.auto_session_info?.native_status ?? "").toLowerCase().includes("idle") ? "idle" : undefined;
   }, 120_000);
+  const recovered = await call("recover_endpoint", { endpoint: "cursor-local" }) as {
+    state?: string; sessions?: Record<string, { availability?: string | null }>;
+  };
+  assert.equal(recovered.state, "recovered", "recovery on a reachable endpoint must report that it recovered");
+  assert.equal(recovered.sessions?.[nickname]?.availability, "ready",
+    `recovery must report the worker available: ${JSON.stringify(recovered.sessions)}`);
   assert.ok(await workerSaid(call, nickname, /COMPACTED/u),
     "a disconnect and recover must not cost the worker its history");
 
@@ -710,11 +773,18 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   // this provider; a test that asserted the refusal would be encoding the bug as the contract.
   const spare = `${nickname}-s`;
   await call("create_session", { nickname: spare, endpoint: "cursor-local" });
+  leftOver.add(spare);
   const spareThreadId = (await call("list_managed_sessions", {}) as {
     sessions?: Record<string, { thread_id?: string }>;
   }).sessions?.[spare]?.thread_id;
   assert.ok(spareThreadId, "the managed row must name the native thread");
   await call("unadopt_session", { nickname: spare });
+  // Released, so no QiYan tool can reach it again and the cleanup hook must stop trying. This
+  // step therefore leaves ONE native Cursor agent behind per run, in that run's own throwaway
+  // project directory -- unavoidable while `adopt_session` is broken for this provider (see the
+  // note above and in src/sessions/lifecycle.ts), and the price of asserting that unadopt really
+  // does leave the thread alive rather than quietly retiring it.
+  leftOver.delete(spare);
   const released = await call("list_managed_sessions", {}) as { sessions?: Record<string, unknown> };
   assert.equal(released.sessions?.[spare], undefined, "unadopt must leave the registry");
   // Still there, and NOT archived: unadopt releases, it does not retire.
@@ -727,8 +797,12 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   assert.notEqual(stillThere.archived, true, "unadopt must leave the thread unarchived");
 
   // ---- 8. and retiring one. `archive_session` releases AND marks the native thread archived,
-  // which is the difference from unadopt and the thing discovery reports.
+  // which is the difference from unadopt and the thing discovery reports. Step 7's
+  // `notEqual(stillThere.archived, true)` is what makes this assertion mean anything: without it
+  // a discovery row that reported `archived: true` for every thread would satisfy this step.
+  // The two are a pair -- do not drop one as redundant.
   await call("archive_session", { nickname });
+  leftOver.delete(nickname);
   const afterArchive = await call("discover_sessions", { endpoint: "cursor-local", cwd: projectDir }) as {
     sessions?: Array<{ id?: string; archived?: boolean }>;
   };

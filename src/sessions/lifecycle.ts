@@ -598,6 +598,16 @@ export class SessionLifecycle {
     }
   }
 
+  // KNOWN GAP (Cursor): this scan asks `thread/list` with no `cwd`, because it is how `adopt`
+  // LEARNS the thread's cwd. That works for Codex, whose listing is global, but Cursor's local
+  // agent list is per-workspace: `Agent.list({ runtime: "local" })` with no `cwd` is scoped to
+  // the calling process's own directory, measured directly against the SDK. So no page here ever
+  // contains a Cursor thread from another workspace, the scan ends empty, and `adopt_session`
+  // refuses with "thread is no longer restorable because it has no durable rollout" -- a Codex
+  // message naming the wrong cause. The fix is to let the caller pass a cwd hint (the discovery
+  // row that named the thread already knows it) and scope the listing with it; the scan still
+  // matches on threadId and `verifyCwd` still verifies, so a wrong hint cannot adopt the wrong
+  // thread. Covered by the comment at step 7 of tests/integration/cursor-acceptance.test.ts.
   private async readListedMetadata(endpointId: string, threadId: string, lease?: EndpointWorkLease): Promise<ThreadResponse> {
     for (const archived of [false, true]) {
       let cursor: string | undefined;
