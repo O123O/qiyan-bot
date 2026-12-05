@@ -16,6 +16,13 @@ export type WorkerChatEvent =
   // What the worker says it is doing, right now. Replaces whatever stood there before: this is
   // a status, not a message, and only the newest one means anything. It is never stored and
   // never delivered to chat -- it exists so a turn spent in tool calls does not read as dead.
+  //
+  // It does travel the sequenced stream, so it takes a slot in the bus's replay buffer like any
+  // other event -- a long Cursor turn publishes dozens. A subscription that reconnects after
+  // one may therefore find its buffer evicted and reload history instead of replaying, which is
+  // the correct fallback rather than a loss. Keeping it sequenced is deliberate: an unsequenced
+  // side channel would need its own subscription and staleness checks, which is more to get
+  // wrong than a reload costs.
   | { kind: "status-updated"; turnId: string; text: string; atMs?: number };
 
 const METHODS = new Set(["turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta", "thread/tasks/updated", "thread/status/updated"]);

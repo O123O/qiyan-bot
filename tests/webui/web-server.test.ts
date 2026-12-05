@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -856,5 +857,79 @@ test("every executable preview is sandboxed, whatever shape it arrives in", asyn
     const saved = await fetch(`${base}/api/raw?path=${encodeURIComponent(join(uploadsDir, "blank.html"))}&download=1`, { headers: cookie });
     assert.match(saved.headers.get("content-security-policy") ?? "", /allow-scripts/u);
     assert.match(saved.headers.get("content-disposition") ?? "", /^attachment/u);
+  });
+});
+
+// The trace route is the one place where a read is addressed by an id the client sends, so it is
+// the one place where "the client asked for it" must not be enough. Each of these pins one arm of
+// that gate; the route shipped once with only a shape check on the id, which accepted any
+// well-formed UUID.
+test("a turn's reasoning trace is readable only through a live subscription for that worker", async () => {
+  const calls: Array<{ endpointId: string; threadId: string; turnId: string }> = [];
+  let release = () => {};
+  const traceReads: WebReadsDeps = {
+    ...reads,
+    readWorkerTrace: async (endpointId, threadId, turnId) => {
+      calls.push({ endpointId, threadId, turnId });
+      await new Promise<void>((resolve) => { release = resolve; });
+      return [{ atMs: 7, text: "deciding what to read first" }];
+    },
+  };
+  const subscribe = (bus: WebBus, mappingId: string): string =>
+    bus.subscribe({} as never, { nickname: "payments", endpointId: "local", threadId: "t1", mappingId, requestId: "r1" }).subscriptionId;
+  const url = (base: string, subscriptionId: string, turnId = "turn-9") =>
+    `${base}/api/sessions/payments/trace?token=${TOKEN}&turnId=${turnId}&subscriptionId=${subscriptionId}`;
+
+  await withServer(async (base, _calls, bus) => {
+    // Well-formed, but nobody is subscribed under it.
+    const stranger = await fetch(url(base, randomUUID()));
+    assert.equal(stranger.status, 409, "a well-formed id that names no subscription is refused");
+
+    // A real subscription, but for a session that has since been re-mapped: the registry's
+    // mapping for `payments` is m1, so this one is stale and must not read.
+    const stale = subscribe(bus, "m-old");
+    assert.equal((await fetch(url(base, stale))).status, 409, "a stale mapping is refused");
+    assert.deepEqual(calls, [], "neither refusal reached the reader");
+
+    const live = subscribe(bus, "m1");
+    // No turn asked about: answered, not errored, and still no read.
+    const empty = await fetch(`${base}/api/sessions/payments/trace?token=${TOKEN}&subscriptionId=${live}`);
+    assert.equal(empty.status, 200);
+    assert.deepEqual(await empty.json(), { entries: [] });
+    assert.deepEqual(calls, []);
+
+    // The real read: the worker it runs against comes from the subscription, not from the path.
+    const first = fetch(url(base, live));
+    while (calls.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(calls, [{ endpointId: "local", threadId: "t1", turnId: "turn-9" }]);
+
+    // While that one is in flight a second click is refused rather than fanned out -- the read
+    // walks a whole run through the worker's own SQLite driver.
+    const busy = await fetch(url(base, live, "turn-10"));
+    assert.equal(busy.status, 409, "a second concurrent trace read is refused");
+    assert.equal(calls.length, 1, "the busy refusal did not start a second walk");
+
+    release();
+    const done = await first;
+    assert.equal(done.status, 200);
+    assert.deepEqual(await done.json(), { entries: [{ atMs: 7, text: "deciding what to read first" }] });
+
+    // And the guard is released, so the next click works.
+    const again = fetch(url(base, live, "turn-10"));
+    while (calls.length === 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    release();
+    assert.equal((await again).status, 200);
+    assert.deepEqual(calls[1], { endpointId: "local", threadId: "t1", turnId: "turn-10" });
+  }, traceReads);
+});
+
+test("a worker whose provider reports no reasoning answers an empty trace, not an error", async () => {
+  await withServer(async (base, _calls, bus) => {
+    const { subscriptionId } = bus.subscribe({} as never, {
+      nickname: "payments", endpointId: "local", threadId: "t1", mappingId: "m1", requestId: "r1",
+    });
+    const response = await fetch(`${base}/api/sessions/payments/trace?token=${TOKEN}&turnId=t&subscriptionId=${subscriptionId}`);
+    assert.equal(response.status, 200, "no readWorkerTrace is 'nothing to show', not a failure");
+    assert.deepEqual(await response.json(), { entries: [] });
   });
 });
