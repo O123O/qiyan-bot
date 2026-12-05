@@ -90,7 +90,7 @@ class FakePlugin implements CursorPluginClient {
   emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
 }
 
-async function runtime(options: { goalConfirmMs?: number } = {}): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
+async function runtime(options: { goalConfirmMs?: number; now?: () => number } = {}): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
   const notes: Array<{ method: string; params: any }> = [];
   let plugin!: FakePlugin;
   const endpoint = new CursorRuntime({
@@ -98,6 +98,7 @@ async function runtime(options: { goalConfirmMs?: number } = {}): Promise<{ endp
     model: "composer-1",
     goalConfirmMs: options.goalConfirmMs ?? 200,
     goalConfirmPollMs: 5,
+    ...(options.now ? { now: options.now } : {}),
     createPlugin: (handlers) => { plugin = new FakePlugin(handlers.onEvent); return plugin; },
   });
   endpoint.onNotification((method, params) => notes.push({ method, params }));
@@ -357,6 +358,52 @@ test("a goal is read from the host for exactly this agent", async () => {
   });
   plugin.goalAnswer = { goal: { objective: 7 }, known: true };
   await assert.rejects(() => endpoint.request("thread/goal/get", { threadId }), /malformed goal/u);
+});
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const goalNotes = (notes: Array<{ method: string; params: any }>) => notes
+  .filter((note) => note.method.startsWith("thread/goal/"))
+  .map((note) => note.method === "thread/goal/cleared" ? "cleared" : `${note.params.goal.status}:${note.params.goal.objective}`);
+
+// Cursor publishes no goal event, so the runtime looks -- and tells the panel only what CHANGED,
+// in the shape Codex uses natively, so the dashboard shows a Cursor goal the way it shows theirs.
+test("a goal the model sets mid-turn reaches the panel without anyone asking", async () => {
+  let clock = 1_000_000;
+  const { endpoint, plugin, notes } = await runtime({ now: () => clock });
+  await endpoint.request("thread/resume", { threadId: "agent-q", cwd: "/w" });
+  await settle();
+  assert.deepEqual(goalNotes(notes), [], "an unreadable goal is not reported as none");
+
+  plugin.goalAnswer = { goal: null, known: true };
+  await endpoint.request("turn/start", { threadId: "agent-q", clientUserMessageId: "t1", input: [{ text: "go" }] });
+  const session = sessionIdOf(plugin);
+  clock += 20_000;
+  plugin.think(session, "planning");
+  await settle();
+  assert.deepEqual(goalNotes(notes), ["cleared"]);
+
+  // The model creates one. Inside the throttle window the worker's activity does not re-read...
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  clock += 5_000;
+  plugin.think(session, "creating a goal");
+  await settle();
+  assert.deepEqual(goalNotes(notes), ["cleared"]);
+  // ...after it, the next sign of life does, and the goal is announced once.
+  clock += 20_000;
+  plugin.tool(session, "call-1");
+  await settle();
+  clock += 20_000;
+  plugin.think(session, "still working");
+  await settle();
+  assert.deepEqual(goalNotes(notes), ["cleared", `active:${GOAL_A.objective}`]);
+  assert.equal(notes.findLast((note) => note.method === "thread/goal/updated")?.params.turnId, "t1");
+
+  // A turn ending always looks, whatever the clock says.
+  plugin.goalAnswer = { goal: { ...GOAL_A, status: "paused" }, known: true };
+  plugin.finish(session, "t1");
+  await settle();
+  assert.deepEqual(goalNotes(notes), ["cleared", `active:${GOAL_A.objective}`, `paused:${GOAL_A.objective}`]);
+  assert.equal(notes.findLast((note) => note.method === "thread/goal/updated")?.params.turnId, null);
 });
 
 const GOAL_A = { objective: "eliminate the mismatch", status: "active", goalId: "aaaaaaaa-0000-4000-8000-000000000001", continuationCount: 2 };

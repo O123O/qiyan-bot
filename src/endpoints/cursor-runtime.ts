@@ -97,6 +97,11 @@ interface ThreadState {
   // stalled by lock latency on NFS-backed storage, so a hundred-turn worker opening its
   // transcript is a shape worth not repeating.
   historyCache?: { generation: number; turns: HistoryTurn[] };
+  // What this process last told the panel about the goal: `undefined` until the first read, then
+  // the goal's identity-and-status key, or null for none. See `watchGoal`.
+  goalSeen?: string | null;
+  goalCheckedAt?: number;
+  goalReading?: boolean;
 }
 
 export interface CursorRuntimeOptions {
@@ -121,6 +126,11 @@ export interface CursorRuntimeOptions {
 // (`pending` / `clearing`), never as done.
 const GOAL_CONFIRM_MS = 30_000;
 const GOAL_CONFIRM_POLL_MS = 1_000;
+// How often a RUNNING turn's goal is re-read. The model can create, finish or re-scope a goal at
+// any step, and nothing tells the panel: the SDK publishes no goal event. Each read is one agent
+// row and one blob, against a run that is itself making model calls, so this is a cost bounded
+// well below the work it reports on.
+const GOAL_WATCH_MS = 20_000;
 
 // The goal as the host reads it from the checkpoint. `goalId` and `continuationCount` are what
 // make a Cursor goal command provable: the stored objective is the MODEL's restatement of the
@@ -234,8 +244,16 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // A goal is read from the agent's checkpointed conversation state (`cursor-host/goal.ts`),
       // and changed by prompting the model, which owns Cursor's goal tools -- see `goalSet`.
       case "thread/goal/get": return await this.goalGet(args) as T;
-      case "thread/goal/set": return await this.goalSet(args) as T;
-      case "thread/goal/clear": return await this.goalClear(args) as T;
+      case "thread/goal/set": {
+        const result = await this.goalSet(args);
+        this.watchGoal(requireString(args.threadId, "threadId"), true);
+        return result as T;
+      }
+      case "thread/goal/clear": {
+        const result = await this.goalClear(args);
+        this.watchGoal(requireString(args.threadId, "threadId"), true);
+        return result as T;
+      }
       // NOT IMPLEMENTED, which is different from unsupported by Cursor:
       //   thread/tasks/stop  — tasks are reported, but the SDK offers no stop for an individual
       //                        one; `turn/interrupt` ends the run they live in
@@ -285,6 +303,9 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const sessionId = randomUUID();
     await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
     this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), generation: 0 });
+    // A goal this agent already has -- set by its model before QiYan last restarted -- reaches the
+    // panel now, rather than at the end of whatever turn runs next.
+    this.watchGoal(threadId, true);
     return this.threadView(threadId, cwd);
   }
 
@@ -596,6 +617,40 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     };
   }
 
+  // Tells the panel when the goal changes, as Codex does natively with `thread/goal/updated`.
+  //
+  // Cursor publishes no goal event -- its goal tool calls are filtered out of the stream -- so
+  // the only way to notice a goal the MODEL set mid-run is to look. This looks at the moments a
+  // change can have become visible: a turn ending, a goal command returning, a thread opening,
+  // and, while a turn runs, at most every GOAL_WATCH_MS on the back of the worker's own activity.
+  // Only a CHANGE is emitted, so a long turn costs reads, not notifications.
+  //
+  // A failed read is dropped, not reported as "no goal": the next trigger reads again, and the
+  // panel keeps showing the last thing that was actually read.
+  private watchGoal(threadId: string, force: boolean): void {
+    const state = this.threads.get(threadId);
+    if (!state || state.goalReading) return;
+    const now = (this.options.now ?? Date.now)();
+    if (!force && state.goalCheckedAt !== undefined && now - state.goalCheckedAt < GOAL_WATCH_MS) return;
+    state.goalReading = true;
+    state.goalCheckedAt = now;
+    void this.readGoal(threadId).then((goal) => {
+      if (this.threads.get(threadId) !== state) return;
+      const key = goal === null ? null : `${goal.goalId}\0${goal.status}\0${goal.objective}`;
+      if (key === state.goalSeen) return;
+      state.goalSeen = key;
+      if (goal === null) {
+        this.emitter.emit("notification", "thread/goal/cleared", { threadId });
+        return;
+      }
+      this.emitter.emit("notification", "thread/goal/updated", {
+        threadId,
+        turnId: state.running[0] ?? null,
+        goal: { objective: goal.objective, status: goal.status, updatedAt: (this.options.now ?? Date.now)() },
+      });
+    }, () => undefined).finally(() => { state.goalReading = false; });
+  }
+
   // Cursor has no client call for a goal: its goal tools are the MODEL's, and it uses them when a
   // prompt explicitly asks. So every command here is a prompt, delivered like any other, and
   // judged only by what the agent's checkpoint says afterwards. Each wording below was checked
@@ -637,7 +692,9 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // within a few continuations, so `active` alone would miss a resume that worked.
     const applied = await this.confirmGoal(threadId, (goal) => goal?.goalId === before.goalId
       && (goal.status === "active" || goal.continuationCount > before.continuationCount));
-    return { goal: applied ?? { ...before, status: "resuming" } };
+    // Not seen yet: the goal as it still is. There is no status word for "resume on its way" the
+    // dashboard accepts, and inventing one would be a status nothing else can read.
+    return { goal: applied ?? before };
   }
 
   private async goalClear(params: Record<string, unknown>): Promise<{ goal: unknown }> {
@@ -738,6 +795,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // produces ~89 of these and only the newest is worth anything, so it goes out as a
     // notification the panel overwrites and nothing else keeps. Nothing of it is ever written to
     // QiYan's storage or sent to the owner's chat.
+    if (event.type === "content/thinking" || event.type === "content/tool") this.watchGoal(threadId, false);
     if (event.type === "content/thinking") {
       const state = this.threads.get(threadId);
       const turnId = state?.running[0];
@@ -904,6 +962,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
         ? { id: turnId, status, itemsView: "full", items }
         : { id: turnId, status },
     });
+    // A turn ending is when a goal the model finished, or a lap it paused, becomes settled.
+    this.watchGoal(threadId, true);
     this.emitter.emit("notification", "thread/status/changed", { threadId, status: { type: "idle" } });
   }
 
