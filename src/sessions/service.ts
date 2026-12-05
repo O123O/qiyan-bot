@@ -73,7 +73,25 @@ export class SessionService {
     // Which options the endpoint's PROVIDER takes, before any model is consulted. Appended, for
     // the reason the comment above gives.
     private readonly settableOptions: (endpointId: string) => readonly string[] = () => ["model", "effort"],
+    // Whether the provider carries out a goal command as a TURN the model runs (Claude, Cursor),
+    // rather than as a call to a goal API (Codex). Such a turn needs the session's pending
+    // settings like any other, and a goal API -- whose parameters are closed -- must not be sent
+    // them. Appended, for the reason given above.
+    private readonly goalCommandsAreTurns: (endpointId: string) => boolean = () => false,
   ) {}
+
+  // The pending settings as a turn takes them: columns as they are, options only those the
+  // provider declares. Shared by the send path and the goal commands that run as turns.
+  private turnSettings(session: RegistrySession, pending = this.controls.settings(session.endpoint, session.thread_id, session.mapping_id)): Record<string, unknown> {
+    const { options: pendingOptions, ...columns } = pending;
+    const projected = Object.fromEntries(Object.entries(pendingOptions ?? {})
+      .filter(([name]) => this.settableOptions(session.endpoint).includes(name)));
+    return { ...columns, ...projected };
+  }
+
+  private goalCommandSettings(session: RegistrySession): Record<string, unknown> {
+    return this.goalCommandsAreTurns(session.endpoint) ? this.turnSettings(session) : {};
+  }
 
   async send(nickname: string, text: string, options: {
     mode?: "auto" | "start" | "steer";
@@ -171,10 +189,7 @@ export class SessionService {
       // The providers that take these receive them through their own send path.
       // `options` is DELIBERATELY not spread wholesale. Each one is projected per provider, so a
       // key only ever reaches a provider that declares it.
-      const { options: pendingOptions, ...columns } = pending;
-      const projected = Object.fromEntries(Object.entries(pendingOptions ?? {})
-        .filter(([name]) => this.settableOptions(session.endpoint).includes(name)));
-      const settings = { ...columns, ...projected };
+      const settings = this.turnSettings(session, pending);
       this.assertExactManaged(nickname, session.mapping_id);
       const baselineTurnId = options.onBeforeNativeDispatch && options.captureBaselineTurn === true
         ? (await this.pool.historyReader(session.endpoint, lease).latestTurn(session.thread_id))?.id ?? null
@@ -948,7 +963,7 @@ export class SessionService {
     return this.runVerifiedExecution(nickname, async (session, _cwd, lease) => {
       beforeDispatch?.();
       try {
-        return await this.pool.request(session.endpoint, "thread/goal/set", { threadId: session.thread_id, objective, status: "active", ...(tokenBudget === undefined ? {} : { tokenBudget }) }, undefined, lease);
+        return await this.pool.request(session.endpoint, "thread/goal/set", { threadId: session.thread_id, objective, status: "active", ...(tokenBudget === undefined ? {} : { tokenBudget }), ...this.goalCommandSettings(session) }, undefined, lease);
       } catch (error) {
         const current = await this.pool.request(session.endpoint, "thread/goal/get", { threadId: session.thread_id }, undefined, lease).catch(() => undefined) as any;
         const goal = current?.goal;
@@ -971,7 +986,7 @@ export class SessionService {
 
   async cancelGoal(nickname: string): Promise<unknown> {
     const session = this.managed(nickname);
-    try { return await this.pool.request(session.endpoint, "thread/goal/clear", { threadId: session.thread_id }); }
+    try { return await this.pool.request(session.endpoint, "thread/goal/clear", { threadId: session.thread_id, ...this.goalCommandSettings(session) }); }
     catch (error) {
       const current = await this.getGoal(nickname).catch(() => undefined) as any;
       // Only an ANSWER proves the clear landed. A read that merely failed to find a goal is not
@@ -993,7 +1008,7 @@ export class SessionService {
     lease?: EndpointWorkLease,
     onAuthoritativeMismatch?: () => void | Promise<void>,
   ): Promise<unknown> {
-    try { return await this.pool.request(session.endpoint, "thread/goal/set", { threadId: session.thread_id, status }, undefined, lease); }
+    try { return await this.pool.request(session.endpoint, "thread/goal/set", { threadId: session.thread_id, status, ...this.goalCommandSettings(session) }, undefined, lease); }
     catch (error) {
       const current = await this.pool.request(session.endpoint, "thread/goal/get", { threadId: session.thread_id }, undefined, lease).catch(() => undefined) as any;
       if (current?.goal?.status === status) return current;

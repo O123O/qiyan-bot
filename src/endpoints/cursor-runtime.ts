@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
-import { AppError } from "../core/errors.ts";
+import { AppError, observedOutcome, tagObservedOutcome } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorSessionEvent } from "../cursor-host/session.ts";
 import { carriesFinalAnswer, type CursorTerminal } from "../cursor-host/terminal.ts";
@@ -121,6 +121,7 @@ export interface CursorRuntimeOptions {
   readonly goalConfirmMs?: number;
   readonly goalConfirmPollMs?: number;
   readonly goalSettleLookMs?: number;
+  readonly goalEndedGraceMs?: number;
 }
 
 // A goal command is an ordinary prompt the MODEL acts on, so its effect lands when the model gets
@@ -134,6 +135,16 @@ const GOAL_CONFIRM_POLL_MS = 1_000;
 // How long after a goal command on an IDLE worker its own follow-up look waits. See
 // `afterGoalCommand`.
 const GOAL_SETTLE_LOOK_MS = 2_000;
+// How long after a goal command's turn is seen to end its checkpoint is given before the read that
+// decides. See `confirmGoal`.
+const GOAL_ENDED_GRACE_MS = 2_000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
 // How often a RUNNING turn's goal is re-read. The model can create, finish or re-scope a goal at
 // any step, and nothing tells the panel: the SDK publishes no goal event. Each read is one agent
 // row and one blob, against a run that is itself making model calls, so this is a cost bounded
@@ -142,6 +153,24 @@ const GOAL_WATCH_MS = 20_000;
 // The words `/goal` takes as a command rather than as an objective: the two measured ones, and
 // the verbs a model may plausibly read the same way. Not "set" or "complete": "set up CI" and
 // "complete the migration" are objectives, and refusing them would cost more than it saves.
+// The turn a goal command rode on, when its end can be observed. See `deliverGoalCommand`.
+interface GoalDelivery { turnId?: string; state?: ThreadState }
+
+// The prompt for one goal command. The `/goal` line is what the owner typed and recognises in the
+// transcript; the sentence after it is what makes the command model-independent -- see `goalSet`.
+function goalPrompt(command: "set" | "resume" | "clear", objective?: string): string {
+  if (command === "set") {
+    return `/goal ${objective}\n\nThis is a goal command. Use your goal tool to make the objective above your goal now, `
+      + "replacing any goal you already have, then work toward it.";
+  }
+  if (command === "resume") {
+    return "/goal resume\n\nThis is a goal command. Use your goal tool to set your paused goal active again, "
+      + "then continue working toward it.";
+  }
+  return "/goal clear\n\nThis is a goal command. Use your goal tool to mark your current goal complete now, "
+    + "then stop working on it. Do not start any other work.";
+}
+
 const GOAL_COMMAND_WORDS = new Set(["clear", "resume", "pause", "cancel", "stop", "reset"]);
 
 // The goal as the host reads it from the checkpoint. `goalId` and `continuationCount` are what
@@ -697,14 +726,19 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
 
   // Cursor has no client call for a goal: its goal tools are the MODEL's, and it uses them when a
   // prompt explicitly asks. So every command here is a prompt, delivered like any other, and
-  // judged only by what the agent's checkpoint says afterwards. Each wording below was checked
-  // against a real agent before it was written down:
+  // judged only by what the agent's checkpoint says afterwards.
   //
-  //   `/goal <objective>`  created a goal; sent while another goal existed, it REPLACED it
-  //                        (new goal id). The objective is stored as the model restates it.
-  //   `/goal resume`       re-activated a paused goal (it was continued again)
-  //   `/goal clear`        ended the goal: the model sets it `complete`. Cursor has no clear
-  //                        a prompt can reach -- CLEARED exists in the enum, not in the tools.
+  // `/goal` is NOT a command Cursor parses: it is text, and whether the model reads it as one is
+  // the model's call. composer-2.5 does; gpt-6.1-sol, given `/goal <objective>` alone, did the
+  // work and never created a goal. So each command keeps the `/goal` line the owner recognises
+  // and then says plainly which tool call it wants (`goalPrompt`). Each wording was checked on
+  // BOTH models before it was written down:
+  //
+  //   set     created a goal; sent while another goal existed, it REPLACED it (new goal id).
+  //           The objective is stored as the model restates it.
+  //   resume  re-activated a paused goal (it was continued again)
+  //   clear   ended the goal: the model sets it `complete`. Cursor has no clear a prompt can
+  //           reach -- CLEARED exists in the enum, not in the tools.
   //
   // There is no pause. The model's tool can set `active` or `complete` and nothing else, and the
   // backend pauses an idle goal ON ITS OWN (measured: after 3-9 continuations with nothing to
@@ -727,9 +761,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     }
     const before = await this.readGoal(threadId);
     if (objective.length > 0) {
-      await this.deliverGoalCommand(threadId, `/goal ${objective}`);
+      const delivery = await this.deliverGoalCommand(threadId, goalPrompt("set", objective), params);
       // A goal whose id is not the one that was there before: the one this command created.
-      const applied = await this.confirmAfterDelivery(threadId, (goal) => goal !== null && goal.goalId !== before?.goalId);
+      const applied = await this.confirmAfterDelivery(threadId, delivery, "set the goal",
+        (goal) => goal !== null && goal.goalId !== before?.goalId);
       return { goal: applied ?? { objective, status: "pending" } };
     }
     if (params.status === "paused") {
@@ -748,10 +783,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (before.status === "complete") {
       throw new AppError("CONFIGURATION_ERROR", "this cursor worker's goal is complete; set a new goal instead of resuming it");
     }
-    await this.deliverGoalCommand(threadId, "/goal resume");
+    const delivery = await this.deliverGoalCommand(threadId, goalPrompt("resume"), params);
     // Re-activated, or already continued since: an idle goal is paused again by the backend
     // within a few continuations, so `active` alone would miss a resume that worked.
-    const applied = await this.confirmAfterDelivery(threadId, (goal) => goal?.goalId === before.goalId
+    const applied = await this.confirmAfterDelivery(threadId, delivery, "resume the goal", (goal) => goal?.goalId === before.goalId
       && (goal.status === "active" || goal.continuationCount > before.continuationCount));
     // Not seen yet: `pending`, as for a set -- the command is on its way. Answering with the goal
     // as it still is (`paused`) would read as a resume that did nothing.
@@ -764,10 +799,11 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // Nothing is being pursued, so there is nothing to stop -- and sending the worker a turn to
     // say so would cost a model call to change nothing.
     if (before === null || before.status === "complete") return { goal: before };
-    await this.deliverGoalCommand(threadId, "/goal clear");
+    const delivery = await this.deliverGoalCommand(threadId, goalPrompt("clear"), params);
     // Ended, and nothing else: a DIFFERENT goal in its place is the model starting new work, not
     // the cancel this asked for.
-    const applied = await this.confirmAfterDelivery(threadId, (goal) => goal === null || goal.status === "complete");
+    const applied = await this.confirmAfterDelivery(threadId, delivery, "end the goal",
+      (goal) => goal === null || goal.status === "complete");
     // `clearing`, as for Claude: the command is on its way and the goal is still there. Reporting
     // it gone would show the panel a stopped goal the worker is still pursuing.
     if (applied === undefined) return { goal: { ...before, status: "clearing" } };
@@ -778,22 +814,47 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // than a failure: the prompt was delivered and the model will very likely act on it, and
   // throwing would invite a retry that sends it twice. A read that FAILS is not "not yet" -- it is
   // a reason, and it is thrown.
+  //
+  // One "not yet" IS final: the turn that carried the command has ENDED and the checkpoint still
+  // disagrees. The model had the command and its whole turn to act on it, and did something else
+  // -- measured: a model that read `/goal <objective>` as a task did the task and created no
+  // goal. That is a failure with its reason, and the goal is observed unchanged, so it is a
+  // failure with no effect on the goal. It is not "nothing happened": the model may have acted on
+  // the text as an ordinary task, and the message says so, so a resend is a decision.
+  //
+  // The SDK's last checkpoint write and the turn's end reach QiYan by separate paths. Measured
+  // over three goal-command runs, every checkpoint write landed BEFORE the run's stream ended (the
+  // last 30-162ms before) and none after. The host still has to relay the end, and three runs are
+  // not a guarantee, so a turn seen ended is read again after GOAL_ENDED_GRACE_MS -- a margin over
+  // a measured order -- before its answer is final. A thread REPLACED since delivery (the host died and it was reopened) is
+  // not a turn that ended: the command was cut off, and a resumed worker may still act on it --
+  // uncertain, not no effect.
   private async confirmGoal(
     threadId: string,
+    delivery: GoalDelivery,
+    what: string,
     matches: (goal: CursorGoalReading | null) => boolean,
   ): Promise<CursorGoalReading | null | undefined> {
     const budget = this.options.goalConfirmMs ?? GOAL_CONFIRM_MS;
     const poll = this.options.goalConfirmPollMs ?? GOAL_CONFIRM_POLL_MS;
     const deadline = Date.now() + budget;
     for (;;) {
+      const current = this.threads.get(threadId);
+      if (delivery.state !== undefined && current !== delivery.state) {
+        throw new AppError("OPERATION_UNCERTAIN", "the worker's session was replaced before the goal command could be confirmed");
+      }
+      const ended = delivery.turnId !== undefined && !(current?.running.includes(delivery.turnId) ?? false);
+      if (ended) await sleep(this.options.goalEndedGraceMs ?? GOAL_ENDED_GRACE_MS);
       const goal = await this.readGoal(threadId);
       if (matches(goal)) return goal;
+      if (ended && this.threads.get(threadId) === delivery.state) {
+        throw tagObservedOutcome(new AppError("OPERATION_FAILED",
+          `the worker ended the turn carrying the goal command and did not ${what}; it may have acted on the text `
+          + "as an ordinary task, so check its output before sending the command again"), "no_effect");
+      }
       const remaining = deadline - Date.now();
       if (remaining <= 0) return undefined;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, Math.min(poll, remaining));
-        timer.unref?.();
-      });
+      await sleep(Math.min(poll, remaining));
     }
   }
 
@@ -803,11 +864,14 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // would let the caller conclude nothing happened and send the command a second time.
   private async confirmAfterDelivery(
     threadId: string,
+    delivery: GoalDelivery,
+    what: string,
     matches: (goal: CursorGoalReading | null) => boolean,
   ): Promise<CursorGoalReading | null | undefined> {
     try {
-      return await this.confirmGoal(threadId, matches);
+      return await this.confirmGoal(threadId, delivery, what, matches);
     } catch (error) {
+      if (observedOutcome(error) === "no_effect") throw error;
       const reason = error instanceof Error ? error.message : String(error);
       throw new AppError("OPERATION_UNCERTAIN", `goal command was delivered, but its effect could not be read: ${reason}`);
     }
@@ -820,14 +884,32 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // Each outcome is judged by the checkpoint afterwards either way, never by the delivery.
   // Each refusal (`SESSION_BUSY` racing a turn that just started, a steer the run would not take)
   // reaches the caller with its reason.
-  private async deliverGoalCommand(threadId: string, command: string): Promise<void> {
+  //
+  // A command sent as its own turn carries the worker's pending settings, as any turn does: a
+  // Cursor setting applies only to the send it rides on, so without them the command ran on
+  // whatever model the agent last used -- measured, a worker set to composer-2.5 took its first
+  // goal command on its creation model. A steer joins a turn whose settings are already fixed.
+  //
+  // Returns the turn the command rode on, when it is one whose END can be observed: its own turn,
+  // or the running turn a delivered steer joined. A steer queued as a follow-up is not in the
+  // running set until it starts, so its absence there says nothing, and no turn is returned.
+  private async deliverGoalCommand(threadId: string, command: string, settings: Record<string, unknown>): Promise<GoalDelivery> {
     const state = this.requireThread(threadId);
     const input = [{ type: "text", text: command }];
     if (state.running.length > 0) {
-      await this.turnSteer({ threadId, input });
-      return;
+      const steered = await this.turnSteer({ threadId, input });
+      return steered.queued === true ? {} : { turnId: steered.turnId as string, state };
     }
-    await this.turnStart({ threadId, clientUserMessageId: randomUUID(), input });
+    const turnId = randomUUID();
+    await this.turnStart({
+      threadId,
+      clientUserMessageId: turnId,
+      input,
+      ...(typeof settings.model === "string" ? { model: settings.model } : {}),
+      ...(typeof settings.effort === "string" ? { effort: settings.effort } : {}),
+      ...(typeof settings.context_len === "string" ? { context_len: settings.context_len } : {}),
+    });
+    return { turnId, state };
   }
 
   private threadUnsubscribe(params: Record<string, unknown>): Record<string, never> {

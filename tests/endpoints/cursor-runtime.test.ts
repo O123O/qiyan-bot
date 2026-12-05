@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AppError } from "../../src/core/errors.ts";
+import { AppError, observedOutcome } from "../../src/core/errors.ts";
 import { turnNoLongerSteerable } from "../../src/app-server/pool.ts";
 import { CursorRuntime, type CursorPluginClient } from "../../src/endpoints/cursor-runtime.ts";
 import type { CursorSessionEvent } from "../../src/cursor-host/session.ts";
@@ -90,7 +90,7 @@ class FakePlugin implements CursorPluginClient {
   emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
 }
 
-async function runtime(options: { goalConfirmMs?: number; now?: () => number } = {}): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
+async function runtime(options: { goalConfirmMs?: number; goalEndedGraceMs?: number; now?: () => number } = {}): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
   const notes: Array<{ method: string; params: any }> = [];
   let plugin!: FakePlugin;
   const endpoint = new CursorRuntime({
@@ -99,6 +99,7 @@ async function runtime(options: { goalConfirmMs?: number; now?: () => number } =
     goalConfirmMs: options.goalConfirmMs ?? 200,
     goalConfirmPollMs: 5,
     goalSettleLookMs: 5,
+    goalEndedGraceMs: options.goalEndedGraceMs ?? 5,
     ...(options.now ? { now: options.now } : {}),
     createPlugin: (handlers) => { plugin = new FakePlugin(handlers.onEvent); return plugin; },
   });
@@ -412,7 +413,9 @@ const GOAL_B = { objective: "ship what the user asked", status: "active", goalId
 const goalTexts = (plugin: FakePlugin) => plugin.calls
   .filter((call) => call.method === "send" || call.method === "steer")
   .map((call) => (call.method === "send" ? call.params[2] : call.params[1]) as string)
-  .filter((text) => text.startsWith("/goal"));
+  .filter((text) => text.startsWith("/goal"))
+  // The `/goal` line the owner recognises; the explicit instruction after it is checked once, below.
+  .map((text) => text.split("\n")[0]!);
 
 // Cursor has no client call for a goal, so a set IS a prompt -- proven by the checkpoint showing a
 // goal that was not there before. Not by the objective: the model stores its own restatement.
@@ -448,7 +451,7 @@ test("a goal command to a working worker is steered into its running turn", asyn
 
   const result = await endpoint.request<{ goal: unknown }>("thread/goal/clear", { threadId: thread.id });
 
-  assert.deepEqual(plugin.calls.filter((call) => call.method === "steer").map((call) => call.params[1]), ["/goal clear"]);
+  assert.deepEqual(plugin.calls.filter((call) => call.method === "steer").map((call) => (call.params[1] as string).split("\n")[0]), ["/goal clear"]);
   assert.deepEqual(result.goal, { ...GOAL_A, status: "complete" });
 });
 
@@ -1293,14 +1296,92 @@ test("a forced goal look during an in-flight read is run again, not dropped", as
   assert.equal(goalNotes(notes).at(-1), `active:${GOAL_A.objective}`);
 });
 
-// On an idle worker the command's turn has already ended, so nothing else would look again: the
-// runtime takes one look of its own, or `pending` would stay on the panel until the next turn.
+// The measured failure: a model that read `/goal <objective>` as a task did the task, ended its
+// turn, and created no goal. The turn ending with the checkpoint unchanged is the answer -- a
+// failure with its reason, observed to have changed nothing -- not a `pending` that never resolves.
+test("a goal command whose turn ends without acting on it fails with the reason", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 5_000 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: null, known: true };
+  const finishCommandTurn = () => setImmediate(() => plugin.finish(sessionIdOf(plugin), plugin.calls.findLast((call) => call.method === "send")!.params[1] as string));
+  plugin.onGoalCommand = finishCommandTurn;
+  const started = Date.now();
+  await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, objective: "ship it" }), (error: AppError) => {
+    assert.equal(error.code, "OPERATION_FAILED");
+    assert.match(error.message, /did not set the goal; it may have acted on the text as an ordinary task/u);
+    assert.equal(observedOutcome(error), "no_effect", "the goal was looked at and is unchanged");
+    return true;
+  });
+  assert.ok(Date.now() - started < 2_000, "answered when the turn ended, not when the budget ran out");
+
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  await assert.rejects(() => endpoint.request("thread/goal/clear", { threadId: thread.id }),
+    (error: AppError) => /did not end the goal/u.test(error.message) && observedOutcome(error) === "no_effect");
+});
+
+// The checkpoint and the turn's end reach QiYan separately. A goal the model set in its last step
+// can land just after the turn is seen to end: the grace read sees it, and the command succeeded.
+test("a goal that lands just after its turn is seen to end still confirms the command", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 5_000, goalEndedGraceMs: 60 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: null, known: true };
+  // Ended at once; the checkpoint with the goal lands 20ms later -- after any immediate read.
+  plugin.onGoalCommand = () => setImmediate(() => {
+    plugin.finish(sessionIdOf(plugin), plugin.calls.findLast((call) => call.method === "send")!.params[1] as string);
+    setTimeout(() => { plugin.goalAnswer = { goal: GOAL_B, known: true }; }, 20);
+  });
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, objective: "ship it" });
+  assert.deepEqual(result.goal, GOAL_B);
+});
+
+// A host that died and was reopened did not END the command's turn; it cut it off, and a resumed
+// worker may still act on the command. That is uncertain, never "no effect".
+test("a goal command whose session is replaced before confirming is uncertain, not no effect", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 5_000 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: null, known: true };
+  plugin.onGoalCommand = () => setImmediate(() => {
+    void endpoint.request("thread/unsubscribe", { threadId: thread.id })
+      .then(() => endpoint.request("thread/resume", { threadId: thread.id, cwd: "/w" }));
+  });
+  await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, objective: "ship it" }), (error: AppError) => {
+    assert.equal(error.code, "OPERATION_UNCERTAIN");
+    assert.equal(observedOutcome(error), undefined);
+    return true;
+  });
+});
+
+// `/goal` is text, not a command Cursor parses; one model took `/goal <objective>` as a task. The
+// prompt says which tool call it wants, in the wording measured on both models.
+test("a goal command says plainly which goal tool call it wants", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 20 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: null, known: true };
+  await endpoint.request("thread/goal/set", { threadId: thread.id, objective: "ship it" });
+  const sent = plugin.calls.findLast((call) => call.method === "send")!.params[2] as string;
+  assert.equal(sent, "/goal ship it\n\nThis is a goal command. Use your goal tool to make the objective above your goal now, "
+    + "replacing any goal you already have, then work toward it.");
+});
+
+// A Cursor setting applies only to the send it rides on. A goal command sent without the
+// worker's pending settings ran on the agent's last model -- measured -- not the one chosen.
+test("a goal command turn carries the worker's pending settings", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 20 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: null, known: true };
+  await endpoint.request("thread/goal/set", { threadId: thread.id, objective: "ship it", model: "composer-2.5", effort: "high", context_len: "1m" });
+  assert.deepEqual(plugin.calls.findLast((call) => call.method === "send")!.params[3], { model: "composer-2.5", effort: "high", contextLen: "1m" });
+});
+
+// A steer queued as a follow-up has no turn whose end can be watched. If that worker is idle by
+// the time the command returns `pending`, nothing else would look again: the runtime does.
 test("a goal command on an idle worker is followed by one look of its own", async () => {
   const { endpoint, plugin, notes } = await runtime({ goalConfirmMs: 20 });
   const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", { threadId: thread.id, clientUserMessageId: "t1", input: [{ text: "work" }] });
   plugin.goalAnswer = { goal: null, known: true };
-  // The model answers the `/goal` turn without creating a goal, and the turn ends at once.
-  plugin.onGoalCommand = () => setImmediate(() => plugin.finish(sessionIdOf(plugin), plugin.calls.findLast((call) => call.method === "send")!.params[1] as string));
+  plugin.steerOutcome = { outcome: "queued", followUpTurnId: "f1" };
+  plugin.onGoalCommand = () => setImmediate(() => plugin.finish(sessionIdOf(plugin), "t1"));
   const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, objective: "ship it" });
   assert.deepEqual(result.goal, { objective: "ship it", status: "pending" });
   const atReturn = goalNotes(notes).length;

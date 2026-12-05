@@ -144,6 +144,7 @@ async function fixture(options: {
   coldEndpoint?: boolean;
   observedModel?: string;
   settingsPersistNatively?: boolean;
+  goalCommandsAreTurns?: boolean;
   onTurnAccepted?(turnId: string): void;
 } = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "qiyan-bot-service-")));
@@ -206,6 +207,9 @@ async function fixture(options: {
     () => options.settingsPersistNatively ?? true,
     (_session, turnId) => options.onTurnAccepted?.(turnId),
     () => options.observedModel ? { model: options.observedModel } : {},
+    undefined,
+    undefined,
+    () => options.goalCommandsAreTurns ?? false,
   );
   const setNative = (status: "unknown" | "idle" | "active" | "error", activeTurnId: string | null = null) => {
     const generation = options.coldEndpoint ? coldLease().endpointGeneration : nativeGeneration;
@@ -990,6 +994,26 @@ test("goal operations replace, pause, resume and cancel without exposing complet
     ["thread/goal/set", "active"], ["thread/goal/set", "paused"], ["thread/goal/set", "active"], ["thread/goal/clear", undefined],
   ]);
   assert.equal("completeGoal" in service, false);
+});
+
+// A provider that carries out a goal command as a turn gets the pending settings with it, as any
+// turn does; a goal API (Codex's) has closed parameters and is never sent them.
+test("goal commands carry pending settings only where they run as turns", async () => {
+  const goalParams = (endpoint: { calls: Array<{ method: string; params: any }> }) => endpoint.calls
+    .filter((call) => call.method.startsWith("thread/goal/") && call.method !== "thread/goal/get")
+    .map((call) => call.params.model ?? null);
+  const turns = await fixture({ goalCommandsAreTurns: true, settingsPersistNatively: false });
+  await turns.service.setModel("payments", "gpt-5");
+  await turns.service.setGoal("payments", "ship it");
+  await turns.service.resumeGoal("payments");
+  await turns.service.cancelGoal("payments");
+  assert.deepEqual(goalParams(turns.endpoint), ["gpt-5", "gpt-5", "gpt-5"]);
+
+  const api = await fixture();
+  await api.service.setModel("payments", "gpt-5");
+  await api.service.setGoal("payments", "ship it");
+  await api.service.cancelGoal("payments");
+  assert.deepEqual(goalParams(api.endpoint), [null, null]);
 });
 
 test("goal activation arms goal control before native dispatch", async () => {
