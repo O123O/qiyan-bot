@@ -179,6 +179,11 @@ async function readTextStream(url: string, cap = 5_000_000): Promise<{ text: str
   return { text, truncated: false };
 }
 
+type TraceEntry = { atMs?: number; text: string };
+// A turn's reasoning as the panel holds it: `null` while it is being fetched, the entries once
+// they arrive, or the reason the read failed -- refused and empty must not look alike.
+type TraceView = TraceEntry[] | { error: string } | null;
+
 async function api<T>(path: string, opts?: RequestInit): Promise<T> {
   // Always carry the token (don't rely on the cookie, which can be stale) and tolerate non-JSON error
   // bodies like "unauthorized" so a 401 surfaces a readable message instead of a JSON parse crash.
@@ -354,7 +359,9 @@ export function App() {
   // Reasoning traces the owner has opened, by turn id. Fetched on demand and kept only for the
   // session: the provider's own store holds them permanently, so caching them here would be a
   // second copy of something QiYan deliberately does not own. `null` means "fetching".
-  const [traces, setTraces] = useState<Record<string, Array<{ atMs?: number; text: string }> | null>>({});
+  // `null` means "fetching"; `{ error }` means the read failed and says why -- a trace that is
+  // refused must not look like a trace that is empty.
+  const [traces, setTraces] = useState<Record<string, TraceView>>({});
   const toggleTrace = useCallback((turnId: string) => {
     setTraces((current) => {
       // Open -> closed, and a fetch in flight is left alone rather than restarted.
@@ -370,14 +377,19 @@ export function App() {
       const live = workerRef.current;
       const subscriptionId = live?.nickname === nickname ? live.subscriptionId : undefined;
       if (!nickname || !subscriptionId) return current;
-      void api<{ entries: Array<{ atMs?: number; text: string }> }>(
+      void api<{ entries: TraceEntry[] }>(
         `/api/sessions/${nickname}/trace?turnId=${encodeURIComponent(turnId)}&subscriptionId=${encodeURIComponent(subscriptionId)}`,
       )
         .then((result) => { setTraces((next) => (turnId in next ? { ...next, [turnId]: result.entries } : next)); })
-        // A failure closes the row rather than leaving a spinner that never resolves. "Success
-        // or failure with a reason" -- the reason is in the console, and the owner sees the
-        // toggle spring back rather than a lie that it is still loading.
-        .catch(() => { setTraces((next) => { const { [turnId]: _failed, ...rest } = next; return rest; }); });
+        // A failure says so, in the row, with the server's own reason. The host distinguishes a
+        // run that is not this agent's from one that has no reasoning, and that distinction is
+        // worth nothing if the panel renders both as a toggle that springs back.
+        .catch((error: unknown) => {
+          const reason = typeof error === "object" && error !== null && typeof (error as { error?: unknown }).error === "string"
+            ? (error as { error: string }).error
+            : "could not read this turn's reasoning";
+          setTraces((next) => (turnId in next ? { ...next, [turnId]: { error: reason } } : next));
+        });
       return { ...current, [turnId]: null };
     });
   }, []);
@@ -1388,6 +1400,8 @@ export function App() {
             {rendered.map((m, i) => {
               const presentation = selected === null ? assistantMessagePresentation(m) : null;
               const relayWorker = presentation?.className === "worker-relay" ? m.worker : undefined;
+              const open = m.turnId !== undefined && m.turnId in traces;
+              const trace = open ? traces[m.turnId!]! : undefined;
               return <div key={m.id ?? `${m.at ?? m.completedAt}-${i}`} className={`msg ${m.role === "you" ? "you" : presentation?.className ?? ""}`}
                 onDoubleClick={relayWorker ? () => targetWorkerFromRelay(relayWorker) : undefined}>
                 <div className="when">{m.role === "you" ? "you" : m.role === "assistant"
@@ -1415,16 +1429,18 @@ export function App() {
                   && m.turnId !== rendered.slice(i + 1).find((next) => next.turnId)?.turnId
                   && <div className="trace">
                     <button type="button" className="trace-toggle" onClick={() => toggleTrace(m.turnId!)}>
-                      {m.turnId in traces ? "▼" : "▸"} Trace{Array.isArray(traces[m.turnId]) ? ` (${traces[m.turnId]!.length})` : ""}
+                      {open ? "▼" : "▸"} Trace{Array.isArray(trace) ? ` (${trace.length})` : ""}
                     </button>
-                    {m.turnId in traces && (traces[m.turnId] === null
+                    {open && trace !== undefined && (trace === null
                       ? <div className="trace-empty">loading…</div>
-                      : traces[m.turnId]!.length === 0
-                        ? <div className="trace-empty">this turn recorded no reasoning</div>
-                        : <div className="trace-entries">{traces[m.turnId]!.map((entry, at) => <div className="trace-entry" key={at}>
-                          <span className="trace-at">{entry.atMs ? new Date(entry.atMs).toLocaleTimeString() : ""}</span>
-                          <span className="trace-text">{plainStatusText(entry.text)}</span>
-                        </div>)}</div>)}
+                      : !Array.isArray(trace)
+                        ? <div className="trace-empty">{trace.error}</div>
+                        : trace.length === 0
+                          ? <div className="trace-empty">this turn recorded no reasoning</div>
+                          : <div className="trace-entries">{trace.map((entry, at) => <div className="trace-entry" key={at}>
+                            <span className="trace-at">{entry.atMs ? new Date(entry.atMs).toLocaleTimeString() : ""}</span>
+                            <span className="trace-text">{plainStatusText(entry.text)}</span>
+                          </div>)}</div>)}
                   </div>}
               </div>;
             })}

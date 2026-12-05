@@ -933,3 +933,30 @@ test("a worker whose provider reports no reasoning answers an empty trace, not a
     assert.deepEqual(await response.json(), { entries: [] });
   });
 });
+
+// Checked on the way in AND on the way out. A trace walk is long: the panel can close or the
+// session can be re-mapped while it runs, and the answer is only worth sending to a subscription
+// the worker still has.
+test("a trace read whose subscription dies mid-walk is refused rather than answered", async () => {
+  let release = () => {};
+  const slow: WebReadsDeps = {
+    ...reads,
+    readWorkerTrace: async () => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return [{ atMs: 1, text: "reasoning nobody is waiting for" }];
+    },
+  };
+  await withServer(async (base, _calls, bus) => {
+    const socket = {} as never;
+    const { subscriptionId } = bus.subscribe(socket, {
+      nickname: "payments", endpointId: "local", threadId: "t1", mappingId: "m1", requestId: "r1",
+    });
+    const pending = fetch(`${base}/api/sessions/payments/trace?token=${TOKEN}&turnId=turn-9&subscriptionId=${subscriptionId}`);
+    await new Promise((resolve) => setTimeout(resolve, 20)); // let the read start
+
+    bus.unsubscribe(socket);
+    release();
+    const response = await pending;
+    assert.equal(response.status, 409, "the subscription that asked for it is gone");
+  }, slow);
+});

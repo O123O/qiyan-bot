@@ -411,7 +411,13 @@ export function createWebServer(options: WebServerOptions): WebServer {
       response.once("close", cancel);
       try {
         const entries = await options.reads.readWorkerTrace(subscription.endpointId, subscription.threadId, turnId, abort.signal);
-        if (!response.writableEnded) json(response, 200, { entries });
+        // Checked again on the way out, as the history reader does: the walk is long enough for
+        // the panel to have been torn down or the session re-mapped underneath it, and a result
+        // is only worth sending while the subscription that asked for it is still the one this
+        // worker has.
+        if (!options.bus.isSubscriptionCurrent(subscription) || !mappingCurrent(streamIdentity, subscription)) {
+          if (!response.writableEnded) json(response, 409, { error: "active worker subscription required" });
+        } else if (!response.writableEnded) json(response, 200, { entries });
       } catch (error) {
         if (!response.writableEnded && !abort.signal.aborted) {
           json(response, 503, { error: error instanceof Error ? error.message : "worker trace unavailable" });
@@ -429,6 +435,10 @@ export function createWebServer(options: WebServerOptions): WebServer {
       const before = url.searchParams.get("before") || undefined;
       const nickname = messages[1]!;
       const subscriptionId = url.searchParams.get("subscriptionId") ?? "";
+      // A pre-filter, NOT the gate: the real check is one layer down, where the reader resolves
+      // the subscription out of the bus, tests `mappingCurrent`, and tests both again after the
+      // read. Do not copy this line to a route that has no such reader behind it -- the trace
+      // route did, and accepted any well-formed id for months.
       if (!UUID.test(subscriptionId) || !historyReader) { json(response, 409, { error: "active worker subscription required" }); return; }
       const abort = new AbortController();
       const cancel = () => { if (!response.writableEnded) abort.abort(); };
