@@ -1,5 +1,6 @@
 import { AppError } from "../core/errors.ts";
 import type { CursorAgent, CursorModelSelection, CursorRun, CursorSdk, CursorStreamEvent } from "./sdk.ts";
+import { runTerminal, type CursorTerminal } from "./terminal.ts";
 
 // One Cursor session: an `Agent` plus whichever run is live on it.
 //
@@ -22,7 +23,30 @@ export type CursorSessionEvent =
   // without it the two views of one turn are two turns, and the owner's panel shows every
   // answer twice.
   | { type: "turn/completed"; sessionId: string; at: number; uuid?: string; runId?: string; status: "completed" | "failed" | "interrupted"; result?: Record<string, unknown> }
-  | { type: "content/assistant"; sessionId: string; at: number; message: Record<string, unknown> };
+  | { type: "content/assistant"; sessionId: string; at: number; message: Record<string, unknown> }
+  // A tool the model ran. Forwarded because it is the ONLY message boundary Cursor gives:
+  // the SDK streams token-level deltas with no message id (`SDKAssistantMessage.message` is
+  // `{ role, content }` and carries none), so without this the whole turn is one message.
+  // Measured on a run that narrates between reads -- three text runs, each ended by a tool:
+  //
+  //   assistant x12  "Narrating step one, then reading `alpha.txt`."
+  //   tool_call      glob     running -> completed
+  //   tool_call      read     running -> completed
+  //   assistant x8   "Step two: reading beta.txt now."
+  //   tool_call      read     running -> completed
+  //   assistant x56  "Step three: here are both files..."
+  //
+  // `status` is the SDK's own: "running" | "completed" | "error" (messages.d.ts:42-55).
+  | {
+    type: "content/tool";
+    sessionId: string;
+    at: number;
+    callId: string;
+    // Optional because the boundary does not need it. The id is what makes a call one call;
+    // the name is description, and a frame that omits it is still a tool call that happened.
+    name?: string;
+    status: string;
+  };
 
 export interface CursorSessionStatus {
   sessionId: string;
@@ -294,6 +318,26 @@ export class CursorSession {
       this.emit({ type: "content/assistant", sessionId: this.options.sessionId, at: this.now, message: event.message });
       return;
     }
+    // Dropped once, which is why a turn that spent thirteen minutes in tool calls showed the
+    // owner nothing after its first sentence and read as dead. Forwarded now as the boundary
+    // that closes the open message, so each run of narration lands the moment the model moves
+    // on rather than at the end of the turn.
+    if (event.type === "tool_call") {
+      const callId = typeof event.call_id === "string" ? event.call_id : undefined;
+      // No id is no boundary: a call that cannot be told apart from the next one would close
+      // the open message twice and split one sentence in half. Left alone rather than guessed.
+      // A missing NAME is not that -- it costs a label, not the boundary -- so it is not a drop.
+      if (callId === undefined) return;
+      this.emit({
+        type: "content/tool",
+        sessionId: this.options.sessionId,
+        at: this.now,
+        callId,
+        ...(typeof event.name === "string" ? { name: event.name } : {}),
+        status: typeof event.status === "string" ? event.status : "running",
+      });
+      return;
+    }
     if (event.type === "system" && event.subtype === "init") {
       this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { ...event } });
     }
@@ -327,9 +371,10 @@ export class CursorSession {
 // correctly settled as FAILED -- observed against a real run that streamed its answer and was
 // then reported as a failure to the owner. The other spellings stay accepted because this host
 // pins no SDK version.
-function terminalStatus(value: unknown): "completed" | "failed" | "interrupted" {
-  const status = typeof value === "string" ? value.toLowerCase() : "";
-  if (status === "finished" || status === "completed" || status === "success") return "completed";
-  if (status === "cancelled" || status === "canceled" || status === "interrupted") return "interrupted";
-  return "failed";
+function terminalStatus(value: unknown): CursorTerminal {
+  // `failed` for anything unrecognised, which is this call site's own default and differs from
+  // the stored view's on purpose: a LIVE run that answered with a word this host does not know
+  // did not demonstrably succeed, and reporting it as success would be the "maybe" this project
+  // forbids. The stored view reads a run that has already ended and defaults the other way.
+  return runTerminal(typeof value === "string" ? value : "") ?? "failed";
 }

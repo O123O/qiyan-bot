@@ -13,6 +13,13 @@ export interface CursorRunResult {
 
 // Cursor's stream-json events, as observed from the headless CLI and the SDK: `system` (init,
 // carrying session_id/cwd/model), `thinking`, `assistant`, `tool_call`, `result`.
+//
+// Every one of them carries `run_id` and `agent_id` (messages.d.ts:17-62). `tool_call` adds
+// `call_id`, `name`, `status` ("running" | "completed" | "error"), and optional `args`/`result`;
+// `thinking` adds `text`. Measured on a real run, `assistant` arrives as token-level deltas --
+// 66 events for one short answer -- and a `tool_call` between two runs of them is the only
+// message boundary the SDK publishes, since `SDKAssistantMessage.message` is `{ role, content }`
+// and carries no message id.
 export interface CursorStreamEvent {
   readonly type: string;
   readonly subtype?: string;

@@ -9,8 +9,11 @@ import type { AppError } from "../../src/core/errors.ts";
 // `runEvents`, as ordinary JSON. These are the shapes this host reads, observed from a real
 // store on disk rather than guessed: a run event's payload is
 // `{ schemaVersion, type: "sdk_message", agentId, runId, message: <SDKMessage> }`.
-function sdkMessage(message: Record<string, unknown>): { payload: unknown } {
-  return { payload: { schemaVersion: 1, type: "sdk_message", agentId: "agent-1", runId: "run-1", message } };
+function sdkMessage(message: Record<string, unknown>, createdAt?: number): { payload: unknown; createdAt?: number } {
+  return {
+    payload: { schemaVersion: 1, type: "sdk_message", agentId: "agent-1", runId: "run-1", message },
+    ...(createdAt === undefined ? {} : { createdAt }),
+  };
 }
 
 // Models the real store: scoped to the WORKSPACE, filtering on `filter.agentIds`, and paging --
@@ -31,7 +34,7 @@ type StoreRun = {
 
 function store(
   runs: ReadonlyArray<StoreRun>,
-  events: Record<string, Array<{ payload: unknown }>>,
+  events: Record<string, Array<{ payload: unknown; createdAt?: number }>>,
 ): LocalAgentStoreLike {
   // Rows default to the agent under test, so a fixture says who owns a run only when that is the
   // point of the fixture.
@@ -66,7 +69,8 @@ test("a turn is read as the owner's question and the worker's final answer", asy
     {
       "run-1": [
         sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "what is it" }] } }),
-        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "thinking" }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "forty" }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "-two" }] } }),
       ],
     },
   ), "agent-1");
@@ -105,9 +109,79 @@ test("a run with no result joins the streamed deltas into the one message they s
     },
   ), "agent-1");
 
+  // `final_answer` even though the run ended in `error`: what a turn said before it failed is
+  // what the owner needs, and the relay posts a final message only for that phase. The live
+  // stream phases a failed turn the same way -- one shared predicate, `carriesFinalAnswer`.
+  // Phasing it `response` was tried and it silenced the stored path entirely: this turn reports
+  // `completed`, so the relay's "no final response" warning does not fire for it either.
   assert.deepEqual(history[0]!.items.map((item) => `${item.phase}:${item.text}`), [
     "request:go", "final_answer:No Git/development",
   ]);
+});
+
+// The SAME boundary the live stream splits on. cursor-runtime closes an open message when a
+// `content/tool` arrives; the store keeps those `tool_call` events beside the assistant parts,
+// so a reload rebuilds the same three messages with the same ids. It has to: the ids are what
+// the relay's delivery key and the final-message key are built from, and two views that split
+// one turn differently would post the same answer to chat twice under two keys.
+//
+// Measured on a real stored run of 100 events: 44 assistant, 8 tool_call, 46 thinking.
+test("a turn's narration is split into the messages its tool calls ended", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: "Step three: here are both files." }],
+    {
+      "run-1": [
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "go" }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Narrating step one," }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: " then reading alpha.txt." }] } }),
+        sdkMessage({ type: "tool_call", call_id: "call-1", name: "glob", status: "running" }),
+        sdkMessage({ type: "tool_call", call_id: "call-1", name: "glob", status: "completed" }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Step two: reading beta.txt now." }] } }),
+        sdkMessage({ type: "tool_call", call_id: "call-2", name: "read", status: "running" }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Step three: here are both files." }] } }),
+      ],
+    },
+  ), "agent-1");
+
+  // EVERY message is `final_answer`, not just the last: that phase is what the relay posts to
+  // chat, and Cursor has no commentary -- all three are things the worker said to its owner.
+  assert.deepEqual(history[0]!.items.map((item) => [item.id, item.text, item.phase]), [
+    ["run-1:request", "go", "request"],
+    ["run-1:0", "Narrating step one, then reading alpha.txt.", "final_answer"],
+    ["run-1:1", "Step two: reading beta.txt now.", "final_answer"],
+    ["run-1:2", "Step three: here are both files.", "final_answer"],
+  ]);
+});
+
+// `result` is the LAST message, not the answer: measured against the run above it is exactly
+// "Step three: here are both files." with the narration before it absent. Preferring it dropped
+// everything the worker said before its closing sentence, so it is the fallback now -- for a
+// run whose events are gone, where one message is better than none.
+test("the recorded result is used only when the run's events are gone", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: "forty-two" }], { "run-1": [] },
+  ), "agent-1");
+
+  assert.deepEqual(history[0]!.items.map((item) => [item.id, item.text]), [["run-1:0", "forty-two"]]);
+});
+
+// A repeat frame of ONE call closes nothing, for the reason the live gate exists: the SDK
+// reports each call at least twice, and measured on a real run it reported one `glob` call's
+// "running" frame twice. Closing on every frame would cut the sentence between them in half.
+test("a repeated frame of one call does not split the sentence between them", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: null }],
+    {
+      "run-1": [
+        sdkMessage({ type: "tool_call", call_id: "call-1", name: "glob", status: "running" }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "One sentence" }] } }),
+        sdkMessage({ type: "tool_call", call_id: "call-1", name: "glob", status: "running" }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: ", still one sentence." }] } }),
+      ],
+    },
+  ), "agent-1");
+
+  assert.deepEqual(history[0]!.items.map((item) => item.text), ["One sentence, still one sentence."]);
 });
 
 // ERROR and EXPIRED are COMPLETED turns that ended badly, not interrupted ones: the owner's work
@@ -118,6 +192,50 @@ test("a run with no result joins the streamed deltas into the one message they s
 // borrowed from the cloud API's enum, so every turn read as "completed" — a cancelled turn, a
 // running one, all of them — and the test agreed, because both sides were written from the same
 // wrong assumption. The uppercase spellings stay covered because the host pins no SDK version.
+// A STEER is recorded inside the run that was already running, so the turn's start is the one
+// time it must NOT inherit: measured on a real worker, a 27-minute turn was steered 61 seconds
+// in, and the owner's message claimed a moment from before they typed it. The panel sorts on
+// that moment and reunites a pending message with its reloaded self only when the reloaded row
+// is not older -- so the pending bubble never matched, and every message the owner steered in
+// appeared twice.
+test("a steered request carries the moment it was sent, not the turn's start", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: "done" }],
+    {
+      "run-1": [
+        sdkMessage({ type: "status", status: "RUNNING" }, 1000),
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "and in my own folder" }] } }, 61_000),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "done" }] } }, 95_000),
+      ],
+    },
+  ), "agent-1");
+
+  assert.deepEqual(history[0]!.items.map((item) => [item.type, item.atMs]), [
+    ["userMessage", 61_000],
+    // And the answer carries the moment it FINISHED, so the two sort in the order they happened.
+    ["agentMessage", 95_000],
+  ]);
+});
+
+// A request taken from Cursor's transcript rather than the run's own stream has no moment of
+// its own, and must not be given one it did not have. It is also the request that STARTED the
+// turn, so the turn's start -- which the panel falls back to -- is the right time for it.
+test("a request matched out of the transcript is left without a moment of its own", async () => {
+  const history = await readAgentHistory(
+    store(
+      [{ runId: "run-1", turnNumber: 1, status: "finished", result: "forty-two" }],
+      { "run-1": [sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "forty-two" }] } }, 500)] },
+    ),
+    "agent-1",
+    { transcript: [{ request: "what is it", answer: "forty-two" }] },
+  );
+
+  assert.deepEqual(history[0]!.items.map((item) => [item.type, item.text, item.atMs]), [
+    ["userMessage", "what is it", undefined],
+    ["agentMessage", "forty-two", 500],
+  ]);
+});
+
 test("a run's status maps to the terminal the owner acts on", async () => {
   const cases: Array<[string, string]> = [
     ["finished", "completed"], ["error", "completed"], ["expired", "completed"],
@@ -165,8 +283,39 @@ test("a failed turn says so instead of rendering as silence", async () => {
 
   assert.equal(history[0]!.status, "completed");
   assert.deepEqual(history[0]!.items.map((item) => `${item.phase}:${item.text}`), [
+    // Phased `final_answer`, so the reason reaches CHAT and not only the panel. "Success or
+    // failure, and if failure, the reason" is this project's rule, and a failed turn resolved
+    // through the stored path has no other way to say it: it reports `completed`, so the
+    // relay's warning does not fire.
     "request:go", "final_answer:This turn failed: model overloaded.",
   ]);
+});
+
+// The corner `endedBadly` governs: a run that is OVER, said nothing, and carries a status this
+// host has never seen. It used to enumerate `error` and `expired`, so this came out as a
+// completed turn with no final answer -- and the relay posts its "no final response" warning
+// only for a turn that does NOT report completed, so the owner was told nothing at all. Every
+// other unrecognised-status default here resolves toward delivering; this one now does too.
+test("a run that ended in a word this host does not know still says it failed", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "timed_out", result: null, error: "upstream gave up" }], {},
+  ), "agent-1");
+
+  assert.equal(history[0]!.status, "completed");
+  assert.deepEqual(history[0]!.items.map((item) => `${item.phase}:${item.text}`), [
+    "final_answer:This turn failed: upstream gave up.",
+  ]);
+});
+
+// And a run still RUNNING is not that: it has said nothing yet because it is not done, and
+// annotating it would put a failure in the panel for a turn that is still working.
+test("a running turn with nothing said yet is left empty, not called a failure", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "running", result: null }], {},
+  ), "agent-1");
+
+  assert.equal(history[0]!.status, "inProgress");
+  assert.deepEqual(history[0]!.items, []);
 });
 
 test("a failure with no recorded reason still says that it failed", async () => {

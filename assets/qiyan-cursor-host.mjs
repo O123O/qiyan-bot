@@ -177,17 +177,34 @@ function declaredParameterIds(parameters) {
 // src/cursor-host/history.ts
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
-function turnStatus(status) {
+
+// src/cursor-host/terminal.ts
+function carriesFinalAnswer(terminal) {
+  return terminal !== "interrupted";
+}
+function runTerminal(status) {
   const value = status.toLowerCase();
-  if (value === "cancelled" || value === "canceled") return "interrupted";
-  if (value === "running" || value === "queued" || value === "creating" || value === "waiting_for_background_work") {
-    return "inProgress";
-  }
+  if (value === "finished" || value === "completed" || value === "success") return "completed";
+  if (value === "cancelled" || value === "canceled" || value === "interrupted") return "interrupted";
+  if (value === "error" || value === "expired" || value === "failed") return "failed";
+  return void 0;
+}
+function runInProgress(status) {
+  const value = status.toLowerCase();
+  return value === "running" || value === "queued" || value === "creating" || value === "waiting_for_background_work";
+}
+
+// src/cursor-host/history.ts
+function turnStatus(status) {
+  if (runInProgress(status)) return "inProgress";
+  const terminal = runTerminal(status);
+  if (terminal === "interrupted") return "interrupted";
   return "completed";
 }
 function endedBadly(status) {
-  const value = status.toLowerCase();
-  return value === "error" || value === "expired";
+  if (runInProgress(status)) return false;
+  const terminal = runTerminal(status);
+  return terminal !== "completed" && terminal !== "interrupted";
 }
 function failureText(run) {
   const reason = typeof run.error === "string" && run.error.length > 0 ? run.error : void 0;
@@ -287,6 +304,9 @@ function findExchange(exchanges, from, matches) {
   }
   return void 0;
 }
+function eventMs(event) {
+  return typeof event.createdAt === "number" ? epochMs(event.createdAt) : void 0;
+}
 function requestText(events) {
   for (const event of events) {
     const payload = event.payload;
@@ -295,33 +315,52 @@ function requestText(events) {
     if (typeof message !== "object" || message === null) continue;
     const typed = message;
     if (typed.type !== "user") continue;
+    const at = eventMs(event);
     const content = typed.message?.content;
-    if (typeof content === "string") return content;
+    if (typeof content === "string") return { text: content, ...at === void 0 ? {} : { atMs: at } };
     if (!Array.isArray(content)) continue;
     const text = content.map((part) => typeof part === "object" && part !== null && typeof part.text === "string" ? part.text : "").join("");
-    if (text.length > 0) return text;
+    if (text.length > 0) return { text, ...at === void 0 ? {} : { atMs: at } };
   }
-  return "";
+  return { text: "" };
 }
 function answerTexts(result, events) {
-  if (typeof result === "string" && result.length > 0) return [result];
-  let text = "";
+  const texts = [];
+  const boundaries = /* @__PURE__ */ new Set();
+  let open = "";
+  let openAt;
+  const close = () => {
+    if (open.length > 0) texts.push({ text: open, ...openAt === void 0 ? {} : { atMs: openAt } });
+    open = "";
+    openAt = void 0;
+  };
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null) continue;
     const message = payload.message;
     if (typeof message !== "object" || message === null) continue;
     const typed = message;
+    if (typed.type === "tool_call") {
+      const callId = message.call_id;
+      if (typeof callId !== "string") continue;
+      if (boundaries.has(callId)) continue;
+      boundaries.add(callId);
+      close();
+      continue;
+    }
     if (typed.type !== "assistant") continue;
     const content = typed.message?.content;
     if (!Array.isArray(content)) continue;
     for (const part of content) {
       if (typeof part === "object" && part !== null && part.type === "text" && typeof part.text === "string") {
-        text += part.text;
+        open += part.text;
+        openAt = eventMs(event) ?? openAt;
       }
     }
   }
-  return text.length > 0 ? [text] : [];
+  close();
+  if (texts.length > 0) return texts;
+  return typeof result === "string" && result.length > 0 ? [{ text: result }] : [];
 }
 function summaryOutcome(events) {
   let summary = false;
@@ -392,7 +431,7 @@ async function readAgentHistory(store, agentId, options = {}) {
     const events = await listRunEvents(store, run.runId);
     const outcome = summaryOutcome(events);
     read.set(run.runId, {
-      request: outcome.summarized ? "" : requestText(events),
+      request: outcome.summarized ? { text: "" } : requestText(events),
       answers: outcome.summarized ? [] : answerTexts(run.result, events),
       ...outcome
     });
@@ -400,7 +439,7 @@ async function readAgentHistory(store, agentId, options = {}) {
   const requests = matchRequests(
     ordered.filter((run) => !read.get(run.runId)?.summarized),
     options.transcript ?? [],
-    (runId) => read.get(runId)?.request ?? ""
+    (runId) => read.get(runId)?.request.text ?? ""
   );
   for (const run of ordered) {
     const own = read.get(run.runId);
@@ -430,24 +469,37 @@ async function readAgentHistory(store, agentId, options = {}) {
       });
       continue;
     }
-    const request = (own?.request ?? "") || requests.get(run.runId) || "";
+    const request = (own?.request.text ?? "") || requests.get(run.runId) || "";
     if (request.length > 0) {
+      const requestAt = own?.request.text === request ? own.request.atMs : void 0;
       items.push({
         type: "userMessage",
         id: `${run.runId}:request`,
         text: request,
         phase: "request",
-        content: [{ type: "text", text: request }]
+        content: [{ type: "text", text: request }],
+        ...requestAt === void 0 ? {} : { atMs: requestAt }
       });
     }
     const answers = [...own?.answers ?? []];
-    if (answers.length === 0 && endedBadly(run.status)) answers.push(failureText(run));
-    answers.forEach((text, index) => {
+    if (answers.length === 0 && endedBadly(run.status)) answers.push({ text: failureText(run) });
+    answers.forEach((answer, index) => {
       items.push({
         type: "agentMessage",
         id: `${run.runId}:${index}`,
-        text,
-        phase: index === answers.length - 1 ? "final_answer" : "response"
+        text: answer.text,
+        ...answer.atMs === void 0 ? {} : { atMs: answer.atMs },
+        // THE SHARED PREDICATE, the same one `finalAnswer` in cursor-runtime applies to the
+        // live stream. Two independent expressions stood here before and came out opposite on
+        // an `error` run -- see the note in terminal.ts for what that cost. A failed turn's
+        // reason is still in the panel as a `response` item; it is the relay's warning, not a
+        // final answer, that tells chat the turn failed.
+        // `runTerminal` returns undefined for a run that has not ENDED as well as for one whose
+        // status this host cannot name, and both default to `completed` here, matching
+        // `turnStatus` above: a turn this host cannot name must not swallow what the worker
+        // said. The in-progress half costs nothing -- the relay delivers only a turn that has
+        // reached a terminal, so a running turn's items are phased and then not acted on.
+        phase: carriesFinalAnswer(runTerminal(run.status) ?? "completed") ? "final_answer" : "response"
       });
     });
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
@@ -672,6 +724,19 @@ var CursorSession = class {
       this.emit({ type: "content/assistant", sessionId: this.options.sessionId, at: this.now, message: event.message });
       return;
     }
+    if (event.type === "tool_call") {
+      const callId = typeof event.call_id === "string" ? event.call_id : void 0;
+      if (callId === void 0) return;
+      this.emit({
+        type: "content/tool",
+        sessionId: this.options.sessionId,
+        at: this.now,
+        callId,
+        ...typeof event.name === "string" ? { name: event.name } : {},
+        status: typeof event.status === "string" ? event.status : "running"
+      });
+      return;
+    }
     if (event.type === "system" && event.subtype === "init") {
       this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { ...event } });
     }
@@ -701,10 +766,7 @@ var CursorSession = class {
   }
 };
 function terminalStatus(value) {
-  const status = typeof value === "string" ? value.toLowerCase() : "";
-  if (status === "finished" || status === "completed" || status === "success") return "completed";
-  if (status === "cancelled" || status === "canceled" || status === "interrupted") return "interrupted";
-  return "failed";
+  return runTerminal(typeof value === "string" ? value : "") ?? "failed";
 }
 
 // src/cursor-host/host.ts
