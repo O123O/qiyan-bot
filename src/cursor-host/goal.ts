@@ -29,6 +29,9 @@ const GOAL_FIELD = {
   continuationCount: 8,
   agentSessionId: 9,
 } as const;
+// The only checkpoint schema whose `goal_state` field this was checked against. Another version
+// may have moved the goal, and "field 32 is absent" would then be a confident "no goal".
+const CHECKPOINT_SCHEMA_VERSION = 1;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
 export interface CursorGoal {
@@ -44,7 +47,7 @@ export interface CursorGoal {
 // real store. Optional on the shared store type, because a host built without them cannot answer.
 export interface CursorCheckpointStoreLike {
   readonly agents: {
-    get(input: { agentId: string }): Promise<{ latestCheckpoint?: { rootBlobId?: unknown } | null } | null>;
+    get(input: { agentId: string }): Promise<{ latestCheckpoint?: { schemaVersion?: unknown; rootBlobId?: unknown } | null } | null>;
   };
   readonly checkpoints: {
     get(input: { agentId: string; blobId: string }): Promise<Uint8Array | null>;
@@ -145,16 +148,23 @@ export function decodeCheckpointGoal(checkpoint: Uint8Array, agentId: string): C
   };
 }
 
-// The agent's current goal. `known: true` always: every path either reads the state that would
-// hold a goal or throws. An agent with no checkpoint yet has run nothing, so it has no goal.
+// The agent's goal AS OF ITS LATEST CHECKPOINT. `known: true` always: every path either reads the
+// state that would hold a goal or throws. A step still running has not been checkpointed, so a
+// goal the model creates mid-step appears when that step's checkpoint is written -- this is the
+// goal the agent would resume with, not a live view inside the step. An agent with no checkpoint
+// yet has completed nothing, so it has no goal it could resume with either.
 export async function readAgentGoal(
   store: CursorCheckpointStoreLike,
   agentId: string,
 ): Promise<{ goal: CursorGoal | null; known: true }> {
   const agent = await store.agents.get({ agentId });
   if (agent === null) throw new AppError("THREAD_NOT_FOUND", `cursor agent ${agentId} is not in this workspace's store`);
-  const blobId = agent.latestCheckpoint?.rootBlobId;
-  if (blobId === undefined || blobId === null) return { goal: null, known: true };
+  const latest = agent.latestCheckpoint;
+  if (latest === undefined || latest === null) return { goal: null, known: true };
+  if (latest.schemaVersion !== CHECKPOINT_SCHEMA_VERSION) {
+    throw new AppError("OPERATION_FAILED", `cursor checkpoint schema ${String(latest.schemaVersion)} is not the one goals are read from (${CHECKPOINT_SCHEMA_VERSION})`);
+  }
+  const blobId = latest.rootBlobId;
   if (typeof blobId !== "string" || blobId.length === 0) {
     throw new AppError("OPERATION_FAILED", "cursor agent record carries a malformed checkpoint reference");
   }

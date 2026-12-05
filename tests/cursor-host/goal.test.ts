@@ -90,7 +90,7 @@ test("a goal scoped to an agent session is accepted on the SDK's own rule", () =
   assert.equal(decodeCheckpointGoal(checkpoint(scoped), AGENT)?.status, "active");
 });
 
-function store(options: { agent?: { latestCheckpoint?: { rootBlobId?: unknown } | null } | null; blob?: Uint8Array | null }): CursorCheckpointStoreLike & { asked: string[] } {
+function store(options: { agent?: { latestCheckpoint?: { schemaVersion?: unknown; rootBlobId?: unknown } | null } | null; blob?: Uint8Array | null }): CursorCheckpointStoreLike & { asked: string[] } {
   const asked: string[] = [];
   return {
     asked,
@@ -100,7 +100,7 @@ function store(options: { agent?: { latestCheckpoint?: { rootBlobId?: unknown } 
 }
 
 test("the goal is read from the agent's own latest checkpoint", async () => {
-  const s = store({ agent: { latestCheckpoint: { rootBlobId: "root-1" } }, blob: checkpoint(goalState(live)) });
+  const s = store({ agent: { latestCheckpoint: { schemaVersion: 1, rootBlobId: "root-1" } }, blob: checkpoint(goalState(live)) });
   const answer = await readAgentGoal(s, AGENT);
   assert.equal(answer.known, true);
   assert.equal(answer.goal?.objective, "Eliminate the mismatch");
@@ -112,8 +112,13 @@ test("an agent that has never checkpointed has no goal; an unknown one or a lost
   await assert.rejects(() => readAgentGoal(store({ agent: null }), AGENT), (error: AppError) => error.code === "THREAD_NOT_FOUND");
   // The record names the very blob the goal would be in; its absence is not evidence of no goal.
   await assert.rejects(
-    () => readAgentGoal(store({ agent: { latestCheckpoint: { rootBlobId: "root-1" } }, blob: null }), AGENT),
+    () => readAgentGoal(store({ agent: { latestCheckpoint: { schemaVersion: 1, rootBlobId: "root-1" } }, blob: null }), AGENT),
     /checkpoint root-1 is missing/u,
   );
-  await assert.rejects(() => readAgentGoal(store({ agent: { latestCheckpoint: { rootBlobId: 5 } } }), AGENT), /malformed checkpoint reference/u);
+  await assert.rejects(() => readAgentGoal(store({ agent: { latestCheckpoint: { schemaVersion: 1, rootBlobId: 5 } } }), AGENT), /malformed checkpoint reference/u);
+  // A schema this was not checked against may keep the goal elsewhere: refused, not "no goal".
+  await assert.rejects(
+    () => readAgentGoal(store({ agent: { latestCheckpoint: { schemaVersion: 2, rootBlobId: "root-1" } }, blob: checkpoint() }), AGENT),
+    /checkpoint schema 2 is not the one/u,
+  );
 });
