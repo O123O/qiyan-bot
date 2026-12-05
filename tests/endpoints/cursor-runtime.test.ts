@@ -98,6 +98,7 @@ async function runtime(options: { goalConfirmMs?: number; now?: () => number } =
     model: "composer-1",
     goalConfirmMs: options.goalConfirmMs ?? 200,
     goalConfirmPollMs: 5,
+    goalSettleLookMs: 5,
     ...(options.now ? { now: options.now } : {}),
     createPlugin: (handlers) => { plugin = new FakePlugin(handlers.onEvent); return plugin; },
   });
@@ -1290,4 +1291,19 @@ test("a forced goal look during an in-flight read is run again, not dropped", as
   await settle();
   await settle();
   assert.equal(goalNotes(notes).at(-1), `active:${GOAL_A.objective}`);
+});
+
+// On an idle worker the command's turn has already ended, so nothing else would look again: the
+// runtime takes one look of its own, or `pending` would stay on the panel until the next turn.
+test("a goal command on an idle worker is followed by one look of its own", async () => {
+  const { endpoint, plugin, notes } = await runtime({ goalConfirmMs: 20 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: null, known: true };
+  // The model answers the `/goal` turn without creating a goal, and the turn ends at once.
+  plugin.onGoalCommand = () => setImmediate(() => plugin.finish(sessionIdOf(plugin), plugin.calls.findLast((call) => call.method === "send")!.params[1] as string));
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, objective: "ship it" });
+  assert.deepEqual(result.goal, { objective: "ship it", status: "pending" });
+  const atReturn = goalNotes(notes).length;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(goalNotes(notes).slice(atReturn), ["cleared"], "the reading after the command reaches the panel");
 });

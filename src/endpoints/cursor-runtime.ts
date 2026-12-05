@@ -120,6 +120,7 @@ export interface CursorRuntimeOptions {
   // tests do not sit out the production budget.
   readonly goalConfirmMs?: number;
   readonly goalConfirmPollMs?: number;
+  readonly goalSettleLookMs?: number;
 }
 
 // A goal command is an ordinary prompt the MODEL acts on, so its effect lands when the model gets
@@ -130,6 +131,9 @@ export interface CursorRuntimeOptions {
 // landed yet (`pending` / `clearing`), never as done.
 const GOAL_CONFIRM_MS = 30_000;
 const GOAL_CONFIRM_POLL_MS = 1_000;
+// How long after a goal command on an IDLE worker its own follow-up look waits. See
+// `afterGoalCommand`.
+const GOAL_SETTLE_LOOK_MS = 2_000;
 // How often a RUNNING turn's goal is re-read. The model can create, finish or re-scope a goal at
 // any step, and nothing tells the panel: the SDK publishes no goal event. Each read is one agent
 // row and one blob, against a run that is itself making model calls, so this is a cost bounded
@@ -675,11 +679,20 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // the model never acted on would leave `pending` on the panel for good. That read is not taken
   // at once, which would race the caller's own answer; it comes with the next activity window or
   // the end of the turn, both of which are moments the command can have been acted on.
+  //
+  // An idle worker has neither: its command turn already ended, and its end-of-turn read ran
+  // before the caller wrote `pending`. So it gets one look of its own, a moment later -- late
+  // enough that the read is stamped after the caller's answer and is not discarded as older.
   private afterGoalCommand(threadId: string): void {
     const state = this.threads.get(threadId);
     if (!state) return;
     state.goalSeen = undefined;
     state.goalCheckedAt = (this.options.now ?? Date.now)();
+    if (state.running.length > 0) return;
+    const timer = setTimeout(() => {
+      if (this.threads.get(threadId) === state) this.watchGoal(threadId, true);
+    }, this.options.goalSettleLookMs ?? GOAL_SETTLE_LOOK_MS);
+    timer.unref?.();
   }
 
   // Cursor has no client call for a goal: its goal tools are the MODEL's, and it uses them when a
