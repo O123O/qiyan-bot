@@ -3003,6 +3003,7 @@ test("a goal command for a restating provider is proven by goal identity, never 
   assert.equal(restatedGoalOperationVerdict("cancel_goal", before, { goalId: "g-old", status: "active" }), "unproven");
   // The prior goal is recorded immediately before the clear is sent; without it nothing was sent.
   assert.equal(restatedGoalOperationVerdict("cancel_goal", undefined, { goalId: "g-old", status: "active" }), "not_dispatched");
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", none, { goalId: "g-new", status: "active" }), "not_dispatched", "no goal then, nothing sent");
   // pause has no prompt that reaches it.
   assert.equal(restatedGoalOperationVerdict("pause_goal", before, { goalId: "g-old", status: "paused" }), "not_dispatched", "refused before dispatch");
 });

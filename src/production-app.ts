@@ -2342,6 +2342,9 @@ export function restatedGoalOperationVerdict(
     ? (receipt as PriorGoalReceipt).priorGoal
     : undefined;
   if (prior === undefined) return "not_dispatched";
+  // With no goal to end, the runtime sends nothing -- so a goal that appears later is not this
+  // cancel's to answer for.
+  if (kind === "cancel_goal" && prior === null) return "not_dispatched";
   if (kind === "cancel_goal") return goal === null || goal?.status === "complete" ? "proven" : "unproven";
   if (!goal || typeof goal.goalId !== "string") return "unproven";
   if (kind === "set_goal") return goal.goalId !== prior?.goalId ? "proven" : "unproven";
