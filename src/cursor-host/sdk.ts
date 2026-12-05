@@ -141,6 +141,22 @@ export interface CursorAgentFactory {
   }): Promise<{ items?: ReadonlyArray<CursorAgentInfo>; nextCursor?: string }>;
   archive?(agentId: string, options?: { cwd?: string }): Promise<unknown>;
   unarchive?(agentId: string, options?: { cwd?: string }): Promise<unknown>;
+  // `Agent.cancelRun(runId, options?)` (stubs.d.ts:59), which marks the run terminal as
+  // CANCELLED and clears the agent's `activeRunId` (`markRunTerminal`). Optional for the same
+  // reason as the rest: this host pins no SDK version, so a build without it must refuse by name
+  // rather than crash.
+  //
+  // The options are `GetRunOptions` (agent.d.ts:150), whose LOCAL variant is
+  // `{ runtime?: "local"; cwd?: string; store?: LocalAgentStore }` -- `cwd` at the top level and
+  // no `apiKey`, which belongs to the cloud variant only. The bundle also accepts
+  // `local: { cwd }` as an undeclared fallback, and that spelling is what the first version of
+  // this declaration invented; it works, which is exactly how `filter: { agentId }` survived in
+  // history.ts long enough to make every read return the whole workspace. Quoted now.
+  //
+  // `cwd` is what scopes the lookup: it becomes `scopedWorkspaceRef`, and without it `listAgents`
+  // drops its filter and `findRunById` walks every agent in the state root -- so a missing `cwd`
+  // is not a slower cancel, it is a cancel that can resolve a run id from another workspace.
+  cancelRun?(runId: string, options?: { runtime?: "local"; cwd?: string }): Promise<void>;
 }
 
 export interface CursorSdk {

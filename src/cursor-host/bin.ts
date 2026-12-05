@@ -51,6 +51,10 @@ export async function serveCursorHost(
   const { apiKey } = await readCursorApiKey();
   const host = new LocalCursorHost(sdk, {
     apiKey,
+    // The plugin's stderr is read by the parent and surfaced as a `cursor_plugin_stderr`
+    // operational event, so this is the one channel the host has for something an operator needs
+    // and no caller is waiting on.
+    report: (line) => { process.stderr.write(`qiyan-cursor-host: ${line}\n`); },
     ...(options.mcpConfig ? { mcpServers: JSON.parse(options.mcpConfig) as Record<string, unknown> } : {}),
     // The SDK's own local store, opened per read, from the `@cursor/sdk/sqlite` subpath it is
     // published on. This is not reaching into private state — the conversation it holds is JSON

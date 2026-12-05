@@ -707,10 +707,16 @@ function terminalStatus(value) {
 }
 
 // src/cursor-host/host.ts
+function isUnclaimedReservation(run, before) {
+  if (run.status.toLowerCase() !== "queued") return false;
+  if (run.startedAt !== null && run.startedAt !== void 0) return false;
+  return typeof run.createdAt === "number" && run.createdAt < before;
+}
 var LocalCursorHost = class _LocalCursorHost {
   constructor(sdk, options) {
     this.sdk = sdk;
     this.options = options;
+    this.startedAt = options.now?.() ?? Date.now();
   }
   sdk;
   options;
@@ -718,6 +724,27 @@ var LocalCursorHost = class _LocalCursorHost {
   unsubscribes = /* @__PURE__ */ new Map();
   listeners = /* @__PURE__ */ new Set();
   models_;
+  // When this process began, used to date a reservation against. Set in the constructor rather
+  // than as a field initialiser, which would read `options` before it is assigned.
+  startedAt;
+  // Agents whose handle THIS process dropped, and when. A reservation is unclaimable once the
+  // `Agent` object holding it is gone, and the process ending is not the only way that happens:
+  // `thread/unsubscribe` closes the session while this process keeps running, so create a worker,
+  // never message it, unadopt, re-adopt, and the reservation would outlive a start-time gate and
+  // wedge the worker again -- the same incident, one adopt cycle instead of one restart.
+  //
+  // The drop TIME, not a blanket exemption for the agent: this is certain knowledge that the
+  // handle died at that moment, so it widens the window only to rows created while this process
+  // held the agent. A row a peer instance inserts AFTERWARDS is newer than the threshold, and
+  // stays safe -- which is the case a bare set of agent ids would have got wrong, cancelling a
+  // peer's follow-up an hour after this process let the agent go.
+  //
+  // What moving the threshold later does admit is a row a peer inserted WHILE this process held
+  // the agent and had not started yet when we look. That is traded, not absent: the peer has to
+  // be mid-insert within milliseconds of a close this process just performed, and a peer running
+  // a turn on an agent this process is holding is the contention this predicate already concedes
+  // it cannot resolve from the store alone.
+  handleDropped = /* @__PURE__ */ new Map();
   async open(request) {
     const existing = this.sessions.get(request.sessionId);
     if (existing) return existing.status();
@@ -734,12 +761,60 @@ var LocalCursorHost = class _LocalCursorHost {
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
       for (const listener of this.listeners) listener(event);
     }));
+    if (request.agentId !== void 0) await this.releaseCreateReservation(request.agentId, request.cwd);
     return await session.open();
+  }
+  // `Agent.create` does not make an empty agent: it allocates turn 1 as a `queued` run, pins it
+  // as the agent's `activeRunId`, and RETURNS it to the caller (`createAgent` in the installed
+  // build). The first `send()` on that same object fills the reservation -- measured on a fresh
+  // agent: `1:queued` -> `1:running` -> `1:finished`, `activeRunId` back to null.
+  //
+  // A RESUMED agent holds no such handle, so its `send()` takes the follow-up path, which calls
+  // the busy check with `throwIfBusy: true` and refuses:
+  //
+  //   AgentBusyError: Agent agent-... already has active run run-...
+  //
+  // QiYan creates the agent at `create_session` and does NOT send a first turn -- it waits for
+  // the owner. So a worker created and not messaged before this process ends is wedged FOREVER:
+  // every later send resumes the agent and is refused, and the refusal reaches the owner through
+  // `turn/start`'s uncertain-outcome path. Measured on a real worker, created 2026-12-04 21:41
+  // and unusable from then on.
+  //
+  // What may be cancelled is narrowed by `isUnclaimedReservation`, which carries the reasoning
+  // about what this predicate can and cannot tell apart. A run that is actually `running` is
+  // never touched: that is a real turn, possibly another instance's, and `local: { force: true }`
+  // would discard work this host cannot see.
+  //
+  // Best effort, and REPORTED rather than swallowed. Failing the open would turn a transient NFS
+  // lock timeout into a worker that reads as dead, and `open()` is not "deliver this message" --
+  // a history read reaches it too. A send that still cannot run carries the SDK's own reason, so
+  // the owner is not left guessing; `report` is for the operator, because a catch that leaves no
+  // trace is how the incident this fixes cost an hour of elimination.
+  async releaseCreateReservation(agentId, cwd) {
+    const open = this.options.openStore;
+    const cancel = this.sdk.Agent.cancelRun;
+    if (open === void 0 || cancel === void 0) return;
+    const unclaimableBefore = Math.max(this.startedAt, this.handleDropped.get(agentId) ?? 0);
+    try {
+      const store = await open(cwd);
+      try {
+        for (const run of await listRuns(store, agentId)) {
+          if (!isUnclaimedReservation(run, unclaimableBefore)) continue;
+          await cancel.call(this.sdk.Agent, run.runId, { cwd });
+        }
+      } finally {
+        await store.dispose?.().catch(() => void 0);
+      }
+    } catch (error) {
+      this.options.report?.(`stale-reservation release on ${agentId} did not complete: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   async close(sessionId) {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     this.sessions.delete(sessionId);
+    const dropped = session.agentId;
+    if (dropped !== void 0) this.handleDropped.set(dropped, this.options.now?.() ?? Date.now());
     await session.close();
     this.unsubscribes.get(sessionId)?.();
     this.unsubscribes.delete(sessionId);
@@ -1109,6 +1184,13 @@ async function serveCursorHost(options, io) {
   const { apiKey } = await readCursorApiKey();
   const host = new LocalCursorHost(sdk, {
     apiKey,
+    // The plugin's stderr is read by the parent and surfaced as a `cursor_plugin_stderr`
+    // operational event, so this is the one channel the host has for something an operator needs
+    // and no caller is waiting on.
+    report: (line) => {
+      process.stderr.write(`qiyan-cursor-host: ${line}
+`);
+    },
     ...options.mcpConfig ? { mcpServers: JSON.parse(options.mcpConfig) } : {},
     // The SDK's own local store, opened per read, from the `@cursor/sdk/sqlite` subpath it is
     // published on. This is not reaching into private state — the conversation it holds is JSON

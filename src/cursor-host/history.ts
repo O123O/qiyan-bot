@@ -468,7 +468,7 @@ function epochMs(value: number | null | undefined): number | undefined {
 // The attribution is re-applied over the result as well. The query is correct now, but this
 // function's whole job is to answer "what did THIS worker say", and a row belonging to another
 // agent is the one answer that must never come out of it.
-async function listRuns(store: LocalAgentStoreLike, agentId: string): Promise<readonly RunDocument[]> {
+export async function listRuns(store: LocalAgentStoreLike, agentId: string): Promise<readonly RunDocument[]> {
   const collected: RunDocument[] = [];
   let cursor: string | undefined;
   const seen = new Set<string>();
