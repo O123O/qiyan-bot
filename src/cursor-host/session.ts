@@ -1,5 +1,6 @@
 import { AppError } from "../core/errors.ts";
 import type { CursorAgent, CursorModelSelection, CursorRun, CursorSdk, CursorStreamEvent } from "./sdk.ts";
+import { runTerminal, type CursorTerminal } from "./terminal.ts";
 
 // One Cursor session: an `Agent` plus whichever run is live on it.
 //
@@ -370,9 +371,10 @@ export class CursorSession {
 // correctly settled as FAILED -- observed against a real run that streamed its answer and was
 // then reported as a failure to the owner. The other spellings stay accepted because this host
 // pins no SDK version.
-function terminalStatus(value: unknown): "completed" | "failed" | "interrupted" {
-  const status = typeof value === "string" ? value.toLowerCase() : "";
-  if (status === "finished" || status === "completed" || status === "success") return "completed";
-  if (status === "cancelled" || status === "canceled" || status === "interrupted") return "interrupted";
-  return "failed";
+function terminalStatus(value: unknown): CursorTerminal {
+  // `failed` for anything unrecognised, which is this call site's own default and differs from
+  // the stored view's on purpose: a LIVE run that answered with a word this host does not know
+  // did not demonstrably succeed, and reporting it as success would be the "maybe" this project
+  // forbids. The stored view reads a run that has already ended and defaults the other way.
+  return runTerminal(typeof value === "string" ? value : "") ?? "failed";
 }

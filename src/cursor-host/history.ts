@@ -1,7 +1,7 @@
 import { AppError } from "../core/errors.ts";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { carriesFinalAnswer, runTerminal } from "./terminal.ts";
+import { carriesFinalAnswer, runInProgress, runTerminal } from "./terminal.ts";
 
 // A Cursor agent's own conversation, read from the SDK's local store.
 //
@@ -111,12 +111,15 @@ export interface LocalAgentStoreLike {
 // COMPLETED turns that ended badly rather than interrupted ones — the owner's work was not cut
 // short, it failed, and `failureText` below makes sure the turn says so.
 function turnStatus(status: string): CursorHistoryTurn["status"] {
-  const value = status.toLowerCase();
-  if (value === "cancelled" || value === "canceled") return "interrupted";
-  if (value === "running" || value === "queued" || value === "creating"
-    || value === "waiting_for_background_work") {
-    return "inProgress";
-  }
+  if (runInProgress(status)) return "inProgress";
+  const terminal = runTerminal(status);
+  if (terminal === "interrupted") return "interrupted";
+  // "failed" and an UNRECOGNISED status both land here, and both deliberately. The contract has
+  // no failed terminal, and a failed turn is a completed one that ended badly -- the owner's
+  // work was not cut short. An unknown word is reported as ended rather than left in progress,
+  // because this host pins no SDK version and a turn stuck "inProgress" forever is worse than
+  // one reported as finished. What the turn SAID still reaches chat either way: the phase is
+  // decided by `carriesFinalAnswer`, not by this.
   return "completed";
 }
 
@@ -733,7 +736,9 @@ export async function readAgentHistory(
         // an `error` run -- see the note in terminal.ts for what that cost. A failed turn's
         // reason is still in the panel as a `response` item; it is the relay's warning, not a
         // final answer, that tells chat the turn failed.
-        phase: carriesFinalAnswer(runTerminal(run.status) ?? "interrupted") ? "final_answer" : "response",
+        // An unrecognised status defaults to `completed` here, matching `turnStatus` above: a
+        // turn this host cannot name must not swallow what the worker said.
+        phase: carriesFinalAnswer(runTerminal(run.status) ?? "completed") ? "final_answer" : "response",
       });
     });
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);

@@ -180,7 +180,7 @@ import { homedir } from "node:os";
 
 // src/cursor-host/terminal.ts
 function carriesFinalAnswer(terminal) {
-  return terminal === "completed";
+  return terminal !== "interrupted";
 }
 function runTerminal(status) {
   const value = status.toLowerCase();
@@ -189,14 +189,16 @@ function runTerminal(status) {
   if (value === "error" || value === "expired" || value === "failed") return "failed";
   return void 0;
 }
+function runInProgress(status) {
+  const value = status.toLowerCase();
+  return value === "running" || value === "queued" || value === "creating" || value === "waiting_for_background_work";
+}
 
 // src/cursor-host/history.ts
 function turnStatus(status) {
-  const value = status.toLowerCase();
-  if (value === "cancelled" || value === "canceled") return "interrupted";
-  if (value === "running" || value === "queued" || value === "creating" || value === "waiting_for_background_work") {
-    return "inProgress";
-  }
+  if (runInProgress(status)) return "inProgress";
+  const terminal = runTerminal(status);
+  if (terminal === "interrupted") return "interrupted";
   return "completed";
 }
 function endedBadly(status) {
@@ -491,7 +493,9 @@ async function readAgentHistory(store, agentId, options = {}) {
         // an `error` run -- see the note in terminal.ts for what that cost. A failed turn's
         // reason is still in the panel as a `response` item; it is the relay's warning, not a
         // final answer, that tells chat the turn failed.
-        phase: carriesFinalAnswer(runTerminal(run.status) ?? "interrupted") ? "final_answer" : "response"
+        // An unrecognised status defaults to `completed` here, matching `turnStatus` above: a
+        // turn this host cannot name must not swallow what the worker said.
+        phase: carriesFinalAnswer(runTerminal(run.status) ?? "completed") ? "final_answer" : "response"
       });
     });
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
@@ -758,10 +762,7 @@ var CursorSession = class {
   }
 };
 function terminalStatus(value) {
-  const status = typeof value === "string" ? value.toLowerCase() : "";
-  if (status === "finished" || status === "completed" || status === "success") return "completed";
-  if (status === "cancelled" || status === "canceled" || status === "interrupted") return "interrupted";
-  return "failed";
+  return runTerminal(typeof value === "string" ? value : "") ?? "failed";
 }
 
 // src/cursor-host/host.ts

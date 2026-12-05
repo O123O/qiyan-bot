@@ -109,13 +109,13 @@ test("a run with no result joins the streamed deltas into the one message they s
     },
   ), "agent-1");
 
-  // `response`, not `final_answer`: this run ended in `error`, and the live stream phases a
-  // failed turn's messages the same way. The two views decide it with one shared predicate
-  // (`carriesFinalAnswer`), because when they decided it separately they came out opposite and
-  // the relay either posted the worker's words to chat or posted only a warning, depending on
-  // which path committed first.
+  // `final_answer` even though the run ended in `error`: what a turn said before it failed is
+  // what the owner needs, and the relay posts a final message only for that phase. The live
+  // stream phases a failed turn the same way -- one shared predicate, `carriesFinalAnswer`.
+  // Phasing it `response` was tried and it silenced the stored path entirely: this turn reports
+  // `completed`, so the relay's "no final response" warning does not fire for it either.
   assert.deepEqual(history[0]!.items.map((item) => `${item.phase}:${item.text}`), [
-    "request:go", "response:No Git/development",
+    "request:go", "final_answer:No Git/development",
   ]);
 });
 
@@ -283,9 +283,11 @@ test("a failed turn says so instead of rendering as silence", async () => {
 
   assert.equal(history[0]!.status, "completed");
   assert.deepEqual(history[0]!.items.map((item) => `${item.phase}:${item.text}`), [
-    // The reason is in the panel; it is the relay's warning, not a final answer, that tells
-    // chat a turn failed. Phased exactly as the live stream phases the same turn.
-    "request:go", "response:This turn failed: model overloaded.",
+    // Phased `final_answer`, so the reason reaches CHAT and not only the panel. "Success or
+    // failure, and if failure, the reason" is this project's rule, and a failed turn resolved
+    // through the stored path has no other way to say it: it reports `completed`, so the
+    // relay's warning does not fire.
+    "request:go", "final_answer:This turn failed: model overloaded.",
   ]);
 });
 

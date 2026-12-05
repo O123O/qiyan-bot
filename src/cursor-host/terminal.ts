@@ -14,19 +14,43 @@
 
 export type CursorTerminal = "completed" | "failed" | "interrupted";
 
-// A turn's final answers are the messages the relay posts to chat. Only a turn that actually
-// COMPLETED has them: a failed turn is reported by its warning and its reason, and an
-// interrupted one was cut short before any message could be called the answer.
+// A turn's final answers are the messages the relay posts to chat.
+//
+// A FAILED turn has them. That was tried the other way and it was wrong: the relay posts a
+// warning only when a turn has no final message AND does not report `completed`, and the
+// stored view reports a failed run `completed` (see `turnStatus`). So phasing a failed turn's
+// messages `response` meant a turn resolved through the stored path -- a reconcile after
+// endpoint loss, an adoption scan, a retry -- told the owner NOTHING: no reason, no warning.
+// What a turn said before it failed, and the reason it failed, is exactly what the owner needs.
+//
+// An INTERRUPTED turn does not. The owner cut it short themselves, so they know; nothing it had
+// said yet was offered as the answer.
 export function carriesFinalAnswer(terminal: CursorTerminal): boolean {
-  return terminal === "completed";
+  return terminal !== "interrupted";
 }
 
-// The store's run status in the same three terms. `undefined` for a run that has not ended --
-// a turn still in progress has no terminal, and nothing it has said yet is a final answer.
+// THE one mapping from a status string to a terminal, for every spelling either the SDK's run
+// result or the local store uses. There were three of these -- here, `terminalStatus` in
+// session.ts and `turnStatus` in history.ts -- each with its own default, which is how the
+// phase decision came to disagree with itself in the first place. Callers keep their own
+// default for an unrecognised value, because they genuinely differ (see each call site), but
+// the recognised spellings are decided once.
+//
+// `undefined` is "this is not a terminal", which covers both a run still in progress and a
+// word this host has never seen.
 export function runTerminal(status: string): CursorTerminal | undefined {
   const value = status.toLowerCase();
   if (value === "finished" || value === "completed" || value === "success") return "completed";
   if (value === "cancelled" || value === "canceled" || value === "interrupted") return "interrupted";
   if (value === "error" || value === "expired" || value === "failed") return "failed";
   return undefined;
+}
+
+// Whether a stored run has ended at all. The store's in-progress spellings, listed rather than
+// inferred: `LocalAgentRunStatus` has "queued" and "running", and a run can also be recorded
+// mid-flight as creating or waiting on background work.
+export function runInProgress(status: string): boolean {
+  const value = status.toLowerCase();
+  return value === "running" || value === "queued" || value === "creating"
+    || value === "waiting_for_background_work";
 }

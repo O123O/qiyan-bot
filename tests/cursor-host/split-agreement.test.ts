@@ -57,7 +57,9 @@ class FakeRun implements CursorRun {
   private ended = false;
   private readonly waiting: Promise<CursorRunResult>;
   private finish: ((result: CursorRunResult) => void) | undefined;
-  constructor() { this.waiting = new Promise((resolve) => { this.finish = resolve; }); }
+  constructor(private readonly status: string) {
+    this.waiting = new Promise((resolve) => { this.finish = resolve; });
+  }
   push(event: CursorStreamEvent): void {
     this.queued.push(event);
     const wake = this.wake; this.wake = undefined; wake?.();
@@ -65,7 +67,7 @@ class FakeRun implements CursorRun {
   settle(): void {
     this.ended = true;
     const wake = this.wake; this.wake = undefined; wake?.();
-    this.finish?.({ status: "finished", result: RESULT } as CursorRunResult);
+    this.finish?.({ status: this.status, result: RESULT } as unknown as CursorRunResult);
   }
   async *stream(): AsyncIterable<CursorStreamEvent> {
     for (;;) {
@@ -81,9 +83,9 @@ class FakeRun implements CursorRun {
 
 class FakeAgent implements CursorAgent {
   runs: FakeRun[] = [];
-  constructor(readonly agentId: string) {}
-  async send(): Promise<CursorRun> { const run = new FakeRun(); this.runs.push(run); return run; }
-  async summarize(): Promise<CursorRun> { const run = new FakeRun(); this.runs.push(run); return run; }
+  constructor(readonly agentId: string, private readonly status: string) {}
+  async send(): Promise<CursorRun> { const run = new FakeRun(this.status); this.runs.push(run); return run; }
+  async summarize(): Promise<CursorRun> { const run = new FakeRun(this.status); this.runs.push(run); return run; }
 }
 
 // The runtime drives a plugin; here the plugin IS the host, in-process, so the real session
@@ -91,11 +93,11 @@ class FakeAgent implements CursorAgent {
 class HostPlugin implements CursorPluginClient {
   readonly host: LocalCursorHost;
   running = false;
-  constructor(emit: (event: CursorSessionEvent) => void, readonly agents: FakeAgent[]) {
+  constructor(emit: (event: CursorSessionEvent) => void, readonly agents: FakeAgent[], status: string) {
     const sdk: CursorSdk = {
       Agent: {
-        async create() { const agent = new FakeAgent(`agent-${agents.length + 1}`); agents.push(agent); return agent; },
-        async resume(agentId: string) { const agent = new FakeAgent(agentId); agents.push(agent); return agent; },
+        async create() { const agent = new FakeAgent(`agent-${agents.length + 1}`, status); agents.push(agent); return agent; },
+        async resume(agentId: string) { const agent = new FakeAgent(agentId, status); agents.push(agent); return agent; },
       },
     };
     this.host = new LocalCursorHost(sdk, { apiKey: "key-1" });
@@ -120,14 +122,16 @@ class HostPlugin implements CursorPluginClient {
   }
 }
 
-async function liveItems(): Promise<Array<{ id: string; text: string; phase: string }>> {
+type Split = { status: string; items: Array<{ id: string; text: string; phase: string }> };
+
+async function liveSplit(runStatus: string): Promise<Split> {
   const notes: Array<{ method: string; params: any }> = [];
   const agents: FakeAgent[] = [];
   let plugin!: HostPlugin;
   const endpoint = new CursorRuntime({
     id: "cursor-local",
     model: "composer-2.5",
-    createPlugin: (handlers) => { plugin = new HostPlugin(handlers.onEvent, agents); return plugin; },
+    createPlugin: (handlers) => { plugin = new HostPlugin(handlers.onEvent, agents, runStatus); return plugin; },
   });
   endpoint.onNotification((method, params) => notes.push({ method, params }));
   await endpoint.start();
@@ -146,15 +150,18 @@ async function liveItems(): Promise<Array<{ id: string; text: string; phase: str
   }
   await endpoint.shutdownRuntime();
   const turn = notes.find((note) => note.method === "turn/completed")!.params.turn;
-  return turn.items.map((item: any) => ({ id: item.id, text: item.text, phase: item.phase }));
+  return {
+    status: turn.status,
+    items: turn.items.map((item: any) => ({ id: item.id, text: item.text, phase: item.phase })),
+  };
 }
 
 // --- the stored path ----------------------------------------------------------------------
 
-function storeOf(messages: ReadonlyArray<Record<string, unknown>>): LocalAgentStoreLike {
+function storeOf(messages: ReadonlyArray<Record<string, unknown>>, runStatus: string): LocalAgentStoreLike {
   return {
     runs: { list: async () => ({
-      items: [{ runId: "run-1", agentId: "agent-1", turnNumber: 1, status: "finished", result: RESULT }],
+      items: [{ runId: "run-1", agentId: "agent-1", turnNumber: 1, status: runStatus, result: RESULT }],
     }) },
     runEvents: { list: async () => ({
       items: messages.map((message) => ({
@@ -164,33 +171,71 @@ function storeOf(messages: ReadonlyArray<Record<string, unknown>>): LocalAgentSt
   };
 }
 
-async function storedItems(): Promise<Array<{ id: string; text: string; phase: string }>> {
-  const turns = await readAgentHistory(storeOf(TURN), "agent-1");
-  return turns[0]!.items
-    .filter((item) => item.type === "agentMessage")
-    .map((item) => ({ id: item.id, text: item.text, phase: item.phase }));
+async function storedSplit(runStatus: string): Promise<Split> {
+  const turns = await readAgentHistory(storeOf(TURN, runStatus), "agent-1");
+  return {
+    status: turns[0]!.status,
+    items: turns[0]!.items
+      .filter((item) => item.type === "agentMessage")
+      .map((item) => ({ id: item.id, text: item.text, phase: item.phase })),
+  };
 }
 
 // --- the comparison -----------------------------------------------------------------------
 
-test("the live stream and the stored events split one turn into the same messages", async () => {
-  const live = await liveItems();
-  const stored = await storedItems();
+// Every terminal, not just the happy one. The phase decision is shared between the two
+// splitters, so a turn that FAILED is the case where they last came apart -- and the
+// consequence was not a cosmetic difference but whether chat heard anything at all.
+//
+// The store's spelling and the SDK run result's spelling are both given, because they are
+// different vocabularies for the same terminal and `runTerminal` is what makes them one.
+const TERMINALS: ReadonlyArray<{
+  run: string; stored: string; phase: string; live: string; storedTurn: string;
+}> = [
+  { run: "finished", stored: "finished", phase: "final_answer", live: "completed", storedTurn: "completed" },
+  // A failed turn's messages ARE final answers: what it said before it failed is what the owner
+  // needs, and on the stored path there is no warning to fall back on.
+  { run: "error", stored: "error", phase: "final_answer", live: "interrupted", storedTurn: "completed" },
+  // An interrupted one's are not: the owner cut it short, and nothing was offered as the answer.
+  { run: "cancelled", stored: "cancelled", phase: "response", live: "interrupted", storedTurn: "interrupted" },
+];
 
-  // The texts and phases must be identical, message for message. If they are not, the same
-  // answer reaches chat twice under two keys with two different bodies.
-  assert.deepEqual(live.map((item) => [item.text, item.phase]), stored.map((item) => [item.text, item.phase]));
-  assert.deepEqual(live.map((item) => item.text), [
-    "Narrating step one, then reading alpha.txt.",
-    "Step two: reading beta.txt now.",
-    "Step three: here are both files.",
-  ]);
-  assert.deepEqual(live.map((item) => item.phase), ["final_answer", "final_answer", "final_answer"]);
+for (const terminal of TERMINALS) {
+  test(`the live stream and the stored events split a ${terminal.run} turn into the same messages`, async () => {
+    const live = await liveSplit(terminal.run);
+    const stored = await storedSplit(terminal.stored);
 
-  // And the ids must agree once the suffix is read off the turn each side names the turn by:
-  // the live side keys on the client's turn id, the stored side on the run id, and `rekeyTurn`
-  // rewrites one into the other by swapping exactly that prefix.
-  const suffix = (id: string): string => id.slice(id.indexOf(":") + 1);
-  assert.deepEqual(live.map((item) => suffix(item.id)), stored.map((item) => suffix(item.id)));
-  assert.deepEqual(stored.map((item) => item.id), ["run-1:0", "run-1:1", "run-1:2"]);
-});
+    // The texts and phases must be identical, message for message. If they are not, the same
+    // answer reaches chat twice under two keys with two different bodies -- or, as happened
+    // once, reaches it on one path and is silently dropped on the other.
+    assert.deepEqual(
+      live.items.map((item) => [item.text, item.phase]),
+      stored.items.map((item) => [item.text, item.phase]),
+    );
+    assert.deepEqual(live.items.map((item) => item.text), [
+      "Narrating step one, then reading alpha.txt.",
+      "Step two: reading beta.txt now.",
+      "Step three: here are both files.",
+    ]);
+    assert.deepEqual(live.items.map((item) => item.phase),
+      [terminal.phase, terminal.phase, terminal.phase]);
+
+    // And the ids must agree once the suffix is read off the turn each side names the turn by:
+    // the live side keys on the client's turn id, the stored side on the run id, and
+    // `rekeyTurn` rewrites one into the other by swapping exactly that prefix.
+    const suffix = (id: string): string => id.slice(id.indexOf(":") + 1);
+    assert.deepEqual(live.items.map((item) => suffix(item.id)), stored.items.map((item) => suffix(item.id)));
+    assert.deepEqual(stored.items.map((item) => item.id), ["run-1:0", "run-1:1", "run-1:2"]);
+
+    // The reported TURN STATUS is pinned, not compared, because the two views genuinely differ
+    // on a failed turn and the difference is deliberate: the contract has no failed terminal,
+    // so the live view collapses it to `interrupted` and the stored view to `completed`. Both
+    // readings are defensible and neither is free -- the live one lets the relay's "no final
+    // response" warning fire, the stored one refuses to tell the owner their work was cut
+    // short when it was not. What must NOT happen is a turn that is `completed` on one path
+    // and carries no final answer on the other, which is silence; the phases above are what
+    // rule that out. Pinned here so a change to either collapse is a decision, not a drift.
+    assert.equal(live.status, terminal.live);
+    assert.equal(stored.status, terminal.storedTurn);
+  });
+}
