@@ -430,15 +430,25 @@ export function receiveWorkerEvent(state: WorkerStreamState, envelope: WorkerEve
 }
 
 export function applyWorkerSnapshot(
-  state: WorkerStreamState,
+  initial: WorkerStreamState,
   snapshot: WorkerSnapshot,
   recoveredTurnId?: string,
   preserveOlderCursor = false,
 ): WorkerStreamState {
+  let state = initial;
   const open = new Set(snapshot.openTurnIds);
   const liveTerminalStatus = new Map(state.terminalTurns.map((turn) => [turn.turnId, turn.status]));
   const initialSnapshot = state.initialHistoryPending;
   const fullyObserved = new Set(state.observedTurnIds);
+  // A status line whose turn is no longer open is dead, whatever happened to the event that
+  // would have cleared it. `turn-completed` is the normal path, but a reconnect that comes back
+  // with a replay gap discards the missed events -- `acknowledgeWorkerSubscription` jumps
+  // `lastSeq` to the latest -- so a turn that finished during the outage would otherwise leave
+  // the row up forever, spinner and all, asserting activity that ended minutes ago.
+  if (state.status && !snapshot.openTurnIds.includes(state.status.turnId)) {
+    const { status: _ended, ...withoutStatus } = state;
+    state = withoutStatus;
+  }
   const snapshotMessages = snapshot.messages.map((message): WorkerChatMessage => ({
     ...message,
     role: message.role === "you" ? "you" : "worker",

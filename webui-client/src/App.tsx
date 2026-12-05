@@ -335,15 +335,21 @@ export function App() {
   const key = selected ?? ASSIST;
   composerTabRef.current = key;
   const goal = selectedWorkerGoal(sessions, selected);
+  // The live stream, but ONLY when it is the stream for the worker on screen. `subscribeWorker`
+  // returns early while the socket is down, so selecting another worker can leave `workerChat`
+  // pointing at the previous one indefinitely -- and these two rows sit under the conversation
+  // claiming to describe it. `shown` already guards the messages this way; these did not, so
+  // the panel could show one worker's activity under another's name.
+  const liveWorker = workerChat?.nickname === (selected ?? ASSIST_STREAM) ? workerChat : undefined;
   // Work Claude started for itself, shown beside the composer. Session-scoped, so it
   // persists across turns and is deliberately not part of the message list.
-  const workerTasks = workerChat?.tasks;
+  const workerTasks = liveWorker?.tasks;
   // What the worker says it is doing right now. Named apart from the imported `workerStatus`
   // helper, which is a different thing entirely -- the session's idle/working label.
-  const liveActivity = workerChat?.status;
+  const liveActivity = liveWorker?.status;
   // Only where there is reasoning to read. Asking any other provider returns an empty list, so
   // showing the toggle everywhere would offer a view that is always empty.
-  const tracesEnabled = workerChat?.provider === "cursor";
+  const tracesEnabled = liveWorker?.provider === "cursor";
   const [statusNow, setStatusNow] = useState(() => Date.now());
   // Reasoning traces the owner has opened, by turn id. Fetched on demand and kept only for the
   // session: the provider's own store holds them permanently, so caching them here would be a
@@ -357,8 +363,12 @@ export function App() {
         const { [turnId]: _closed, ...rest } = current;
         return rest;
       }
+      // The nickname and the subscription have to name the SAME worker, or the request pairs
+      // one worker's name with another's subscription -- which the server now refuses, and
+      // which would be a confusing refusal to debug from here.
       const nickname = selectedRef.current;
-      const subscriptionId = workerRef.current?.subscriptionId;
+      const live = workerRef.current;
+      const subscriptionId = live?.nickname === nickname ? live.subscriptionId : undefined;
       if (!nickname || !subscriptionId) return current;
       void api<{ entries: Array<{ atMs?: number; text: string }> }>(
         `/api/sessions/${nickname}/trace?turnId=${encodeURIComponent(turnId)}&subscriptionId=${encodeURIComponent(subscriptionId)}`,
@@ -470,11 +480,13 @@ export function App() {
   // last spoke, which is the whole point of it on a quiet turn -- but a ticker running when
   // nothing shows it would re-render the app forever for no one.
   useEffect(() => {
-    if (!liveActivity) return undefined;
+    if (liveActivity === undefined) return undefined;
     setStatusNow(Date.now());
     const timer = setInterval(() => { setStatusNow(Date.now()); }, 5000);
     return () => { clearInterval(timer); };
-  }, [liveActivity]);
+    // The MOMENT, not the object: a status update makes a new object every few seconds, and
+    // depending on it tore down and rebuilt the interval each time.
+  }, [liveActivity?.atMs]);
 
   const loadSessions = useCallback(async () => {
     try {
@@ -1395,7 +1407,12 @@ export function App() {
                     is where you look back from. Collapsed by default and fetched only when
                     opened: the provider's store holds it permanently, so nothing here is a
                     second copy and a panel load pays nothing for a trace nobody opened. */}
-                {tracesEnabled && m.role !== "you" && m.turnId && m.turnId !== rendered[i + 1]?.turnId
+                {/* The last row OF THIS TURN, found by looking past rows that belong to no turn
+                    at all: ephemeral exec and error cards are merged into this list by
+                    timestamp and carry no `turnId`, so comparing against the immediate
+                    neighbour put a second toggle on a turn one of them landed inside. */}
+                {tracesEnabled && m.role !== "you" && m.turnId
+                  && m.turnId !== rendered.slice(i + 1).find((next) => next.turnId)?.turnId
                   && <div className="trace">
                     <button type="button" className="trace-toggle" onClick={() => toggleTrace(m.turnId!)}>
                       {m.turnId in traces ? "▼" : "▸"} Trace{Array.isArray(traces[m.turnId]) ? ` (${traces[m.turnId]!.length})` : ""}
