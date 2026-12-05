@@ -652,7 +652,7 @@ test("the flag is reported as a task/set, so the status is republished at the ha
   // hand-off is the idle one the retiring task just caused.
   const sets = events.filter((event) => event.type === "task/set");
   assert.equal(sets.length - before, 1);
-  assert.equal((sets[0] as { unattributed: boolean }).unattributed, true);
+  assert.equal((sets.at(before) as { unattributed: boolean }).unattributed, true);
 
   query.push({ type: "result", subtype: "success", is_error: false, result: "done", origin: { kind: "task-notification" } });
   await delay(5);

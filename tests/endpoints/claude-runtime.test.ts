@@ -28,6 +28,10 @@ class FakeClaude implements ClaudeHost, ClaudeCommandRunner {
   readonly interrupts: string[] = [];
   // Stands for an interrupt the turn does not honour before the drain runs out.
   ignoreInterrupts = false;
+  // How long the turn takes to actually unwind. The real abort is acknowledged BEFORE its
+  // result lands, so the flag retires some time after the call returns -- which is the whole
+  // reason the drain polls for it rather than assuming the interrupt took.
+  abortDelayMs = 0;
   readonly closes: string[] = [];
   shutdowns = 0;
   transcriptReadCount = 0;
@@ -87,7 +91,9 @@ class FakeClaude implements ClaudeHost, ClaudeCommandRunner {
     // A turn Claude started for itself has no in-flight entry to settle; what ends it is the
     // abort's own result, which retires the flag. Faithful to the host, where `interrupt` on an
     // empty in-flight set reconciles nothing and the result clears it.
-    if (!this.ignoreInterrupts) this.unattributed.delete(sessionId);
+    if (this.ignoreInterrupts) return;
+    if (this.abortDelayMs === 0) { this.unattributed.delete(sessionId); return; }
+    setTimeout(() => this.unattributed.delete(sessionId), this.abortDelayMs).unref?.();
   }
 
   // Sessions the fake reports as running a turn QiYan did not send.
@@ -2122,6 +2128,34 @@ test("a turn that outlives the stop is still reported running, not retracted", a
   // precise failure: the host still says it is working and nothing else would correct us until
   // that turn ends on its own.
   assert.equal(statuses.some((params) => params.status?.type === "idle"), false);
+});
+
+// The realistic timing, and the one neither test above reaches: the interrupt is ACKNOWLEDGED
+// before the abort's result lands, so the flag retires while the drain is still polling. With
+// the poll watching only the task set, that window reports {stopped:0, remaining:1} -- which
+// the caller turns into SESSION_BUSY over an interrupt that in fact succeeded, and leaves the
+// activity never retracted. The two extremes (retires instantly / never retires) both pass
+// either way, so this is what actually holds the poll in place.
+test("an abort that lands while the drain is still polling is reported as the success it is", async () => {
+  const claude = new FakeClaude();
+  const rt = new ClaudeCodeRuntime({
+    id: "claude-local", host: claude, runner: claude,
+    launchFlags: { model: "claude-opus-4-8" }, taskStopConfirmationMs: 500,
+  });
+  await rt.start();
+  const { thread } = await rt.request<{ thread: any }>("thread/start", { cwd: "/w" });
+  const statuses: any[] = [];
+  rt.onNotification((method, params) => { if (method === "thread/status/changed") statuses.push(params); });
+  await rt.request("turn/start", { threadId: thread.id, clientUserMessageId: "ctx:a", input: [{ type: "text", text: "go" }] });
+  claude.complete(thread.id);
+  claude.unattributed.add(thread.id);
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 0, descriptions: [], unattributed: true, at: 1 });
+  claude.abortDelayMs = 120;
+
+  const result = await rt.request<{ stopped: number; remaining: number }>("thread/tasks/stop", { threadId: thread.id });
+
+  assert.deepEqual({ ...result }, { stopped: 1, remaining: 0 });
+  assert.deepEqual(statuses.at(-1)?.status, { type: "idle" }, "and the activity is retracted once it is true");
 });
 
 // "The host does not hold this session" is a whole answer, and the load belief is half of it.
