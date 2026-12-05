@@ -735,7 +735,15 @@ var LocalCursorHost = class _LocalCursorHost {
   //
   // The drop TIME, not a blanket exemption for the agent: this is certain knowledge that the
   // handle died at that moment, so it widens the window only to rows created while this process
-  // held the agent. A row a peer instance inserts afterwards is still newer, and still safe.
+  // held the agent. A row a peer instance inserts AFTERWARDS is newer than the threshold, and
+  // stays safe -- which is the case a bare set of agent ids would have got wrong, cancelling a
+  // peer's follow-up an hour after this process let the agent go.
+  //
+  // What moving the threshold later does admit is a row a peer inserted WHILE this process held
+  // the agent and had not started yet when we look. That is traded, not absent: the peer has to
+  // be mid-insert within milliseconds of a close this process just performed, and a peer running
+  // a turn on an agent this process is holding is the contention this predicate already concedes
+  // it cannot resolve from the store alone.
   handleDropped = /* @__PURE__ */ new Map();
   async open(request) {
     const existing = this.sessions.get(request.sessionId);
