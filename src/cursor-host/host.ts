@@ -6,7 +6,7 @@ import {
   resolveSelection, resolveStoredEffort, type CursorSelectionChoice,
 } from "./effort.ts";
 import {
-  cursorTranscriptPath, parseCursorTranscript, readAgentHistory,
+  cursorTranscriptPath, listRuns, parseCursorTranscript, readAgentHistory,
   type CursorHistoryTurn, type CursorTranscriptExchange, type LocalAgentStoreLike,
 } from "./history.ts";
 import { readFile } from "node:fs/promises";
@@ -87,11 +87,34 @@ export interface CursorModelView {
   readonly defaultOtherParams?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
 }
 
-// A turn that was allocated and never began. `queued` is the store's own lowercase spelling
-// (`LocalAgentRunStatus`), and `startedAt` is null until the run actually starts -- so the pair
-// says "allocated, nothing has happened" and nothing else does.
-function isUnclaimedReservation(run: { status: string; startedAt?: number | null }): boolean {
-  return run.status.toLowerCase() === "queued" && (run.startedAt === null || run.startedAt === undefined);
+// A turn that was allocated, never began, and predates this host process.
+//
+// `queued` with no `startedAt` is NOT on its own a reservation nobody wants. `insertFollowUpRun`
+// commits a follow-up in exactly that shape -- queued, unstarted, owner stamp deliberately
+// stripped, because `markRunStarting` writes both `startedAt` and the owner only once the run
+// reaches `running`. So a live instance's send, a few store round trips old, is byte for byte
+// the same row. The SDK's own reconciler has the same blind spot: it reaps a `missing_owner`
+// orphan only for `running` (`local-run-owner.js`), which is why nothing ever cleared the
+// reservation by itself.
+//
+// `createdAt` is what tells them apart, and it is the store's own field rather than a guess. A
+// reservation this host may release was abandoned by a process that has already ended, so it is
+// older than this one; a row another instance inserted milliseconds ago is not, and is left
+// alone -- cancelling it would make that instance's `markRunStarting` throw "Cannot start
+// terminal run". That race is not hypothetical here: this home is NFS-shared across
+// omniml-a1..a8 and instances have run concurrently.
+//
+// `queued` is the store's own lowercase spelling (`LocalAgentRunStatus`); the SQLite table holds
+// `QUEUED`, which its mapper lowercases, so the comparison is case-insensitive on purpose.
+function isUnclaimedReservation(
+  run: { status: string; startedAt?: number | null; createdAt?: number | null },
+  before: number,
+): boolean {
+  if (run.status.toLowerCase() !== "queued") return false;
+  if (run.startedAt !== null && run.startedAt !== undefined) return false;
+  // An undatable row is not cancelled. Leaving a worker wedged is recoverable; cancelling
+  // another instance's turn mid-insert is not.
+  return typeof run.createdAt === "number" && run.createdAt < before;
 }
 
 interface CursorCatalogueEntry {
@@ -108,6 +131,10 @@ export interface CursorHostOptions {
   readonly openStore?: (workspaceRef: string) => Promise<LocalAgentStoreLike>;
   readonly mcpServers?: Record<string, unknown>;
   readonly now?: () => number;
+  // Where this host says something an OPERATOR needs when no caller is waiting on it: a stale
+  // reservation it could not release, say. The plugin's stderr is surfaced as a
+  // `cursor_plugin_stderr` operational event, which is where `bin.ts` points this.
+  readonly report?: (line: string) => void;
 }
 
 // The host for Cursor sessions, mirroring LocalClaudeHost. It is the thing a plugin process
@@ -117,8 +144,13 @@ export class LocalCursorHost {
   private readonly unsubscribes = new Map<string, () => void>();
   private readonly listeners = new Set<(event: CursorSessionEvent) => void>();
   private models_: CursorCatalogueEntry[] | undefined;
+  // When this process began, used to date a reservation against. Set in the constructor rather
+  // than as a field initialiser, which would read `options` before it is assigned.
+  private readonly startedAt: number;
 
-  constructor(private readonly sdk: CursorSdk, private readonly options: CursorHostOptions) {}
+  constructor(private readonly sdk: CursorSdk, private readonly options: CursorHostOptions) {
+    this.startedAt = options.now?.() ?? Date.now();
+  }
 
   async open(request: OpenCursorSessionRequest): Promise<CursorSessionStatus> {
     const existing = this.sessions.get(request.sessionId);
@@ -157,31 +189,40 @@ export class LocalCursorHost {
   // outcome is uncertain". Measured on a real worker, created 2026-12-04 21:41 and unusable
   // from then on.
   //
-  // A run that is `queued` with no `startedAt` is nobody's work: it carries no message, nothing
-  // has run, and no process can claim it across a restart. Cancelling it is the only way to make
-  // the agent usable again. A run that is actually `running` is left alone -- that is a real
-  // turn, possibly another instance's, and preempting it (`local: { force: true }`) would
-  // discard work this host cannot see.
+  // What may be cancelled is narrowed by `isUnclaimedReservation`, which carries the reasoning
+  // about what this predicate can and cannot tell apart. A run that is actually `running` is
+  // never touched: that is a real turn, possibly another instance's, and `local: { force: true }`
+  // would discard work this host cannot see.
   //
-  // Best effort. Failing the open would make a transient store error look like a dead worker,
-  // and a send that still cannot run now reports the SDK's own reason rather than "uncertain".
+  // Best effort, and REPORTED rather than swallowed. Failing the open would turn a transient NFS
+  // lock timeout into a worker that reads as dead, and `open()` is not "deliver this message" --
+  // a history read reaches it too. A send that still cannot run carries the SDK's own reason, so
+  // the owner is not left guessing; `report` is for the operator, because a catch that leaves no
+  // trace is how the incident this fixes cost an hour of elimination.
   private async releaseCreateReservation(agentId: string, cwd: string): Promise<void> {
     const open = this.options.openStore;
     const cancel = this.sdk.Agent.cancelRun;
     if (open === undefined || cancel === undefined) return;
-    let store: LocalAgentStoreLike;
-    try { store = await open(cwd); } catch { return; }
     try {
-      const page = await store.runs.list({ filter: { agentIds: [agentId] } });
-      for (const run of page.items) {
-        // Scoped by the query already; this is the same backstop `listRuns` keeps, and for the
-        // same reason -- an unattributed row from a stand-in store is kept, another agent's is not.
-        if (run.agentId !== undefined && run.agentId !== agentId) continue;
-        if (!isUnclaimedReservation(run)) continue;
-        await cancel.call(this.sdk.Agent, run.runId, { apiKey: this.options.apiKey, local: { cwd } });
+      const store = await open(cwd);
+      try {
+        // EVERY page, through the reader that already walks them. The SQLite backend orders
+        // `turn_number ASC` with a default limit of 50, so a reservation left by a crash mid
+        // send -- the highest turn number -- sits on the LAST page. One page would have found it
+        // only on a worker with fewer than 50 turns, and silently missed every busier one.
+        for (const run of await listRuns(store, agentId)) {
+          if (!isUnclaimedReservation(run, this.startedAt)) continue;
+          // `cwd` at the top level: that is `GetRunOptions`' local variant, and it is what scopes
+          // the lookup to this workspace. See the declaration in sdk.ts.
+          await cancel.call(this.sdk.Agent, run.runId, { cwd });
+        }
+      } finally {
+        await store.dispose?.().catch(() => undefined);
       }
-    } catch { /* best effort: see above */ }
-    finally { await store.dispose?.().catch(() => undefined); }
+    } catch (error) {
+      this.options.report?.(`could not release a stale reservation on ${agentId}: `
+        + `${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   async close(sessionId: string): Promise<void> {

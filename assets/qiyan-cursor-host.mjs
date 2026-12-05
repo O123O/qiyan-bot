@@ -707,13 +707,16 @@ function terminalStatus(value) {
 }
 
 // src/cursor-host/host.ts
-function isUnclaimedReservation(run) {
-  return run.status.toLowerCase() === "queued" && (run.startedAt === null || run.startedAt === void 0);
+function isUnclaimedReservation(run, before) {
+  if (run.status.toLowerCase() !== "queued") return false;
+  if (run.startedAt !== null && run.startedAt !== void 0) return false;
+  return typeof run.createdAt === "number" && run.createdAt < before;
 }
 var LocalCursorHost = class _LocalCursorHost {
   constructor(sdk, options) {
     this.sdk = sdk;
     this.options = options;
+    this.startedAt = options.now?.() ?? Date.now();
   }
   sdk;
   options;
@@ -721,6 +724,9 @@ var LocalCursorHost = class _LocalCursorHost {
   unsubscribes = /* @__PURE__ */ new Map();
   listeners = /* @__PURE__ */ new Set();
   models_;
+  // When this process began, used to date a reservation against. Set in the constructor rather
+  // than as a field initialiser, which would read `options` before it is assigned.
+  startedAt;
   async open(request) {
     const existing = this.sessions.get(request.sessionId);
     if (existing) return existing.status();
@@ -756,34 +762,32 @@ var LocalCursorHost = class _LocalCursorHost {
   // outcome is uncertain". Measured on a real worker, created 2026-12-04 21:41 and unusable
   // from then on.
   //
-  // A run that is `queued` with no `startedAt` is nobody's work: it carries no message, nothing
-  // has run, and no process can claim it across a restart. Cancelling it is the only way to make
-  // the agent usable again. A run that is actually `running` is left alone -- that is a real
-  // turn, possibly another instance's, and preempting it (`local: { force: true }`) would
-  // discard work this host cannot see.
+  // What may be cancelled is narrowed by `isUnclaimedReservation`, which carries the reasoning
+  // about what this predicate can and cannot tell apart. A run that is actually `running` is
+  // never touched: that is a real turn, possibly another instance's, and `local: { force: true }`
+  // would discard work this host cannot see.
   //
-  // Best effort. Failing the open would make a transient store error look like a dead worker,
-  // and a send that still cannot run now reports the SDK's own reason rather than "uncertain".
+  // Best effort, and REPORTED rather than swallowed. Failing the open would turn a transient NFS
+  // lock timeout into a worker that reads as dead, and `open()` is not "deliver this message" --
+  // a history read reaches it too. A send that still cannot run carries the SDK's own reason, so
+  // the owner is not left guessing; `report` is for the operator, because a catch that leaves no
+  // trace is how the incident this fixes cost an hour of elimination.
   async releaseCreateReservation(agentId, cwd) {
     const open = this.options.openStore;
     const cancel = this.sdk.Agent.cancelRun;
     if (open === void 0 || cancel === void 0) return;
-    let store;
     try {
-      store = await open(cwd);
-    } catch {
-      return;
-    }
-    try {
-      const page = await store.runs.list({ filter: { agentIds: [agentId] } });
-      for (const run of page.items) {
-        if (run.agentId !== void 0 && run.agentId !== agentId) continue;
-        if (!isUnclaimedReservation(run)) continue;
-        await cancel.call(this.sdk.Agent, run.runId, { apiKey: this.options.apiKey, local: { cwd } });
+      const store = await open(cwd);
+      try {
+        for (const run of await listRuns(store, agentId)) {
+          if (!isUnclaimedReservation(run, this.startedAt)) continue;
+          await cancel.call(this.sdk.Agent, run.runId, { cwd });
+        }
+      } finally {
+        await store.dispose?.().catch(() => void 0);
       }
-    } catch {
-    } finally {
-      await store.dispose?.().catch(() => void 0);
+    } catch (error) {
+      this.options.report?.(`could not release a stale reservation on ${agentId}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   async close(sessionId) {
@@ -1159,6 +1163,13 @@ async function serveCursorHost(options, io) {
   const { apiKey } = await readCursorApiKey();
   const host = new LocalCursorHost(sdk, {
     apiKey,
+    // The plugin's stderr is read by the parent and surfaced as a `cursor_plugin_stderr`
+    // operational event, so this is the one channel the host has for something an operator needs
+    // and no caller is waiting on.
+    report: (line) => {
+      process.stderr.write(`qiyan-cursor-host: ${line}
+`);
+    },
     ...options.mcpConfig ? { mcpServers: JSON.parse(options.mcpConfig) } : {},
     // The SDK's own local store, opened per read, from the `@cursor/sdk/sqlite` subpath it is
     // published on. This is not reaching into private state — the conversation it holds is JSON
