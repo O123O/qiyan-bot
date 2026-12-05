@@ -2337,7 +2337,8 @@ export function restatedGoalOperationVerdict(
   goal: { goalId?: unknown; status?: unknown; continuationCount?: unknown } | null | undefined,
 ): "proven" | "unproven" | "not_dispatched" {
   if (kind === "cancel_goal") return goal === null || goal?.status === "complete" ? "proven" : "unproven";
-  if (kind === "pause_goal") return "unproven";
+  // Refused by the runtime before anything is sent: such a provider has no pause to send.
+  if (kind === "pause_goal") return "not_dispatched";
   const prior = receipt && typeof receipt === "object" && Object.hasOwn(receipt, "priorGoal")
     ? (receipt as PriorGoalReceipt).priorGoal
     : undefined;
@@ -5379,6 +5380,17 @@ export async function buildProductionApp(
         return result;
       },
       cancel_goal: async (args, context) => {
+        // A restated-goal provider ends a goal by PROMPT, and that prompt runs as -- or steers
+        // into -- the very turn this would interrupt. Interrupting it can cut the cancel off
+        // before the model acts, leaving the goal active and armed for the restart resume. The
+        // two are asked for separately: cancel, then interrupt once the goal reads complete.
+        if (args.interrupt_active_turn) {
+          const session = registry.get(args.nickname);
+          if (session && providerRegistry.describe(session.endpoint)?.capabilities.goalObjectiveRestated === true) {
+            throw new AppError("UNSUPPORTED_CAPABILITY",
+              "this worker's goal is cancelled by a prompt the interrupt would cut off; cancel the goal, then interrupt once get_goal reads complete");
+          }
+        }
         await sessions.refreshNativeState(args.nickname);
         let turnId: string | null = null;
         try { turnId = sessions.activeTurnId(args.nickname); }

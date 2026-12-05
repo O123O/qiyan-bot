@@ -3002,7 +3002,7 @@ test("a goal command for a restating provider is proven by goal identity, never 
   assert.equal(restatedGoalOperationVerdict("cancel_goal", undefined, { goalId: "g-old", status: "complete" }), "proven");
   assert.equal(restatedGoalOperationVerdict("cancel_goal", undefined, { goalId: "g-old", status: "active" }), "unproven");
   // pause has no prompt that reaches it.
-  assert.equal(restatedGoalOperationVerdict("pause_goal", before, { goalId: "g-old", status: "paused" }), "unproven");
+  assert.equal(restatedGoalOperationVerdict("pause_goal", before, { goalId: "g-old", status: "paused" }), "not_dispatched", "refused before dispatch");
 });
 
 test("the prior goal is recorded only from a real reading", () => {
