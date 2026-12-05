@@ -966,8 +966,24 @@ test("a tool call that cannot be told apart from the next one is left alone", as
   // No `call_id`: forwarding it would close the open message twice on one call, splitting a
   // sentence in half. A boundary that cannot be identified is not a boundary.
   run.push({ type: "tool_call", name: "read", status: "running" });
-  run.push({ type: "tool_call", call_id: "call-2", status: "running" });
   await new Promise((resolve) => setTimeout(resolve, 5));
 
   assert.deepEqual(events.filter((event) => event.type === "content/tool"), []);
+});
+
+// A missing NAME is a different thing from a missing id, and dropping the frame for it threw
+// away a real boundary to save a label. What makes a call one call is its id; the name is only
+// what the panel would print beside it.
+test("a tool call with no name is still the boundary its id makes it", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "go");
+  const run = fake.agents[0]!.runs[0]!;
+
+  run.push({ type: "tool_call", call_id: "call-2", status: "running" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const tools = events.filter((event) => event.type === "content/tool");
+  assert.deepEqual(tools.map((event) => [(event as any).callId, (event as any).name, (event as any).status]),
+    [["call-2", undefined, "running"]]);
 });

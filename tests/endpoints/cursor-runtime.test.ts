@@ -227,11 +227,35 @@ test("each run of text is its own message, published when the model moves on", a
   plugin.finish(session, "t1", "completed");
   const items = notes.find((note) => note.method === "turn/completed")!.params.turn.items;
   assert.deepEqual(items.map((item: any) => [item.id, item.text, item.phase]), [
-    ["t1:0", "Narrating step one, then reading alpha.txt.", "response"],
-    ["t1:1", "Step two: reading beta.txt now.", "response"],
-    // Only settling can say which message was the answer, so only settling assigns this.
+    // EVERY one of them, not just the last. `final_answer` is what the relay delivers on, and
+    // Cursor has no commentary: marking only the closing sentence would have left the owner's
+    // chat with "here are both files" and neither of the two sentences that led to it.
+    ["t1:0", "Narrating step one, then reading alpha.txt.", "final_answer"],
+    ["t1:1", "Step two: reading beta.txt now.", "final_answer"],
     ["t1:2", "Step three: here are both files.", "final_answer"],
   ]);
+});
+
+// The gate is the CALL ID, not the status. Measured on a real run, one `glob` call reported
+// "running" TWICE -- so "status === running" is not "the first frame of this call", and text
+// that arrived between the two frames would have been closed by the second and published as a
+// message of its own, cutting one sentence in half.
+test("a repeated frame of one call is not a second boundary", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "t1", input: [{ text: "go" }] });
+
+  plugin.tool(session, "call-1", "running", "glob");
+  plugin.say(session, "One sentence");
+  plugin.tool(session, "call-1", "running", "glob");
+  plugin.say(session, ", still one sentence.");
+  plugin.finish(session, "t1", "completed");
+
+  const items = notes.find((note) => note.method === "turn/completed")!.params.turn.items;
+  assert.deepEqual(items.map((item: any) => [item.id, item.text]),
+    [["t1:0", "One sentence, still one sentence."]]);
 });
 
 test("a message already published is not doubled by the turn ending", async () => {

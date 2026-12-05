@@ -304,24 +304,39 @@ function requestText(events) {
   return "";
 }
 function answerTexts(result, events) {
-  if (typeof result === "string" && result.length > 0) return [result];
-  let text = "";
+  const texts = [];
+  const boundaries = /* @__PURE__ */ new Set();
+  let open = "";
+  const close = () => {
+    if (open.length > 0) texts.push(open);
+    open = "";
+  };
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null) continue;
     const message = payload.message;
     if (typeof message !== "object" || message === null) continue;
     const typed = message;
+    if (typed.type === "tool_call") {
+      const callId = message.call_id;
+      if (typeof callId !== "string") continue;
+      if (boundaries.has(callId)) continue;
+      boundaries.add(callId);
+      close();
+      continue;
+    }
     if (typed.type !== "assistant") continue;
     const content = typed.message?.content;
     if (!Array.isArray(content)) continue;
     for (const part of content) {
       if (typeof part === "object" && part !== null && part.type === "text" && typeof part.text === "string") {
-        text += part.text;
+        open += part.text;
       }
     }
   }
-  return text.length > 0 ? [text] : [];
+  close();
+  if (texts.length > 0) return texts;
+  return typeof result === "string" && result.length > 0 ? [result] : [];
 }
 function summaryOutcome(events) {
   let summary = false;
@@ -447,7 +462,12 @@ async function readAgentHistory(store, agentId, options = {}) {
         type: "agentMessage",
         id: `${run.runId}:${index}`,
         text,
-        phase: index === answers.length - 1 ? "final_answer" : "response"
+        // Gated on the TURN's terminal, which is what the live side gates on
+        // (cursor-runtime's `finalAnswer` marks nothing unless the turn `completed`), so a
+        // turn read from the store carries the phases it carried while it streamed. A run that
+        // ended in `error` or `expired` is a COMPLETED turn here, and its failure text is
+        // phased `final_answer` on purpose: the owner has to be told the turn failed and why.
+        phase: turnStatus(run.status) === "completed" ? "final_answer" : "response"
       });
     });
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
@@ -674,14 +694,13 @@ var CursorSession = class {
     }
     if (event.type === "tool_call") {
       const callId = typeof event.call_id === "string" ? event.call_id : void 0;
-      const name = typeof event.name === "string" ? event.name : void 0;
-      if (callId === void 0 || name === void 0) return;
+      if (callId === void 0) return;
       this.emit({
         type: "content/tool",
         sessionId: this.options.sessionId,
         at: this.now,
         callId,
-        name,
+        ...typeof event.name === "string" ? { name: event.name } : {},
         status: typeof event.status === "string" ? event.status : "running"
       });
       return;

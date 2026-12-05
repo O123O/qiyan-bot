@@ -41,7 +41,9 @@ export type CursorSessionEvent =
     sessionId: string;
     at: number;
     callId: string;
-    name: string;
+    // Optional because the boundary does not need it. The id is what makes a call one call;
+    // the name is description, and a frame that omits it is still a tool call that happened.
+    name?: string;
     status: string;
   };
 
@@ -321,16 +323,16 @@ export class CursorSession {
     // on rather than at the end of the turn.
     if (event.type === "tool_call") {
       const callId = typeof event.call_id === "string" ? event.call_id : undefined;
-      const name = typeof event.name === "string" ? event.name : undefined;
       // No id is no boundary: a call that cannot be told apart from the next one would close
       // the open message twice and split one sentence in half. Left alone rather than guessed.
-      if (callId === undefined || name === undefined) return;
+      // A missing NAME is not that -- it costs a label, not the boundary -- so it is not a drop.
+      if (callId === undefined) return;
       this.emit({
         type: "content/tool",
         sessionId: this.options.sessionId,
         at: this.now,
         callId,
-        name,
+        ...(typeof event.name === "string" ? { name: event.name } : {}),
         status: typeof event.status === "string" ? event.status : "running",
       });
       return;

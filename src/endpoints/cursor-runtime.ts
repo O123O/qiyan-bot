@@ -59,6 +59,10 @@ interface ThreadState {
   // The message currently being streamed, per turn. Absent once a tool call closes it, which is
   // what makes the NEXT run of text a new message instead of more of the old one.
   openItem: Map<string, string>;
+  // Tool call ids already used as a message boundary, so a repeat frame of one call closes
+  // nothing. Per thread rather than per turn: ids are the SDK's own and do not repeat across
+  // turns, and a set that outlives one turn costs a handful of strings.
+  boundaries: Set<string>;
   // Cursor's run id for each turn THIS process ran, against the turn id QiYan gave that turn.
   //
   // The two views of one turn are keyed differently -- the live stream by the id the caller
@@ -239,7 +243,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("ENDPOINT_UNAVAILABLE", "cursor agent was created without an id to resume it by");
     }
     this.threads.set(agentId, {
-      cwd, sessionId, running: [], items: new Map(), openItem: new Map(), runTurnIds: new Map(), generation: 0,
+      cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Set(), runTurnIds: new Map(), generation: 0,
       ...(threadSource === undefined ? {} : { threadSource }),
     });
     return this.threadView(agentId, cwd);
@@ -252,7 +256,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (existing) return this.threadView(threadId, existing.cwd);
     const sessionId = randomUUID();
     await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
-    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), runTurnIds: new Map(), generation: 0 });
+    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Set(), runTurnIds: new Map(), generation: 0 });
     return this.threadView(threadId, cwd);
   }
 
@@ -573,24 +577,21 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // into ONE open item, which the Web UI appends to and the relay ignores, and the single
       // `item/completed` at settle is what both of them finally keep.
       //
-      // One item per TURN, rather than one per message, because Cursor publishes NO MESSAGE ID
-      // to split on. What this reads is `event.message`, the inner record the plugin forwards
-      // verbatim, and `SDKAssistantMessage.message` is declared `{ role, content }`
-      // (`@cursor/sdk/dist/esm/messages.d.ts:25-32`); no assistant event in a real local store
-      // carries an id either. So unlike `claude-runtime`, which keys its items by
-      // `messageUuid(event.message)`, there is no message boundary here to honour.
+      // Cursor publishes no MESSAGE id to split on: what this reads is `event.message`, the
+      // inner record the plugin forwards verbatim, and `SDKAssistantMessage.message` is declared
+      // `{ role, content }` (`@cursor/sdk/dist/esm/messages.d.ts:25-32`), with no assistant
+      // event in a real local store carrying one either. So unlike `claude-runtime`, which keys
+      // its items by `messageUuid(event.message)`, there is nothing in the message itself.
       //
-      // Not "no boundary at all": the envelope around it has a `run_id`, which the plugin drops.
-      // That is the boundary that would separate a queued steer's follow-up run from the turn it
-      // was steered into -- this keys the open item on the RUNNING turn id, which stays the
-      // original, so two runs' answers DO join into one item whenever a steer is queued.
+      // The boundary is BESIDE it. A turn that narrates between tool calls was once untested
+      // here; measured since, it is three runs of text each ended by a tool call, and
+      // `content/tool` below closes the open item on the first frame of one. That is what makes
+      // a sentence a message.
       //
-      // On the one finished run measured, `result` ("Hi! How can I help you today?") is exactly
-      // its two parts concatenated, so the join reproduced what Cursor itself called the answer.
-      // That run had no tool calls; `content` can also carry `ToolUseBlock`, and a turn that
-      // narrates between tool calls has NOT been measured. If one turns out to hold what are
-      // really two messages, they will join without a separator, and the fix is a boundary --
-      // which needs something from the SDK to key on that does not exist today.
+      // Still unsplit: a queued steer's follow-up run. The envelope carries a `run_id`, which
+      // the plugin drops, so unless a tool call falls between them the follow-up's answer joins
+      // the turn it was steered into. Narrower than it was -- any tool call now separates them
+      // -- but the run boundary itself is still not honoured.
       const items = state.items.get(turnId) ?? [];
       // One item per RUN OF TEXT, not per turn. A tool call closes the open one (see
       // `content/tool`), so the next delta starts a new message -- which is what the model
@@ -617,17 +618,22 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       const state = this.threads.get(threadId);
       const turnId = state?.running[0];
       if (!state || !turnId) return;
-      // Only the first frame of a call closes anything. The SDK reports a call twice or more
-      // ("running" then "completed", and measured duplicates of each), and closing on every
-      // frame would end a message that has already been ended -- or worse, split the text that
-      // arrives between two frames of the SAME call into two messages.
-      if (event.status !== "running") return;
+      // Gated on the CALL ID, not on the status. The SDK reports each call at least twice, and
+      // measured on a real run it reported "glob running" twice and "glob completed" twice for
+      // one call -- so a status check alone is not "the first frame of this call". Text arriving
+      // between two `running` frames of the SAME call would then be closed by the second and
+      // published as a message of its own, splitting one sentence in half: the very failure
+      // this gate exists to prevent. Keyed per call id, a repeat frame closes nothing, while two
+      // genuinely parallel calls with distinct ids each still can.
+      if (state.boundaries.has(event.callId)) return;
+      state.boundaries.add(event.callId);
       const itemId = state.openItem.get(turnId);
       if (itemId === undefined) return;
       state.openItem.delete(turnId);
       const item = (state.items.get(turnId) ?? []).find((entry) => entry.id === itemId);
-      // Empty text is not a message. An item can be open with nothing in it only if a delta
-      // arrived empty, and publishing that would put a blank bubble in the panel.
+      // An open item always has text -- `content/assistant` returns on an empty delta before it
+      // creates one -- so this is a guard against that invariant being broken elsewhere, not
+      // against a case that exists today. A blank bubble in the panel is the cost if it is.
       if (!item || item.text.length === 0) return;
       this.emitter.emit("notification", "item/completed", { threadId, turnId, item });
       return;
@@ -750,14 +756,19 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   }
 }
 
+// EVERY message of a completed turn, not just the last. The phase is what the relay delivers
+// on -- it posts one chat message per `final_answer` item and ignores the rest -- and Cursor has
+// no notion of commentary: every run of text is something the worker said to the owner, and the
+// owner received all of it back when a turn was one joined message. Marking only the last would
+// have made splitting a silent loss, with Slack getting the closing sentence and nothing before
+// it. The same rule is applied to the stored view in cursor-host/history.ts, because the two
+// have to agree.
 function finalAnswer(
   items: ReadonlyArray<{ type: string; id: string; text: string; phase: string }>,
   status: "completed" | "interrupted",
 ): Array<{ type: string; id: string; text: string; phase: string }> {
   if (status !== "completed") return [...items];
-  const last = items.map((item, index) => ({ item, index })).filter(({ item }) => item.type === "agentMessage").at(-1);
-  if (!last) return [...items];
-  return items.map((item, index) => (index === last.index ? { ...item, phase: "final_answer" } : item));
+  return items.map((item) => (item.type === "agentMessage" ? { ...item, phase: "final_answer" } : item));
 }
 
 // Insertion-ordered, so the oldest entry is the one dropped.
@@ -767,10 +778,13 @@ const MAX_REKEYED_TURNS = 500;
 // `a:<turnId>:<itemId>` and the item ids are themselves prefixed with the turn's id, so
 // rewriting only the turn would still leave two distinct rows.
 //
-// The two row ids land on each other only because BOTH sides carry one agent item per turn --
-// `answerTexts` in cursor-host/history.ts returns `[joined]` or `[]`, and `project()` above
-// appends to `items[0]` and never grows a second. If either ever yields two, the item ids
-// diverge again and the duplicate returns, so the two have to change together.
+// The two row ids land on each other only because BOTH sides split a turn the same way, on the
+// same boundary: `answerTexts` in cursor-host/history.ts closes a message on a stored
+// `tool_call` event, and `project()` above closes it on the live `content/tool`. They were once
+// one item each, which was the same agreement by a weaker route; they are N items each now, and
+// if either side ever changes its rule alone the ids diverge, the delivery id and the
+// final-message key diverge with them, and the same answer is posted to chat twice under two
+// keys with two different bodies. So the two have to change together.
 function rekeyTurn(turn: HistoryTurn, turnId: string | undefined): Record<string, unknown> {
   const base = {
     status: turn.status, itemsView: "full",

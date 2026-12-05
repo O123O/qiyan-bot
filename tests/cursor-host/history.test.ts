@@ -66,7 +66,8 @@ test("a turn is read as the owner's question and the worker's final answer", asy
     {
       "run-1": [
         sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "what is it" }] } }),
-        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "thinking" }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "forty" }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "-two" }] } }),
       ],
     },
   ), "agent-1");
@@ -108,6 +109,71 @@ test("a run with no result joins the streamed deltas into the one message they s
   assert.deepEqual(history[0]!.items.map((item) => `${item.phase}:${item.text}`), [
     "request:go", "final_answer:No Git/development",
   ]);
+});
+
+// The SAME boundary the live stream splits on. cursor-runtime closes an open message when a
+// `content/tool` arrives; the store keeps those `tool_call` events beside the assistant parts,
+// so a reload rebuilds the same three messages with the same ids. It has to: the ids are what
+// the relay's delivery key and the final-message key are built from, and two views that split
+// one turn differently would post the same answer to chat twice under two keys.
+//
+// Measured on a real stored run of 100 events: 44 assistant, 8 tool_call, 46 thinking.
+test("a turn's narration is split into the messages its tool calls ended", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: "Step three: here are both files." }],
+    {
+      "run-1": [
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "go" }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Narrating step one," }] } }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: " then reading alpha.txt." }] } }),
+        sdkMessage({ type: "tool_call", call_id: "call-1", name: "glob", status: "running" }),
+        sdkMessage({ type: "tool_call", call_id: "call-1", name: "glob", status: "completed" }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Step two: reading beta.txt now." }] } }),
+        sdkMessage({ type: "tool_call", call_id: "call-2", name: "read", status: "running" }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Step three: here are both files." }] } }),
+      ],
+    },
+  ), "agent-1");
+
+  // EVERY message is `final_answer`, not just the last: that phase is what the relay posts to
+  // chat, and Cursor has no commentary -- all three are things the worker said to its owner.
+  assert.deepEqual(history[0]!.items.map((item) => [item.id, item.text, item.phase]), [
+    ["run-1:request", "go", "request"],
+    ["run-1:0", "Narrating step one, then reading alpha.txt.", "final_answer"],
+    ["run-1:1", "Step two: reading beta.txt now.", "final_answer"],
+    ["run-1:2", "Step three: here are both files.", "final_answer"],
+  ]);
+});
+
+// `result` is the LAST message, not the answer: measured against the run above it is exactly
+// "Step three: here are both files." with the narration before it absent. Preferring it dropped
+// everything the worker said before its closing sentence, so it is the fallback now -- for a
+// run whose events are gone, where one message is better than none.
+test("the recorded result is used only when the run's events are gone", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: "forty-two" }], { "run-1": [] },
+  ), "agent-1");
+
+  assert.deepEqual(history[0]!.items.map((item) => [item.id, item.text]), [["run-1:0", "forty-two"]]);
+});
+
+// A repeat frame of ONE call closes nothing, for the reason the live gate exists: the SDK
+// reports each call at least twice, and measured on a real run it reported one `glob` call's
+// "running" frame twice. Closing on every frame would cut the sentence between them in half.
+test("a repeated frame of one call does not split the sentence between them", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: null }],
+    {
+      "run-1": [
+        sdkMessage({ type: "tool_call", call_id: "call-1", name: "glob", status: "running" }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "One sentence" }] } }),
+        sdkMessage({ type: "tool_call", call_id: "call-1", name: "glob", status: "running" }),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: ", still one sentence." }] } }),
+      ],
+    },
+  ), "agent-1");
+
+  assert.deepEqual(history[0]!.items.map((item) => item.text), ["One sentence, still one sentence."]);
 });
 
 // ERROR and EXPIRED are COMPLETED turns that ended badly, not interrupted ones: the owner's work

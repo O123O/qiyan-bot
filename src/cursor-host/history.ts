@@ -374,33 +374,65 @@ function requestText(events: ReadonlyArray<{ payload: unknown }>): string {
 // `store/local-agent-store.d.ts:11-19` rather than assumed. The streamed assistant messages are the fallback, because a run that ended without
 // a result still said things, and reporting nothing would be a transcript that lies by omission.
 function answerTexts(result: string | null | undefined, events: ReadonlyArray<{ payload: unknown }>): string[] {
-  if (typeof result === "string" && result.length > 0) return [result];
   // THE STREAMED PARTS ARE TOKEN-LEVEL DELTAS, NOT MESSAGES. Measured against a real stored run:
   // one short answer arrived as 66 parts -- "No", " personal", " Git", "/de", "velopment". An
   // earlier version pushed each part as its own turn item, so the owner's panel showed 66
   // messages of a word or half a word each and a cancelled turn became a wall of fragments.
   //
   // `"/de"` + `"velopment"` is what settles the question: neither is a snapshot of the answer so
-  // far, so they CONCATENATE. Joining them yields the one message the owner actually received,
-  // which is also the shape the `result` branch above returns.
-  let text = "";
+  // far, so they CONCATENATE. What ENDS a run of them is a `tool_call`, which the store keeps
+  // beside the assistant parts -- measured on a stored run of 100 events: 44 assistant, 8
+  // tool_call, 46 thinking. That is the same boundary the live stream splits on
+  // (cursor-runtime's `content/tool`), and it has to be, or the two views of one turn carry
+  // different item ids and the same answer is delivered twice under two keys.
+  //
+  // `result` is NOT preferred over this. The SDK declares it as the run's result, and measured
+  // against the run above it is exactly the LAST message -- "Step three: here are both files..."
+  // -- with the narration before it absent. Returning it alone was a transcript that dropped
+  // everything the worker said before its final sentence. It stays as the fallback for a run
+  // whose events are gone, where one message is better than none.
+  const texts: string[] = [];
+  // Call ids already used as a boundary, so a repeat frame of one call closes nothing. The same
+  // rule as the live stream's, and it has to be the same: cursor-runtime gates `content/tool` on
+  // the call id too, and a view that split a turn differently would key its items differently.
+  const boundaries = new Set<string>();
+  let open = "";
+  const close = (): void => {
+    if (open.length > 0) texts.push(open);
+    open = "";
+  };
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null) continue;
     const message = (payload as { message?: unknown }).message;
     if (typeof message !== "object" || message === null) continue;
     const typed = message as { type?: unknown; message?: { content?: unknown } };
+    // Only the FIRST frame of a given call is a boundary: the SDK reports each call at least
+    // twice ("running", then "completed", and measured duplicates of each), and closing on every
+    // frame would split the text arriving between two frames of ONE call into two messages.
+    if (typed.type === "tool_call") {
+      const callId = (message as { call_id?: unknown }).call_id;
+      // An unidentifiable call is no boundary, for the same reason: it cannot be told apart from
+      // the next one, so honouring it would close the open message twice.
+      if (typeof callId !== "string") continue;
+      if (boundaries.has(callId)) continue;
+      boundaries.add(callId);
+      close();
+      continue;
+    }
     if (typed.type !== "assistant") continue;
     const content = typed.message?.content;
     if (!Array.isArray(content)) continue;
     for (const part of content) {
       if (typeof part === "object" && part !== null && (part as { type?: unknown }).type === "text"
         && typeof (part as { text?: unknown }).text === "string") {
-        text += (part as { text: string }).text;
+        open += (part as { text: string }).text;
       }
     }
   }
-  return text.length > 0 ? [text] : [];
+  close();
+  if (texts.length > 0) return texts;
+  return typeof result === "string" && result.length > 0 ? [result] : [];
 }
 
 // Whether this run is a compaction rather than a turn of the conversation, and whether that
@@ -625,10 +657,23 @@ export async function readAgentHistory(
     }
     const answers = [...(own?.answers ?? [])];
     if (answers.length === 0 && endedBadly(run.status)) answers.push(failureText(run));
+    // EVERY message of a finished turn is phased `final_answer`, not just the last.
+    //
+    // The phase is what the relay delivers on: it takes the `final_answer` items and posts one
+    // chat message each, ignoring the rest. Cursor has no notion of commentary -- every run of
+    // text is something the worker said to the owner, and the owner received all of it when a
+    // turn was one joined message. Marking only the last would have turned splitting into a
+    // silent loss: Slack would get "Step three: here are both files" and never the two
+    // sentences before it.
     answers.forEach((text, index) => {
       items.push({
         type: "agentMessage", id: `${run.runId}:${index}`, text,
-        phase: index === answers.length - 1 ? "final_answer" : "response",
+        // Gated on the TURN's terminal, which is what the live side gates on
+        // (cursor-runtime's `finalAnswer` marks nothing unless the turn `completed`), so a
+        // turn read from the store carries the phases it carried while it streamed. A run that
+        // ended in `error` or `expired` is a COMPLETED turn here, and its failure text is
+        // phased `final_answer` on purpose: the owner has to be told the turn failed and why.
+        phase: turnStatus(run.status) === "completed" ? "final_answer" : "response",
       });
     });
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
