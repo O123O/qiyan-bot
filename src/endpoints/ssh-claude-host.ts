@@ -128,12 +128,18 @@ export class SshClaudeHostRuntime implements ClaudePersistentRuntime, ClaudeHost
       if (error instanceof AppError && error.code === "UNKNOWN_SESSION") return undefined;
       throw error;
     }
+    // `working` no longer implies a turn id: a turn Claude started for itself is working and
+    // names nothing, so this reads the array rather than assuming it is non-empty.
     const turnId = status.activity === "working" ? status.inFlightTurns[0] : undefined;
     const activity = {
       backgroundTasks: status.backgroundTasks.filter((task) => task.kind !== "subagent").length,
       subagents: status.backgroundTasks.filter((task) => task.kind === "subagent").length,
+      // Adopted for the same reason the task counts are: the host outlived QiYan and is still
+      // running it, and task/set reports only CHANGES, so a turn that merely continued across
+      // the restart would be invisible and the session would read idle to every archive check.
+      unattributedTurns: status.unattributedTurn ? 1 : 0,
     };
-    const running = activity.backgroundTasks + activity.subagents > 0;
+    const running = activity.backgroundTasks + activity.subagents + activity.unattributedTurns > 0;
     if (turnId === undefined && !running) return undefined;
     return {
       ...(turnId === undefined ? {} : { turnId }),

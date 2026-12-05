@@ -300,3 +300,29 @@ test("the preparer builds a query with the resolved options", async () => {
   assert.equal((seen as { cwd: string }).cwd, cwd);
   await host.shutdown();
 });
+
+// The reading that gates a restart. It refused on an in-flight turn and on a background task,
+// and waved through a turn Claude started for itself -- which is live work that writes files
+// and runs commands. `safe-restart.sh` asks for exactly this, so an unattributed turn read as
+// a session safe to restart on top of, and the restart reported that it had checked.
+test("a turn Claude started for itself is not an empty host", async () => {
+  const { host, queries } = makeHost();
+  await host.open(request("s-1"));
+  const query = queries.get("s-1")!;
+
+  assert.deepEqual(await host.quiesce().then((report) => report.empty), true, "nothing running yet");
+
+  query.push({ type: "assistant", message: { content: [{ type: "text", text: "picking up a task result" }] } });
+  await delay(5);
+
+  const busy = await host.quiesce();
+  assert.equal(busy.empty, false);
+  // Named apart from the other two: "wait for it" is the same advice, but "which turn?" has
+  // no answer here, so a caller that prints the in-flight turn id would print nothing.
+  assert.equal(busy.reason, "unattributed_turn");
+  assert.deepEqual(busy.sessions.map((session) => session.inFlightTurns), [[]]);
+
+  query.push({ type: "result", subtype: "success", is_error: false, result: "done", origin: { kind: "task-notification" } });
+  await delay(5);
+  assert.equal(await host.quiesce().then((report) => report.empty), true);
+});

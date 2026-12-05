@@ -149,6 +149,10 @@ export class ClaudeHostSession {
   private readonly backgroundTasks = new Map<string, LiveTask>();
   private closed = false;
   private lastActiveAt = 0;
+  // A turn QiYan did not send is executing. Set by top-level assistant output arriving with
+  // nothing in flight, cleared by the end-of-turn that follows it. See `unattributedTurn` on
+  // SessionStatus for why the session is otherwise reported idle while it works.
+  private unattributed = false;
   readonly drained: Promise<void>;
 
   constructor(
@@ -269,6 +273,7 @@ export class ClaudeHostSession {
       sessionId: this.sessionId,
       activity: this.activity(),
       inFlightTurns: this.inFlight.map((turn) => turn.uuid),
+      unattributedTurn: this.unattributed,
       backgroundTasks: [...this.backgroundTasks.entries()].map(([id, task]) => ({
         taskId: id,
         kind: task.kind,
@@ -282,8 +287,19 @@ export class ClaudeHostSession {
   // background task outstanding. Eviction uses the same rule — a session with a live
   // background task must not be unloaded, or the task's result is lost.
   private activity(): SessionActivity {
-    if (this.inFlight.length > 0) return "working";
+    // A turn of Claude's own is working just as much as one of ours. Reporting it as anything
+    // else is what let `isEvictable` unload a session mid-turn and let the restart guard pass.
+    if (this.inFlight.length > 0 || this.unattributed) return "working";
     return this.backgroundTasks.size > 0 ? "background" : "idle";
+  }
+
+  // Flips the unattributed flag and reports it, returning whether anything changed. The report
+  // goes out on `task/set` because that is the event a consumer already turns into a published
+  // status; a silent flip would leave the session reading idle until the next task change.
+  private setUnattributed(value: boolean): void {
+    if (this.unattributed === value) return;
+    this.unattributed = value;
+    this.emitTaskSet();
   }
 
   isEvictable(): boolean { return this.activity() === "idle"; }
@@ -315,6 +331,7 @@ export class ClaudeHostSession {
       background: tasks.filter((task) => task.kind === "background").length,
       subagents: tasks.filter((task) => task.kind === "subagent").length,
       descriptions: tasks.map((task) => task.description).filter((text): text is string => text !== undefined),
+      unattributed: this.unattributed,
       at: this.now(),
     });
   }
@@ -337,6 +354,8 @@ export class ClaudeHostSession {
         at: this.now(),
       });
     } finally {
+      // Nothing can be executing once the stream is over, attributed or not.
+      this.setUnattributed(false);
       // A query that ends with turns still in flight settles them as interrupted;
       // otherwise a caller waits forever on a turn that can never complete.
       for (const turn of this.inFlight.splice(0)) {
@@ -359,6 +378,10 @@ export class ClaudeHostSession {
     if (type === "result") { this.consumeResult(message); return; }
     // Subagent output is nested content, never a top-level bubble.
     const nested = message.parent_tool_use_id != null;
+    // Top-level output with nothing in flight is the only evidence this host gets that Claude
+    // started a turn by itself: no `turn/accepted` was recorded for it, and the SDK announces
+    // no start. Nested output is a subagent's, which the background-task set already covers.
+    if (type === "assistant" && !nested && this.inFlight.length === 0) this.setUnattributed(true);
     if (type === "assistant") {
       this.emit({
         type: nested ? "content/nested" : "content/assistant",
@@ -445,6 +468,11 @@ export class ClaudeHostSession {
   }
 
   private consumeResult(message: Record<string, unknown>): void {
+    // Whatever this result settles, it is a top-level end-of-turn: nothing is executing that
+    // this host has not been told about. Cleared FIRST and unconditionally, because a flag that
+    // can stick is a session that reports working forever and is never evictable again -- the
+    // failure the in-flight set already learned the hard way.
+    this.setUnattributed(false);
     const uuid = typeof message.user_message_uuid === "string" ? message.user_message_uuid : undefined;
     const origin = (message.origin ?? {}) as Record<string, unknown>;
     const isTaskNotification = origin.kind === "task-notification";

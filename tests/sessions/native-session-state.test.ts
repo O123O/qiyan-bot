@@ -192,6 +192,37 @@ test("a thread view establishes background work, so a reconnect does not lose it
   assert.equal(native.view(identity)?.status, "active", "not recorded as unknown after the reconnect");
 });
 
+// A turn Claude started for itself arrives here as activity with no turn id, exactly like a
+// background task. It has to suppress the identity probe for the same reason: there is no turn
+// of ours to find, and a probe that finds none records the session UNKNOWN, after which every
+// operation on the worker fails as if its endpoint were gone.
+test("a turn QiYan did not send is busy-without-a-turn, not a turn awaiting identification", async () => {
+  const native = new NativeSessionState();
+  const identity = { endpointId: "local", threadId: "thread", mappingId: "mapping" };
+  native.register(identity, 1);
+
+  native.observe("local", 1, "thread/status/changed", {
+    threadId: "thread",
+    status: { type: "active" },
+    nativeActivity: { backgroundTasks: 0, subagents: 0, unattributedTurns: 1 },
+  });
+
+  const view = native.view(identity);
+  assert.equal(view?.status, "active", "the worker is working, and says so");
+  assert.equal(view?.activeTurnId, null, "and names no turn, because it has none to name");
+  assert.equal(view?.backgroundWork, true);
+
+  let probed = false;
+  await repairActiveTurnIdentity({
+    native,
+    identity,
+    endpointGeneration: 1,
+    latestTurn: async () => { probed = true; return undefined; },
+  });
+  assert.equal(probed, false);
+  assert.equal(native.view(identity)?.status, "active");
+});
+
 // Background work is a KIND of busy and cannot outlive it. A backgrounded command that ends
 // during a LATER turn publishes no status of its own — the runtime suppresses that while a turn
 // owns the session — so nothing but the turn's completion would ever clear this.

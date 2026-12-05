@@ -84,14 +84,18 @@ class FakeClaude implements ClaudeHost, ClaudeCommandRunner {
     if (head !== undefined) this.settle(sessionId, head, "interrupted");
   }
 
+  // Sessions the fake reports as running a turn QiYan did not send.
+  readonly unattributed = new Set<string>();
+
   async status(sessionId: string): Promise<SessionStatus> {
     // Faithful to the real host, which raises UNKNOWN_SESSION rather than reporting an idle
     // status for a session it does not hold. Tolerating it here hid the branch that reacts.
     const session = this.require(sessionId);
     return {
       sessionId,
-      activity: (session?.inFlight.length ?? 0) > 0 ? "working" : "idle",
+      activity: (session?.inFlight.length ?? 0) > 0 || this.unattributed.has(sessionId) ? "working" : "idle",
       inFlightTurns: [...(session?.inFlight ?? [])],
+      unattributedTurn: this.unattributed.has(sessionId),
       backgroundTasks: (this.tasks.get(sessionId) ?? []).map((taskId) => ({ taskId, kind: "background" as const, startedAt: 0 })),
     };
   }
@@ -1575,16 +1579,16 @@ test("a session with background work reports active, with what is running", asyn
   await rt.start();
   const { thread } = await rt.request<{ thread: any }>("thread/start", { cwd: "/w" });
   await rt.request("turn/start", { threadId: thread.id, clientUserMessageId: "ctx:a", input: [{ type: "text", text: "go" }] });
-  claude.emit({ type: "task/set", sessionId: thread.id, background: 2, subagents: 1, descriptions: ["npm test"], at: 1 });
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 2, subagents: 1, descriptions: ["npm test"], unattributed: false, at: 1 });
   // The turn ends and the work does not: this is the state where the activity IS the reason
   // the session is busy, and so the only state where the thread view reports it.
   claude.settleTurn(thread.id, "ctx:a", "completed");
 
   const read = await rt.request<{ thread: any }>("thread/read", { threadId: thread.id });
   assert.deepEqual(read.thread.status, { type: "active" });
-  assert.deepEqual(read.thread.nativeActivity, { backgroundTasks: 2, subagents: 1 });
+  assert.deepEqual(read.thread.nativeActivity, { backgroundTasks: 2, subagents: 1, unattributedTurns: 0 });
 
-  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 0, descriptions: [], at: 2 });
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 0, descriptions: [], unattributed: false, at: 2 });
   const settled = await rt.request<{ thread: any }>("thread/read", { threadId: thread.id });
   assert.equal(settled.thread.nativeActivity, undefined, "none is reported as absent, never as a zero");
 });
@@ -1601,12 +1605,34 @@ test("background work is announced as a status change the tool layer observes", 
   const seen: Array<{ method: string; params: any }> = [];
   rt.onNotification((method, params) => { if (method === "thread/status/changed") seen.push({ method, params }); });
 
-  claude.emit({ type: "task/set", sessionId: thread.id, background: 1, subagents: 1, descriptions: [], at: 1 });
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 1, subagents: 1, descriptions: [], unattributed: false, at: 1 });
   assert.deepEqual(seen.at(-1)?.params.status, { type: "active" },
     "a session whose background work outlives its turn is not idle");
 
-  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 0, descriptions: [], at: 2 });
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 0, descriptions: [], unattributed: false, at: 2 });
   assert.deepEqual(seen.at(-1)?.params.status, { type: "idle" }, "and returns to idle when it settles");
+});
+
+// A turn Claude started for itself has to reach the status layer the same way background work
+// does, and carry the same `nativeActivity` -- because "active with no turn id" is otherwise
+// indistinguishable from a turn whose identity has not been established, and the consumer's
+// repair for THAT concludes the session state is unknowable and fails every later operation.
+test("a turn QiYan did not send is published as active, and says so in its activity", async () => {
+  const claude = new FakeClaude();
+  const rt = makeRuntime(claude);
+  await rt.start();
+  const { thread } = await rt.request<{ thread: any }>("thread/start", { cwd: "/w" });
+  const seen: any[] = [];
+  rt.onNotification((method, params) => { if (method === "thread/status/changed") seen.push(params); });
+
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 0, descriptions: [], unattributed: true, at: 1 });
+
+  assert.deepEqual(seen.at(-1)?.status, { type: "active" });
+  assert.deepEqual(seen.at(-1)?.nativeActivity, { backgroundTasks: 0, subagents: 0, unattributedTurns: 1 },
+    "the activity travels with the status, or the consumer probes for a turn that does not exist");
+
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 0, descriptions: [], unattributed: false, at: 2 });
+  assert.deepEqual(seen.at(-1)?.status, { type: "idle" }, "and the session returns to idle when it ends");
 });
 
 // The ordinary ordering: Claude spawns the subagent DURING a turn, so the task/set arrives
@@ -1622,13 +1648,13 @@ test("a turn that ends leaving a subagent behind does not report the session idl
   rt.onNotification((method, params) => { if (method === "thread/status/changed") seen.push(params); });
   await rt.request("turn/start", { threadId: thread.id, clientUserMessageId: "ctx:a", input: [{ type: "text", text: "go" }] });
 
-  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 1, descriptions: [], at: 1 });
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 1, descriptions: [], unattributed: false, at: 1 });
   assert.equal(seen.length, 0, "nothing is published while the turn still owns the session");
 
   claude.settleTurn(thread.id, "ctx:a", "completed");
 
   assert.deepEqual(seen.at(-1)?.status, { type: "active" }, "the surviving subagent keeps it active");
-  assert.deepEqual(seen.at(-1)?.nativeActivity, { backgroundTasks: 0, subagents: 1 },
+  assert.deepEqual(seen.at(-1)?.nativeActivity, { backgroundTasks: 0, subagents: 1, unattributedTurns: 0 },
     "and says what is running, so the consumer knows this is not a turn it failed to identify");
   const read = await rt.request<{ thread: any }>("thread/read", { threadId: thread.id });
   assert.equal(read.thread.status.type, "active");
@@ -1956,7 +1982,7 @@ test("background work that outlived a restart is adopted, not re-learned as idle
         if (threadId !== "remote-busy") return undefined;
         await claude.open({ sessionId: threadId, mode: "resume", cwd: "/remote/work" });
         // No turn is in flight — only a subagent the previous turn left behind.
-        return { activity: { backgroundTasks: 0, subagents: 1 } };
+        return { activity: { backgroundTasks: 0, subagents: 1, unattributedTurns: 0 } };
       },
     }),
   });
@@ -1972,7 +1998,7 @@ test("background work that outlived a restart is adopted, not re-learned as idle
   // Carried on the thread view, because a reconnect settles state through the view rather than
   // through notifications — and a consumer that cannot see WHY it is active treats an active
   // session naming no turn as one whose identity it failed to establish.
-  assert.deepEqual(resumed.thread.nativeActivity, { backgroundTasks: 0, subagents: 1 });
+  assert.deepEqual(resumed.thread.nativeActivity, { backgroundTasks: 0, subagents: 1, unattributedTurns: 0 });
 });
 
 // A reconnect settles state from this view, and it is requested with the turns stripped. So
@@ -1985,7 +2011,7 @@ test("a thread view does not report background activity while a turn owns the se
   await rt.start();
   const { thread } = await rt.request<{ thread: any }>("thread/start", { cwd: "/w" });
   await rt.request("turn/start", { threadId: thread.id, clientUserMessageId: "ctx:a", input: [{ type: "text", text: "go" }] });
-  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 1, descriptions: [], at: 1 });
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 1, descriptions: [], unattributed: false, at: 1 });
 
   const during = await rt.request<{ thread: any }>("thread/read", { threadId: thread.id });
   assert.equal(during.thread.status.type, "active", "the running turn makes it active either way");
@@ -1997,7 +2023,7 @@ test("a thread view does not report background activity while a turn owns the se
   claude.settleTurn(thread.id, "ctx:a", "completed");
   const after = await rt.request<{ thread: any }>("thread/read", { threadId: thread.id });
   assert.equal(after.thread.status.type, "active");
-  assert.deepEqual(after.thread.nativeActivity, { backgroundTasks: 0, subagents: 1 });
+  assert.deepEqual(after.thread.nativeActivity, { backgroundTasks: 0, subagents: 1, unattributedTurns: 0 });
 });
 
 // Finding out what is running is real I/O — a transcript read and a reattach RPC over ssh —
@@ -2027,7 +2053,7 @@ test("a stop that cannot find out what is running does not retract a live sessio
   const stopping = rt.request("thread/tasks/stop", { threadId: "cold-busy" });
   await delay(10);
   // While it is still finding out, the host reports live work on that session.
-  claude.emit({ type: "task/set", sessionId: "cold-busy", background: 1, subagents: 0, descriptions: [], at: 1 });
+  claude.emit({ type: "task/set", sessionId: "cold-busy", background: 1, subagents: 0, descriptions: [], unattributed: false, at: 1 });
   failReattach(new Error("ssh channel is gone"));
 
   await assert.rejects(stopping, "the stop reports that it could not find out, rather than a clean zero");
@@ -2045,7 +2071,7 @@ test("learning the host lost a session also drops the belief that it is loaded",
   const { thread } = await rt.request<{ thread: any }>("thread/start", { cwd: "/w" });
   await rt.request("turn/start", { threadId: thread.id, clientUserMessageId: "ctx:a", input: [{ type: "text", text: "go" }] });
   claude.settleTurn(thread.id, "ctx:a", "completed");
-  claude.emit({ type: "task/set", sessionId: thread.id, background: 1, subagents: 0, descriptions: [], at: 1 });
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 1, subagents: 0, descriptions: [], unattributed: false, at: 1 });
   // The host was replaced while QiYan was not looking, and reported no loss.
   claude.dropSessions();
 
@@ -2350,7 +2376,7 @@ test("background work can be stopped so the session returns to idle", async () =
   const turn = await rt.request("turn/start", { threadId: thread.id, clientUserMessageId: "ctx:a", input: [{ type: "text", text: "go" }] });
   claude.settleTurn(thread.id, "ctx:a", "completed");
   void turn;
-  claude.emit({ type: "task/set", sessionId: thread.id, background: 1, subagents: 1, descriptions: [], at: 1 });
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 1, subagents: 1, descriptions: [], unattributed: false, at: 1 });
   claude.setBackgroundTasks(thread.id, ["bash-1", "agent-1"]);
   const before = await rt.request<{ thread: any }>("thread/read", { threadId: thread.id });
   assert.equal(before.thread.status.type, "active", "background work holds the session active");
@@ -2375,7 +2401,7 @@ test("a task that refuses to stop is reported as still running, not as stopped",
   const { thread } = await rt.request<{ thread: any }>("thread/start", { cwd: "/w" });
   await rt.request("turn/start", { threadId: thread.id, clientUserMessageId: "ctx:a", input: [{ type: "text", text: "go" }] });
   claude.settleTurn(thread.id, "ctx:a", "completed");
-  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 1, descriptions: [], at: 1 });
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 1, descriptions: [], unattributed: false, at: 1 });
   claude.setBackgroundTasks(thread.id, ["agent-1"]);
   claude.ignoreStopFor.add("agent-1");
 
@@ -2396,7 +2422,7 @@ test("a closed session does not stay active on the background work that died wit
   const { thread } = await rt.request<{ thread: any }>("thread/start", { cwd: "/w" });
   await rt.request("turn/start", { threadId: thread.id, clientUserMessageId: "ctx:a", input: [{ type: "text", text: "go" }] });
   claude.settleTurn(thread.id, "ctx:a", "completed");
-  claude.emit({ type: "task/set", sessionId: thread.id, background: 2, subagents: 0, descriptions: [], at: 1 });
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 2, subagents: 0, descriptions: [], unattributed: false, at: 1 });
   assert.equal(
     (await rt.request<{ thread: any }>("thread/read", { threadId: thread.id })).thread.status.type,
     "active",

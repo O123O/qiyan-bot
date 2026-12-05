@@ -564,3 +564,116 @@ test("a failed task-notification result still sweeps, and reports the fold compl
   assert.deepEqual(session.status().inFlightTurns, [], "and a failed result strands nothing either");
   session.close();
 });
+
+// Claude starts turns of its own. A background task finishing re-invokes the agent with a
+// `<task-notification>` row, and that turn is real work -- tool calls, edits, API requests --
+// but no `turn/accepted` was ever recorded for it and the SDK announces no start. Measured on
+// mfn-qarl-local: QiYan recorded its last turn terminal at 03:58:14, a task notification
+// re-invoked the agent at 03:58:33, and the session streamed assistant output for four more
+// minutes while every reader called it idle. The restart guard reads the same value.
+test("a turn Claude starts for itself reports the session working, not idle", async () => {
+  const { session, query } = makeSession();
+  session.send("uuid-a", "start a background job");
+  await delay(5);
+  query.push({ type: "system", subtype: "task_started", task_id: "task-1" });
+  query.push(successResult("uuid-a"));
+  await delay(5);
+  // The hand-off: the task finishes -- which is what re-invokes the agent -- so the one signal
+  // that kept the session non-idle is retired at the exact moment the new turn begins.
+  query.push({ type: "system", subtype: "task_notification", task_id: "task-1", status: "completed" });
+  await delay(5);
+  assert.equal(session.status().activity, "idle", "nothing is running yet");
+
+  query.push({ type: "assistant", message: { content: [{ type: "text", text: "picking it up" }] } });
+  await delay(5);
+
+  assert.equal(session.status().activity, "working");
+  assert.equal(session.status().unattributedTurn, true);
+  // Nothing to name: this turn has no accepted send, which is why a reader that goes looking
+  // for a turn id must be told the session is busy without one.
+  assert.deepEqual(session.status().inFlightTurns, []);
+  // And it must not be unloaded mid-turn, which is what idle would have permitted.
+  assert.equal(session.isEvictable(), false);
+  session.close();
+});
+
+test("the end of such a turn returns the session to idle", async () => {
+  const { session, query } = makeSession();
+  query.push({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
+  await delay(5);
+  assert.equal(session.status().activity, "working");
+
+  query.push({
+    type: "result", subtype: "success", is_error: false, result: "done",
+    origin: { kind: "task-notification" },
+  });
+  await delay(5);
+
+  // A flag that can stick is a session that reports working forever and is never evictable
+  // again -- the failure the in-flight set already learned the hard way.
+  assert.equal(session.status().activity, "idle");
+  assert.equal(session.status().unattributedTurn, false);
+  assert.equal(session.isEvictable(), true);
+  session.close();
+});
+
+test("a stream that ends mid-turn does not leave the session working forever", async () => {
+  const { session, query } = makeSession();
+  query.push({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
+  await delay(5);
+  assert.equal(session.status().unattributedTurn, true);
+
+  query.end();
+  await session.drained;
+
+  assert.equal(session.status().unattributedTurn, false);
+  assert.equal(session.status().activity, "idle");
+});
+
+test("the flag is reported as a task/set, so the status is republished at the hand-off", async () => {
+  const { session, query, events } = makeSession();
+  query.push({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
+  await delay(5);
+
+  // A silent flip would leave every consumer reading the last published status, which at the
+  // hand-off is the idle one the retiring task just caused.
+  const sets = events.filter((event) => event.type === "task/set");
+  assert.equal(sets.length, 1);
+  assert.equal((sets[0] as { unattributed: boolean }).unattributed, true);
+
+  query.push({ type: "result", subtype: "success", is_error: false, result: "done", origin: { kind: "task-notification" } });
+  await delay(5);
+  const after = events.filter((event) => event.type === "task/set");
+  assert.equal(after.length, 2, "and the retraction is published too");
+  assert.equal((after[1] as { unattributed: boolean }).unattributed, false);
+  session.close();
+});
+
+test("a subagent's own output is not mistaken for a turn of Claude's", async () => {
+  const { session, query } = makeSession();
+  // Nested output belongs to a Task-tool child, which the background-task set already covers.
+  // Counting it here would hold the session working for as long as any subagent streamed.
+  query.push({
+    type: "assistant", parent_tool_use_id: "toolu_1",
+    message: { content: [{ type: "text", text: "subagent thinking" }] },
+  });
+  await delay(5);
+  assert.equal(session.status().unattributedTurn, false);
+  assert.equal(session.status().activity, "idle");
+  session.close();
+});
+
+test("output during a turn QiYan sent is attributed to it, not counted twice", async () => {
+  const { session, query } = makeSession();
+  session.send("uuid-a", "do a thing");
+  await delay(5);
+  query.push({ type: "assistant", message: { content: [{ type: "text", text: "on it" }] } });
+  await delay(5);
+
+  assert.equal(session.status().unattributedTurn, false, "this turn has a name");
+  assert.deepEqual(session.status().inFlightTurns, ["uuid-a"]);
+  query.push(successResult("uuid-a"));
+  await delay(5);
+  assert.equal(session.status().activity, "idle");
+  session.close();
+});

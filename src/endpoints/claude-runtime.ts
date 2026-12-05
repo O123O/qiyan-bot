@@ -127,7 +127,7 @@ const DEFAULT_LOADED_SESSION_BUDGET = 8;
 // that belongs to no turn, or both. Absent entirely when the host does not hold the session.
 export interface ClaudeReattachment {
   turnId?: string;
-  activity?: { backgroundTasks: number; subagents: number };
+  activity?: { backgroundTasks: number; subagents: number; unattributedTurns: number };
 }
 
 export interface ClaudePersistentRuntime {
@@ -153,7 +153,14 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
   // report active with no turn, and therefore what refuses its archive, unadopt, and restart.
   // A count lost here is a session archived on top of live work, so every path that ends the
   // work — session close, endpoint shutdown, archive, unsubscribe, a proven stop — clears it.
-  private readonly taskActivity = new Map<string, { backgroundTasks: number; subagents: number }>();
+  private readonly taskActivity = new Map<string, {
+    backgroundTasks: number;
+    subagents: number;
+    // A turn Claude started itself, counted here rather than tracked apart because every
+    // consumer of this map asks the same question of it: is the session busy with something
+    // no turn of ours owns? Zero or one -- the host reports a flag, not a tally.
+    unattributedTurns: number;
+  }>();
   private readonly stateLoads = new Map<string, Promise<ThreadState>>();
   // Claude's own model list, read once a session is loaded and then reused (see models()).
   private modelCatalog?: unknown[];
@@ -226,9 +233,13 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
     // end-of-turn. It is republished only as a live activity indicator, so the Web UI can
     // show "2 background tasks, 1 subagent running" while a panel is open.
     if (event.type === "task/set") {
-      const running = event.background + event.subagents;
-      if (running > 0) this.taskActivity.set(threadId, { backgroundTasks: event.background, subagents: event.subagents });
-      else this.taskActivity.delete(threadId);
+      const unattributedTurns = event.unattributed ? 1 : 0;
+      const running = event.background + event.subagents + unattributedTurns;
+      if (running > 0) {
+        this.taskActivity.set(threadId, {
+          backgroundTasks: event.background, subagents: event.subagents, unattributedTurns,
+        });
+      } else this.taskActivity.delete(threadId);
       // Emitted as thread/status/changed, not only as the tasks notification: session status
       // is read from NativeSessionState, which tracks that method. Reporting the counts
       // without it left get_session_status and the idle proof still calling the session
@@ -1163,9 +1174,12 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
   // The live background/subagent set the host tracks for this session. Undefined when the
   // session is not loaded or nothing is running, so callers cannot mistake "none" for
   // "unknown" — a loaded session with no tasks reports no activity rather than a zero.
-  private nativeActivityOf(threadId: string): { backgroundTasks: number; subagents: number } | undefined {
+  private nativeActivityOf(threadId: string):
+    { backgroundTasks: number; subagents: number; unattributedTurns: number } | undefined {
     const tasks = this.taskActivity.get(threadId);
-    return tasks && (tasks.backgroundTasks > 0 || tasks.subagents > 0) ? tasks : undefined;
+    return tasks && (tasks.backgroundTasks > 0 || tasks.subagents > 0 || tasks.unattributedTurns > 0)
+      ? tasks
+      : undefined;
   }
 
   // Stops every background task and subagent the session still has running, and proves it.

@@ -591,6 +591,7 @@ var CursorSession = class {
       sessionId: this.options.sessionId,
       activity: this.run ? "working" : "idle",
       inFlightTurns: this.activeUuid ? [this.activeUuid] : [],
+      unattributedTurn: false,
       // Reported as "subagent" because that is what a Cursor task is — a `Task` child with its
       // own session. QiYan's two kinds exist because the Web UI reports them separately.
       backgroundTasks: [...this.tasks.values()].map((task) => ({ kind: "subagent", ...task }))
