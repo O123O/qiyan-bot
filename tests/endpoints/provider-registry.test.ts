@@ -23,6 +23,7 @@ test("the built-in providers answer every capability question", () => {
     historySource: "rollout",
     supportsGoals: true,
     goalObjectiveRestated: false,
+    goalCommandsAreTurns: false,
     settingsPersistNatively: true,
     settingsSettablePerSession: true,
     settableOptions: ["model", "effort"] as const,
@@ -37,6 +38,7 @@ test("the built-in providers answer every capability question", () => {
     historySource: "ready-work",
     supportsGoals: true,
     goalObjectiveRestated: false,
+    goalCommandsAreTurns: true,
     settingsPersistNatively: false,
     settingsSettablePerSession: true,
     settableOptions: ["model", "effort"] as const,
@@ -53,6 +55,7 @@ test("the built-in providers answer every capability question", () => {
     supportsGoals: true,
     // The model writes the goal, so the objective is its restatement of the request.
     goalObjectiveRestated: true,
+    goalCommandsAreTurns: true,
     settingsPersistNatively: false,
     // True: `send({ model })` applies a model to the next turn and the agent keeps it.
     settingsSettablePerSession: true,

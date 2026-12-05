@@ -78,6 +78,10 @@ export interface ProviderCapabilities {
   // comparison proves nothing, so a goal operation is proven by goal identity instead -- which
   // needs the goal that was there BEFORE, recorded ahead of dispatch.
   readonly goalObjectiveRestated: boolean;
+  // Whether a goal command is carried out as a TURN the model runs, rather than by a goal API.
+  // Such a turn takes the session's pending settings like any other turn does; a goal API's
+  // parameters are closed and must not be sent them.
+  readonly goalCommandsAreTurns: boolean;
 }
 
 export type OptionName = "model" | "effort" | "context_len";
@@ -96,6 +100,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
     historySource: "rollout",
     supportsGoals: true,
     goalObjectiveRestated: false,
+    goalCommandsAreTurns: false,
     settingsPersistNatively: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
@@ -114,6 +119,7 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
     historySource: "ready-work",
     supportsGoals: true,
     goalObjectiveRestated: false,
+    goalCommandsAreTurns: true,
     settingsPersistNatively: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
@@ -144,6 +150,7 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // each judged afterwards by what the checkpoint says, never by the prompt having been sent.
     supportsGoals: true,
     goalObjectiveRestated: true,
+    goalCommandsAreTurns: true,
     // Nothing on the far side remembers a setting QiYan asked for and has not yet applied; the
     // runtime applies it on the next send or reports that it could not.
     settingsPersistNatively: false,

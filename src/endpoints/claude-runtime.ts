@@ -1053,7 +1053,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
       throw new AppError("UNSUPPORTED_CAPABILITY",
         "claude goals are native /goal: set an objective, or clear it — pause/resume has no native equivalent");
     }
-    await this.deliverGoalCommand(threadId, `/goal ${objective}`);
+    await this.deliverGoalCommand(threadId, `/goal ${objective}`, params);
     // Confirmed against the transcript, not assumed from the delivery. `/goal` is an ordinary
     // message: a session that is mid-turn or holding background work queues it, and until it
     // runs there is no marker, which means no goal at all -- nothing to survive a restart and
@@ -1505,7 +1505,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
 
   private async goalClear(params: Record<string, unknown>): Promise<{ goal: { objective: string; status: string } | null }> {
     const threadId = requireString(params.threadId, "threadId");
-    await this.deliverGoalCommand(threadId, "/goal clear");
+    await this.deliverGoalCommand(threadId, "/goal clear", params);
     // A clear that is still queued has not cleared anything, so reporting `null` would show the
     // goal gone while the session keeps driving it. Unconfirmed, the honest answer is the goal
     // as it actually still is -- reading it back rather than asserting the outcome.
@@ -1525,12 +1525,16 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
   }
 
   // A slash command must arrive as its own turn for the CLI to parse the leading slash.
-  // That is just an ordinary send: the SDK queues it behind a running turn and runs it next.
-  private async deliverGoalCommand(threadId: string, command: string): Promise<void> {
+  // That is just an ordinary send: the SDK queues it behind a running turn and runs it next. A
+  // goal command carries the session's pending model and effort, as any turn does (the session
+  // service passes them for providers whose goal commands are turns); `/compact` passes none.
+  private async deliverGoalCommand(threadId: string, command: string, settings: Record<string, unknown> = {}): Promise<void> {
     await this.turnStart({
       threadId,
       clientUserMessageId: randomUUID(),
       input: [{ type: "text", text: command }],
+      ...(typeof settings.model === "string" ? { model: settings.model } : {}),
+      ...(typeof settings.effort === "string" ? { effort: settings.effort } : {}),
     });
   }
 

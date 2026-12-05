@@ -1288,6 +1288,18 @@ test("the manager's goal tools install and clear Claude's native goal", async ()
   assert.equal(delivered().at(-1), "/goal clear");
 });
 
+// A goal command is a turn, and a turn carries the session's pending model and effort -- the
+// session service passes them on the goal call for exactly this provider.
+test("a Claude goal command turn takes the session's pending model and effort", async () => {
+  const claude = new FakeClaude();
+  const rt = new ClaudeCodeRuntime({ id: "claude-local", host: claude, runner: claude, launchFlags: {}, goalConfirmMs: 0 });
+  await rt.start();
+  const { thread } = await rt.request<{ thread: any }>("thread/start", { cwd: "/w" });
+  await rt.request("thread/goal/set", { threadId: thread.id, objective: "finish phase 2", model: "claude-opus-5-5", effort: "high" });
+  assert.deepEqual(claude.setModels.at(-1), { sessionId: thread.id, model: "claude-opus-5-5" });
+  assert.deepEqual(claude.setEfforts.at(-1), { sessionId: thread.id, effort: "high" });
+});
+
 // Claude compacts through its own /compact command; QiYan drives no compaction of its own.
 test("compact_session drives Claude's native /compact", async () => {
   const claude = new FakeClaude();

@@ -4288,6 +4288,7 @@ export async function buildProductionApp(
             : dashboardStore.facts({ endpointId, threadId }).currentSettings,
           (id: string) => providerRegistry.require(id).capabilities.supportsGoals,
           (id: string) => providerRegistry.require(id).capabilities.settableOptions,
+          (id: string) => providerRegistry.require(id).capabilities.goalCommandsAreTurns,
         );
         // An upstream failure that produced nothing is worth trying again; the worker used to be
         // finished for the day instead. Bounded, because a provider at capacity is not helped by
