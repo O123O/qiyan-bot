@@ -720,11 +720,18 @@ var CursorSession = class {
       this.trackTask(event);
       return;
     }
+    if (event.type === "thinking") {
+      const text = typeof event.text === "string" ? event.text.trim() : "";
+      if (text.length === 0) return;
+      this.emit({ type: "content/thinking", sessionId: this.options.sessionId, at: this.now, text });
+      return;
+    }
     if (event.type === "assistant" && event.message) {
       this.emit({ type: "content/assistant", sessionId: this.options.sessionId, at: this.now, message: event.message });
       return;
     }
     if (event.type === "tool_call") {
+      if (event.name === "task") this.trackTaskCall(event);
       const callId = typeof event.call_id === "string" ? event.call_id : void 0;
       if (callId === void 0) return;
       this.emit({
@@ -744,15 +751,34 @@ var CursorSession = class {
   // A task message carries a status and text and no id. "completed"/"done"/"error" retire it;
   // anything else is a task that is still live. The whole set is republished on every change so
   // a consumer never keeps its own counters.
+  // A subagent, from either shape Cursor reports one in.
+  //
+  // `SDKTaskMessage` is declared (messages.d.ts:76-82) and this listened for it alone -- but
+  // measured over every run of a real worker, 1342 events, it NEVER arrives: 0 messages of type
+  // "task", while 18 `tool_call` frames named "task" do. So the subagent count this host
+  // published was always zero, and the panel's indicator was dead for Cursor from the start.
+  //
+  // Both are handled. The tool-call shape is keyed by `call_id` (its frames repeat -- measured,
+  // each call arrives at least twice "running" before "completed") and labelled from
+  // `args.description`, which the real frames carry: "Analyze Megatron parallelism and layout
+  // diffs". The message shape is kept because the SDK declares it and this host pins no version.
   trackTask(event) {
     const text = typeof event.text === "string" ? event.text : "";
-    const key = text || "task";
-    const status = typeof event.status === "string" ? event.status : "running";
+    this.setTask(text || "task", text, typeof event.status === "string" ? event.status : "running");
+  }
+  trackTaskCall(event) {
+    const callId = typeof event.call_id === "string" ? event.call_id : void 0;
+    if (callId === void 0) return;
+    const args = event.args;
+    const description = typeof args === "object" && args !== null && typeof args.description === "string" ? args.description : "";
+    this.setTask(callId, description, typeof event.status === "string" ? event.status : "running");
+  }
+  setTask(key, description, status) {
     if (status === "completed" || status === "done" || status === "error" || status === "cancelled") {
       if (!this.tasks.delete(key)) return;
     } else {
       if (this.tasks.has(key)) return;
-      this.tasks.set(key, { taskId: key, ...text ? { description: text } : {}, startedAt: this.now });
+      this.tasks.set(key, { taskId: key, ...description ? { description } : {}, startedAt: this.now });
     }
     this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [...this.tasks.values()] });
   }

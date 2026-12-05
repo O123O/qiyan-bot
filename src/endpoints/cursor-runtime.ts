@@ -558,7 +558,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // meet, so a Cursor-shaped event never reaches anything above.
   private static readonly EVENT_TYPES = new Set([
     "session/init", "session/error", "session/closed", "turn/accepted", "turn/completed",
-    "content/assistant", "content/tool", "session/compacted", "task/set",
+    "content/assistant", "content/tool", "content/thinking", "session/compacted", "task/set",
   ]);
 
   private project(event: CursorSessionEvent): void {
@@ -567,6 +567,22 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (typeof event?.sessionId !== "string" || !CursorRuntime.EVENT_TYPES.has(event.type)) return;
     const threadId = this.threadOf(event.sessionId);
     if (!threadId) return;
+    // The live status line: what the worker is doing RIGHT NOW, replaced in place.
+    //
+    // Deliberately NOT an item. An item is history -- it is stored, it is re-read on reload, and
+    // a `final_answer` one is delivered to chat -- and this is none of those things. A long turn
+    // produces ~89 of these and only the newest is worth anything, so it goes out as a
+    // notification the panel overwrites and nothing else keeps. Nothing of it is ever written to
+    // QiYan's storage or sent to the owner's chat.
+    if (event.type === "content/thinking") {
+      const state = this.threads.get(threadId);
+      const turnId = state?.running[0];
+      // Scoped to the running turn. Without one there is nothing for the panel to hang it off,
+      // and a status line that outlives its turn is a worker that looks busy forever.
+      if (!state || !turnId) return;
+      this.emitter.emit("notification", "thread/status/updated", { threadId, turnId, text: event.text, atMs: event.at });
+      return;
+    }
     if (event.type === "content/assistant") {
       const text = assistantText(event.message);
       if (text.length === 0) return;

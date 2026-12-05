@@ -25,3 +25,30 @@ export function describeWorkerTasks(tasks: { background: number; subagents: numb
   if (tasks.subagents > 0) parts.push(`${tasks.subagents} subagent${tasks.subagents === 1 ? "" : "s"}`);
   return `${parts.join(", ")} running`;
 }
+
+// The status line's text, as one readable line.
+//
+// Cursor writes these as markdown with a bold header and a paragraph under it
+// ("**Analyzing Mismatch Script**\n\nI'm diving into ..."). The row is a single clamped line
+// beside a spinner, not a document, so the markers are stripped and the newlines folded rather
+// than rendered -- rendering them would put a heading element in the status bar.
+export function plainStatusText(text: string): string {
+  return text
+    .replace(/\*\*(.+?)\*\*/gu, "$1")
+    // A BLANK line is the break between the header and the body, and earns a separator. A
+    // single newline is just the paragraph wrapping, and earns a space -- turning those into
+    // separators too chopped one sentence into three.
+    .replace(/[ \t]*\n[ \t]*\n[\s]*/gu, " — ")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+// How long ago the worker last said anything. Coarse on purpose: the point is "is it still
+// alive", and the gaps that matter are minutes -- measured, the longest between two updates on
+// a real turn was 364 seconds.
+export function describeAge(atMs: number, now: number): string {
+  const seconds = Math.max(0, Math.round((now - atMs) / 1000));
+  if (seconds < 10) return "just now";
+  if (seconds < 60) return `${seconds}s ago`;
+  return `${Math.round(seconds / 60)}m ago`;
+}

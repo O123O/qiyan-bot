@@ -100,6 +100,31 @@ test("a native Claude user event replaces the oldest exact pending message witho
   ]);
 });
 
+// The status line is a status, not a message: it never joins `messages`, so nothing stores it,
+// reloads it or delivers it, and it is replaced rather than appended -- Cursor sends ~89 of
+// these over a long turn and only the newest means anything.
+test("a status update replaces the last one and never becomes a message", () => {
+  let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "cursor", ids.requestId), ids.subscriptionId);
+  state = receiveWorkerEvent(state, envelope({ kind: "status-updated", turnId: "turn", text: "**Gathering Information**", atMs: 1000 }));
+  state = receiveWorkerEvent(state, envelope({ kind: "status-updated", turnId: "turn", text: "**Analyzing Mismatch Script**", atMs: 5000 }));
+
+  assert.deepEqual(state.status, { turnId: "turn", text: "**Analyzing Mismatch Script**", atMs: 5000 });
+  assert.deepEqual(state.messages, []);
+});
+
+// It dies with its turn. Leaving it up would show a finished worker still "analyzing".
+test("the status line is cleared when its own turn ends", () => {
+  let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "cursor", ids.requestId), ids.subscriptionId);
+  state = receiveWorkerEvent(state, envelope({ kind: "status-updated", turnId: "turn", text: "working", atMs: 1000 }));
+
+  // Another turn finishing does not take it down.
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "other", status: "completed" }));
+  assert.equal(state.status?.text, "working");
+
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "turn", status: "completed" }));
+  assert.equal(state.status, undefined);
+});
+
 test("a new Claude snapshot row replaces its pending message but an older identical row does not", () => {
   let state = beginWorkerSubscription("worker", "claude", ids.requestId);
   state = addOptimisticWorkerMessage(state, "to:web:pending", "repeat", 10);

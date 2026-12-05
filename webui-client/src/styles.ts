@@ -169,6 +169,12 @@ code.code-lines {
 .tasks-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 @keyframes tasks-pulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
 
+/* What the worker says it is doing right now. One line, replaced in place -- Cursor sends one
+   of these every few seconds, so it must not grow the panel or push the conversation around. */
+.status-row { border-top:1px solid var(--line); padding:6px 14px; background:var(--panel); display:flex; align-items:flex-start; gap:8px; color:var(--muted); font-size:12px; }
+.status-text { min-width:0; flex:1; white-space:pre-wrap; word-break:break-word; max-height:3.2em; overflow:hidden; }
+.status-age { flex:0 0 auto; opacity:.65; font-variant-numeric:tabular-nums; }
+
 .composer { position:relative; border-top:1px solid var(--line); padding:10px 14px; display:flex; gap:8px; background:var(--panel); }
 .composer textarea { flex:1; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; resize:none; font:inherit; }
 .composer button { background:var(--accent); color:var(--accent-fg); border:0; border-radius:8px; padding:0 18px; cursor:pointer; font-weight:600; }

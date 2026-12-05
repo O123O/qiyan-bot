@@ -957,6 +957,53 @@ test("a tool call is forwarded, in the SDK's own vocabulary", async () => {
     [["call-1", "read", "running"]]);
 });
 
+// The stream the Cursor CLI renders as live progress, and the reason a long turn read as dead.
+// Measured on a real 26-minute turn: `assistant` text first appeared at +1592s of 1615, while
+// `thinking` arrived 89 times a median of 4 seconds apart from +4s onward.
+test("what the model says it is doing is forwarded while it is doing it", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "go");
+  const run = fake.agents[0]!.runs[0]!;
+
+  run.push({ type: "thinking", text: "**Analyzing Mismatch Script**\n\nreading the first 260 lines" });
+  // An empty one closes a thought rather than starting one. Forwarding it would blank the
+  // status line between updates, which reads as the worker stopping -- 2 of the 89 measured
+  // were empty, including the last one before the answer.
+  run.push({ type: "thinking", text: "" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  assert.deepEqual(events.filter((event) => event.type === "content/thinking").map((event) => (event as any).text),
+    ["**Analyzing Mismatch Script**\n\nreading the first 260 lines"]);
+});
+
+// `SDKTaskMessage` is declared, and measured over every run of a real worker -- 1342 events --
+// it NEVER arrives: 0 messages of type "task", while 18 `tool_call` frames named "task" do. So
+// the subagent count this host published was always zero and the panel's indicator was dead.
+test("a subagent is counted from the tool call cursor actually reports it as", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "go");
+  const run = fake.agents[0]!.runs[0]!;
+
+  run.push({ type: "tool_call", call_id: "0_tool_a", name: "task", status: "running", args: { description: "Analyze Megatron parallelism" } });
+  // The frames repeat; the same call must not be counted twice.
+  run.push({ type: "tool_call", call_id: "0_tool_a", name: "task", status: "running", args: { description: "Analyze Megatron parallelism" } });
+  run.push({ type: "tool_call", call_id: "1_tool_a", name: "task", status: "running", args: { description: "Analyze vLLM kernels" } });
+  // An ordinary tool is not a subagent.
+  run.push({ type: "tool_call", call_id: "2_tool_a", name: "shell", status: "running" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const sets = events.filter((event) => event.type === "task/set");
+  assert.deepEqual((sets.at(-1) as any).tasks.map((task: any) => task.description),
+    ["Analyze Megatron parallelism", "Analyze vLLM kernels"]);
+
+  run.push({ type: "tool_call", call_id: "0_tool_a", name: "task", status: "completed", args: { description: "Analyze Megatron parallelism" } });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual((events.filter((event) => event.type === "task/set").at(-1) as any).tasks.map((task: any) => task.description),
+    ["Analyze vLLM kernels"]);
+});
+
 test("a tool call that cannot be told apart from the next one is left alone", async () => {
   const { host: cursor, fake, events } = host();
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });

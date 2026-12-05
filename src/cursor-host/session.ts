@@ -37,6 +37,18 @@ export type CursorSessionEvent =
   //   assistant x56  "Step three: here are both files..."
   //
   // `status` is the SDK's own: "running" | "completed" | "error" (messages.d.ts:42-55).
+  // What the model says it is doing, while it is doing it.
+  //
+  // This is the stream the Cursor CLI renders as live progress, and dropping it is why a long
+  // worker turn read as dead. Measured on a real 26-minute turn: `assistant` text first
+  // appeared at +1592 seconds of 1615 -- the model wrote its answer in the last 22 seconds and
+  // said nothing on that channel before it -- while `thinking` arrived 89 times, a median of 4
+  // seconds apart, from +4s to +1592s. It is not raw reasoning either: it is written as
+  // narration with headers ("**Analyzing Mismatch Script** -- diving into ...").
+  //
+  // Forwarded as a STATUS, not as a message. It is the latest line that matters, not the 89,
+  // so nothing downstream keeps a history of it and none of it is ever stored or delivered.
+  | { type: "content/thinking"; sessionId: string; at: number; text: string }
   | {
     type: "content/tool";
     sessionId: string;
@@ -314,6 +326,15 @@ export class CursorSession {
       this.trackTask(event);
       return;
     }
+    if (event.type === "thinking") {
+      const text = typeof event.text === "string" ? event.text.trim() : "";
+      // An empty one is the model closing a thought, not starting one. Forwarding it would
+      // blank the status line between updates, which reads as the worker stopping -- measured,
+      // 2 of the 89 on that turn were empty, including the very last one before the answer.
+      if (text.length === 0) return;
+      this.emit({ type: "content/thinking", sessionId: this.options.sessionId, at: this.now, text });
+      return;
+    }
     if (event.type === "assistant" && event.message) {
       this.emit({ type: "content/assistant", sessionId: this.options.sessionId, at: this.now, message: event.message });
       return;
@@ -323,6 +344,9 @@ export class CursorSession {
     // that closes the open message, so each run of narration lands the moment the model moves
     // on rather than at the end of the turn.
     if (event.type === "tool_call") {
+      // A `task` call IS a subagent, and it is the only way this worker has ever reported one.
+      // Tracked as well as forwarded: it is both a live subagent and a message boundary.
+      if (event.name === "task") this.trackTaskCall(event);
       const callId = typeof event.call_id === "string" ? event.call_id : undefined;
       // No id is no boundary: a call that cannot be told apart from the next one would close
       // the open message twice and split one sentence in half. Left alone rather than guessed.
@@ -346,15 +370,39 @@ export class CursorSession {
   // A task message carries a status and text and no id. "completed"/"done"/"error" retire it;
   // anything else is a task that is still live. The whole set is republished on every change so
   // a consumer never keeps its own counters.
+  // A subagent, from either shape Cursor reports one in.
+  //
+  // `SDKTaskMessage` is declared (messages.d.ts:76-82) and this listened for it alone -- but
+  // measured over every run of a real worker, 1342 events, it NEVER arrives: 0 messages of type
+  // "task", while 18 `tool_call` frames named "task" do. So the subagent count this host
+  // published was always zero, and the panel's indicator was dead for Cursor from the start.
+  //
+  // Both are handled. The tool-call shape is keyed by `call_id` (its frames repeat -- measured,
+  // each call arrives at least twice "running" before "completed") and labelled from
+  // `args.description`, which the real frames carry: "Analyze Megatron parallelism and layout
+  // diffs". The message shape is kept because the SDK declares it and this host pins no version.
   private trackTask(event: CursorStreamEvent): void {
     const text = typeof event.text === "string" ? event.text : "";
-    const key = text || "task";
-    const status = typeof event.status === "string" ? event.status : "running";
+    this.setTask(text || "task", text, typeof event.status === "string" ? event.status : "running");
+  }
+
+  private trackTaskCall(event: CursorStreamEvent): void {
+    const callId = typeof event.call_id === "string" ? event.call_id : undefined;
+    if (callId === undefined) return;
+    const args = event.args;
+    const description = typeof args === "object" && args !== null
+      && typeof (args as { description?: unknown }).description === "string"
+      ? (args as { description: string }).description
+      : "";
+    this.setTask(callId, description, typeof event.status === "string" ? event.status : "running");
+  }
+
+  private setTask(key: string, description: string, status: string): void {
     if (status === "completed" || status === "done" || status === "error" || status === "cancelled") {
       if (!this.tasks.delete(key)) return;
     } else {
       if (this.tasks.has(key)) return;
-      this.tasks.set(key, { taskId: key, ...(text ? { description: text } : {}), startedAt: this.now });
+      this.tasks.set(key, { taskId: key, ...(description ? { description } : {}), startedAt: this.now });
     }
     this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [...this.tasks.values()] });
   }

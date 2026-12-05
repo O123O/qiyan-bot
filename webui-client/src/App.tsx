@@ -7,7 +7,7 @@ import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
 import hljs from "highlight.js/lib/common";
 import "katex/dist/katex.min.css";
-import { describeWorkerTasks, formatGoalStatus, selectedWorkerGoal, type WorkerGoal } from "./goal-presentation";
+import { describeAge, describeWorkerTasks, formatGoalStatus, plainStatusText, selectedWorkerGoal, type WorkerGoal } from "./goal-presentation";
 import { createBrowserUuid } from "./browser-uuid";
 import { assistantMessagePresentation, workerMentionDraft } from "./chat-provenance";
 import { joinFilesystemPath, markdownBaseDir, parentFilesystemPath, resolveMarkdownRef } from "./filesystem-path";
@@ -338,6 +338,10 @@ export function App() {
   // Work Claude started for itself, shown beside the composer. Session-scoped, so it
   // persists across turns and is deliberately not part of the message list.
   const workerTasks = workerChat?.tasks;
+  // What the worker says it is doing right now. Named apart from the imported `workerStatus`
+  // helper, which is a different thing entirely -- the session's idle/working label.
+  const liveActivity = workerChat?.status;
+  const [statusNow, setStatusNow] = useState(() => Date.now());
   const selectedSession = selected === null ? assistantSession : sessions.find((session) => session.nickname === selected) ?? null;
   const slashSuggestions = slashSuggestionsOpen
     ? filterCommandSuggestions(text, selected === null ? ASSISTANT_COMMAND_SUGGESTIONS : WORKER_COMMAND_SUGGESTIONS)
@@ -433,6 +437,15 @@ export function App() {
   }, [replaceWorker]);
 
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem("qiyan-theme", theme); }, [theme]);
+  // A clock, only while a status line is on screen. The row reports how long ago the worker
+  // last spoke, which is the whole point of it on a quiet turn -- but a ticker running when
+  // nothing shows it would re-render the app forever for no one.
+  useEffect(() => {
+    if (!liveActivity) return undefined;
+    setStatusNow(Date.now());
+    const timer = setInterval(() => { setStatusNow(Date.now()); }, 5000);
+    return () => { clearInterval(timer); };
+  }, [liveActivity]);
 
   const loadSessions = useCallback(async () => {
     try {
@@ -1352,6 +1365,15 @@ export function App() {
               </div>;
             })}
           </div>
+          {/* What the worker is doing right now, above the task counts and below the
+              conversation. One line that the next update overwrites: it is a status, not a
+              message, so it never joins the transcript and nothing stores it. */}
+          {liveActivity && <div className="status-row" aria-label={`${selected} current activity`} aria-live="polite"
+            title={liveActivity.text}>
+            <span className="tasks-spinner" aria-hidden="true" />
+            <span className="status-text">{plainStatusText(liveActivity.text)}</span>
+            <span className="status-age">{describeAge(liveActivity.atMs, statusNow)}</span>
+          </div>}
           {workerTasks && <div className="tasks-row" aria-label={`${selected} background work`} aria-live="polite"
             title={workerTasks.descriptions.join("\n")}>
             <span className="tasks-spinner" aria-hidden="true" />
