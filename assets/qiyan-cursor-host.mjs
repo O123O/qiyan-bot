@@ -177,6 +177,20 @@ function declaredParameterIds(parameters) {
 // src/cursor-host/history.ts
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
+
+// src/cursor-host/terminal.ts
+function carriesFinalAnswer(terminal) {
+  return terminal === "completed";
+}
+function runTerminal(status) {
+  const value = status.toLowerCase();
+  if (value === "finished" || value === "completed" || value === "success") return "completed";
+  if (value === "cancelled" || value === "canceled" || value === "interrupted") return "interrupted";
+  if (value === "error" || value === "expired" || value === "failed") return "failed";
+  return void 0;
+}
+
+// src/cursor-host/history.ts
 function turnStatus(status) {
   const value = status.toLowerCase();
   if (value === "cancelled" || value === "canceled") return "interrupted";
@@ -472,12 +486,12 @@ async function readAgentHistory(store, agentId, options = {}) {
         id: `${run.runId}:${index}`,
         text: answer.text,
         ...answer.atMs === void 0 ? {} : { atMs: answer.atMs },
-        // Gated on the TURN's terminal, which is what the live side gates on
-        // (cursor-runtime's `finalAnswer` marks nothing unless the turn `completed`), so a
-        // turn read from the store carries the phases it carried while it streamed. A run that
-        // ended in `error` or `expired` is a COMPLETED turn here, and its failure text is
-        // phased `final_answer` on purpose: the owner has to be told the turn failed and why.
-        phase: turnStatus(run.status) === "completed" ? "final_answer" : "response"
+        // THE SHARED PREDICATE, the same one `finalAnswer` in cursor-runtime applies to the
+        // live stream. Two independent expressions stood here before and came out opposite on
+        // an `error` run -- see the note in terminal.ts for what that cost. A failed turn's
+        // reason is still in the panel as a `response` item; it is the relay's warning, not a
+        // final answer, that tells chat the turn failed.
+        phase: carriesFinalAnswer(runTerminal(run.status) ?? "interrupted") ? "final_answer" : "response"
       });
     });
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);

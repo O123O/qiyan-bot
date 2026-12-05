@@ -1,6 +1,7 @@
 import { AppError } from "../core/errors.ts";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
+import { carriesFinalAnswer, runTerminal } from "./terminal.ts";
 
 // A Cursor agent's own conversation, read from the SDK's local store.
 //
@@ -39,7 +40,13 @@ export interface CursorHistoryTurn {
     // hours earlier, and -- because the panel reunites a pending message with its reloaded
     // self only when the reloaded row is not OLDER -- the pending bubble never matches, so the
     // owner sees everything they steered in twice. Measured on a real worker: a 27-minute turn
-    // steered 20 minutes in, whose request item claimed the turn's start.
+    // steered 61 seconds in, whose request item claimed the turn's start.
+    //
+    // This narrows the failure, it does not close it. The pending bubble's time is the VIEWER's
+    // clock at send; this is the worker machine's clock when the store wrote the row. The two
+    // are seconds apart at most, so a remote worker running behind the viewer can still flip
+    // the comparison. Closing it properly needs an id to correlate on, which Cursor's store
+    // does not record for the owner's message.
     readonly atMs?: number;
   }>;
 }
@@ -411,10 +418,17 @@ function answerTexts(
   //
   // `"/de"` + `"velopment"` is what settles the question: neither is a snapshot of the answer so
   // far, so they CONCATENATE. What ENDS a run of them is a `tool_call`, which the store keeps
-  // beside the assistant parts -- measured on a stored run of 100 events: 44 assistant, 8
-  // tool_call, 46 thinking. That is the same boundary the live stream splits on
-  // (cursor-runtime's `content/tool`), and it has to be, or the two views of one turn carry
-  // different item ids and the same answer is delivered twice under two keys.
+  // beside the assistant parts. Measured by paging ONE real stored run to the end -- 160
+  // events: 138 assistant, 9 tool_call, 9 thinking, and request/status/usage -- and the detail
+  // that matters is in those 9 frames: 3 distinct calls, every frame carrying `call_id` on
+  // `payload.message`, each one stored as "running", "running", "completed". So the store
+  // keeps the SAME first frame the live stream sees, and the duplicate frames are stored too,
+  // which is why both splitters have to gate on the call id rather than the status.
+  //
+  // That is the same boundary the live stream splits on (cursor-runtime's `content/tool`), and
+  // it has to be, or the two views of one turn carry different item ids and the same answer is
+  // delivered twice under two keys. `tests/cursor-host/split-agreement.test.ts` drives one
+  // sequence down both paths and compares, so the agreement is checked and not just asserted.
   //
   // `result` is NOT preferred over this. The SDK declares it as the run's result, and measured
   // against the run above it is exactly the LAST message -- "Step three: here are both files..."
@@ -714,12 +728,12 @@ export async function readAgentHistory(
       items.push({
         type: "agentMessage", id: `${run.runId}:${index}`, text: answer.text,
         ...(answer.atMs === undefined ? {} : { atMs: answer.atMs }),
-        // Gated on the TURN's terminal, which is what the live side gates on
-        // (cursor-runtime's `finalAnswer` marks nothing unless the turn `completed`), so a
-        // turn read from the store carries the phases it carried while it streamed. A run that
-        // ended in `error` or `expired` is a COMPLETED turn here, and its failure text is
-        // phased `final_answer` on purpose: the owner has to be told the turn failed and why.
-        phase: turnStatus(run.status) === "completed" ? "final_answer" : "response",
+        // THE SHARED PREDICATE, the same one `finalAnswer` in cursor-runtime applies to the
+        // live stream. Two independent expressions stood here before and came out opposite on
+        // an `error` run -- see the note in terminal.ts for what that cost. A failed turn's
+        // reason is still in the panel as a `response` item; it is the relay's warning, not a
+        // final answer, that tells chat the turn failed.
+        phase: carriesFinalAnswer(runTerminal(run.status) ?? "interrupted") ? "final_answer" : "response",
       });
     });
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);

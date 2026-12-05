@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { AppError } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorSessionEvent } from "../cursor-host/session.ts";
+import { carriesFinalAnswer, type CursorTerminal } from "../cursor-host/terminal.ts";
 import type { PermissionBlockedEvent } from "../app-server/managed-endpoint.ts";
 import type { EndpointLossKind, ManagedAppServerEndpoint } from "./types.ts";
 
@@ -62,9 +63,11 @@ interface ThreadState {
   // what makes the NEXT run of text a new message instead of more of the old one.
   openItem: Map<string, string>;
   // Tool call ids already used as a message boundary, so a repeat frame of one call closes
-  // nothing. Per thread rather than per turn: ids are the SDK's own and do not repeat across
-  // turns, and a set that outlives one turn costs a handful of strings.
-  boundaries: Set<string>;
+  // nothing. Keyed by TURN and dropped when the turn settles: a long turn can make hundreds of
+  // calls and a worker thread lives as long as the process, so a per-thread set would grow for
+  // days. Per-turn is also the scope the stored side uses -- `answerTexts` keeps its set local
+  // to one run -- and the two splitters agreeing is the whole point of the boundary.
+  boundaries: Map<string, Set<string>>;
   // Cursor's run id for each turn THIS process ran, against the turn id QiYan gave that turn.
   //
   // The two views of one turn are keyed differently -- the live stream by the id the caller
@@ -245,7 +248,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("ENDPOINT_UNAVAILABLE", "cursor agent was created without an id to resume it by");
     }
     this.threads.set(agentId, {
-      cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Set(), runTurnIds: new Map(), generation: 0,
+      cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), generation: 0,
       ...(threadSource === undefined ? {} : { threadSource }),
     });
     return this.threadView(agentId, cwd);
@@ -258,7 +261,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (existing) return this.threadView(threadId, existing.cwd);
     const sessionId = randomUUID();
     await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
-    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Set(), runTurnIds: new Map(), generation: 0 });
+    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), generation: 0 });
     return this.threadView(threadId, cwd);
   }
 
@@ -620,15 +623,17 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       const state = this.threads.get(threadId);
       const turnId = state?.running[0];
       if (!state || !turnId) return;
-      // Gated on the CALL ID, not on the status. The SDK reports each call at least twice, and
-      // measured on a real run it reported "glob running" twice and "glob completed" twice for
-      // one call -- so a status check alone is not "the first frame of this call". Text arriving
+      // Gated on the CALL ID, not on the status. Measured by paging a real stored run to the
+      // end: 3 distinct calls, 9 frames, each call stored as "running", "running", "completed"
+      // -- so a status check alone is not "the first frame of this call". Text arriving
       // between two `running` frames of the SAME call would then be closed by the second and
       // published as a message of its own, splitting one sentence in half: the very failure
       // this gate exists to prevent. Keyed per call id, a repeat frame closes nothing, while two
       // genuinely parallel calls with distinct ids each still can.
-      if (state.boundaries.has(event.callId)) return;
-      state.boundaries.add(event.callId);
+      const seen = state.boundaries.get(turnId) ?? new Set<string>();
+      if (seen.has(event.callId)) return;
+      seen.add(event.callId);
+      state.boundaries.set(turnId, seen);
       const itemId = state.openItem.get(turnId);
       if (itemId === undefined) return;
       state.openItem.delete(turnId);
@@ -655,7 +660,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
           state.runTurnIds.delete(state.runTurnIds.keys().next().value!);
         }
       }
-      this.settleTurn(threadId, event.uuid, event.status === "completed" ? "completed" : "interrupted");
+      this.settleTurn(threadId, event.uuid, event.status);
       return;
     }
     if (event.type === "session/compacted") {
@@ -692,15 +697,19 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     }
   }
 
-  private settleTurn(threadId: string, turnId: string, status: "completed" | "interrupted"): void {
+  // `terminal` is how the turn really ended; `status` is what the contract can say about it,
+  // which has no "failed". They are passed separately on purpose -- see `finalAnswer`.
+  private settleTurn(threadId: string, turnId: string, terminal: CursorTerminal): void {
     const state = this.threads.get(threadId);
     if (!state || !state.running.includes(turnId)) return;
+    const status = terminal === "completed" ? "completed" : "interrupted";
     state.running = state.running.filter((id) => id !== turnId);
     state.generation += 1;
     state.lastTurnId = turnId;
-    const items = finalAnswer(state.items.get(turnId) ?? [], status);
+    const items = finalAnswer(state.items.get(turnId) ?? [], terminal);
     state.items.delete(turnId);
     state.openItem.delete(turnId);
+    state.boundaries.delete(turnId);
     // Completions for the whole turn. The messages a tool call already closed are re-emitted
     // unchanged -- same id, same text, so a consumer upserts and nothing doubles -- and the
     // LAST one is emitted here for the first time, carrying the `final_answer` phase that only
@@ -763,13 +772,17 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
 // no notion of commentary: every run of text is something the worker said to the owner, and the
 // owner received all of it back when a turn was one joined message. Marking only the last would
 // have made splitting a silent loss, with Slack getting the closing sentence and nothing before
-// it. The same rule is applied to the stored view in cursor-host/history.ts, because the two
-// have to agree.
+// it.
+//
+// WHICH turns carry one is `carriesFinalAnswer`, shared with the stored view in
+// cursor-host/history.ts. It takes the turn's real terminal, not the one reported to the panel:
+// the contract has no "failed", so a failed turn is reported `interrupted` below, and deciding
+// the phase off that reported value is exactly how the two views came to disagree.
 function finalAnswer(
   items: ReadonlyArray<{ type: string; id: string; text: string; phase: string }>,
-  status: "completed" | "interrupted",
+  terminal: CursorTerminal,
 ): Array<{ type: string; id: string; text: string; phase: string }> {
-  if (status !== "completed") return [...items];
+  if (!carriesFinalAnswer(terminal)) return [...items];
   return items.map((item) => (item.type === "agentMessage" ? { ...item, phase: "final_answer" } : item));
 }
 
@@ -786,7 +799,11 @@ const MAX_REKEYED_TURNS = 500;
 // one item each, which was the same agreement by a weaker route; they are N items each now, and
 // if either side ever changes its rule alone the ids diverge, the delivery id and the
 // final-message key diverge with them, and the same answer is posted to chat twice under two
-// keys with two different bodies. So the two have to change together.
+// keys with two different bodies.
+//
+// `tests/cursor-host/split-agreement.test.ts` is what holds this. It drives ONE sequence of SDK
+// messages through both splitters and compares the items, so changing either rule alone turns
+// it red -- which two fixtures, one per side, could never do.
 function rekeyTurn(turn: HistoryTurn, turnId: string | undefined): Record<string, unknown> {
   const base = {
     status: turn.status, itemsView: "full",
