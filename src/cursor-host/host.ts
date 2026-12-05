@@ -286,17 +286,19 @@ export class LocalCursorHost {
 
   // One turn's reasoning trace, by the id Cursor's store files that turn under.
   //
-  // Separate from `history` on purpose: see `readTurnTrace`. The caller passes the RUN id, which
-  // it holds because the stream reported it on `turn/completed` -- this host does not map a
-  // QiYan turn id to a run, and guessing one here would serve a neighbour's reasoning.
-  async trace(runId: string, cwd: string): Promise<Array<{ atMs?: number; text: string }>> {
+  // Separate from `history` on purpose: see `readTurnTrace`. The caller passes the RUN id,
+  // which it holds because the stream reported it on `turn/completed`, AND the agent the run
+  // must belong to -- the store is per workspace, so two workers sharing a cwd share it, and
+  // `readTurnTrace` refuses a run that is not this agent's rather than serving a neighbour's
+  // reasoning. A run id that does not resolve is reported, not answered as an empty trace.
+  async trace(agentId: string, runId: string, cwd: string): Promise<Array<{ atMs?: number; text: string }>> {
     const open = this.options.openStore;
     if (!open) {
       throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
     }
     const store = await open(cwd);
     try {
-      return await readTurnTrace(store, runId);
+      return await readTurnTrace(store, agentId, runId);
     } finally {
       await store.dispose?.().catch(() => undefined);
     }

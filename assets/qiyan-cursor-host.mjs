@@ -415,7 +415,12 @@ async function listRunEvents(store, runId) {
     afterOffset = next;
   }
 }
-async function readTurnTrace(store, runId) {
+async function readTurnTrace(store, agentId, runId) {
+  const runs = await listRuns(store, agentId);
+  const own = runs.find((run) => run.runId === runId);
+  if (!own) {
+    throw new AppError("THREAD_NOT_FOUND", `no run ${runId} belongs to cursor agent ${agentId}`);
+  }
   const events = await listRunEvents(store, runId);
   const entries = [];
   for (const event of events) {
@@ -943,17 +948,19 @@ var LocalCursorHost = class _LocalCursorHost {
   }
   // One turn's reasoning trace, by the id Cursor's store files that turn under.
   //
-  // Separate from `history` on purpose: see `readTurnTrace`. The caller passes the RUN id, which
-  // it holds because the stream reported it on `turn/completed` -- this host does not map a
-  // QiYan turn id to a run, and guessing one here would serve a neighbour's reasoning.
-  async trace(runId, cwd) {
+  // Separate from `history` on purpose: see `readTurnTrace`. The caller passes the RUN id,
+  // which it holds because the stream reported it on `turn/completed`, AND the agent the run
+  // must belong to -- the store is per workspace, so two workers sharing a cwd share it, and
+  // `readTurnTrace` refuses a run that is not this agent's rather than serving a neighbour's
+  // reasoning. A run id that does not resolve is reported, not answered as an empty trace.
+  async trace(agentId, runId, cwd) {
     const open = this.options.openStore;
     if (!open) {
       throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
     }
     const store = await open(cwd);
     try {
-      return await readTurnTrace(store, runId);
+      return await readTurnTrace(store, agentId, runId);
     } finally {
       await store.dispose?.().catch(() => void 0);
     }
@@ -1378,7 +1385,7 @@ async function invoke(host, method, params) {
     case "history":
       return await host.history(params[0], params[1]);
     case "trace":
-      return await host.trace(params[0], params[1]);
+      return await host.trace(params[0], params[1], params[2]);
     case "models":
       return await host.models();
     case "agents":

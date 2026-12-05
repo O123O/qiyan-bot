@@ -318,7 +318,10 @@ test("a turn's reasoning is fetched by the id the store actually files it under"
   const result = await endpoint.request<{ entries: unknown[] }>("thread/turn/trace", { threadId, turnId: "t1" });
 
   assert.deepEqual(result.entries, [{ atMs: 4000, text: "**Gathering Information**" }]);
-  assert.deepEqual(plugin.calls.filter((call) => call.method === "trace").map((call) => call.params[0]), ["run-7"]);
+  // Scoped to this worker's own agent: the thread id IS the Cursor agent id, and the host
+  // refuses a run that does not belong to it.
+  assert.deepEqual(plugin.calls.filter((call) => call.method === "trace").map((call) => [call.params[0], call.params[1]]),
+    [[threadId, "run-7"]]);
 });
 
 // A turn this process never ran carries the STORE's id already -- that is what the history read
@@ -330,7 +333,7 @@ test("a turn this process never ran is asked for under the id it was served with
   plugin.traceEntries = [];
   await endpoint.request("thread/turn/trace", { threadId: started.thread.id, turnId: "run-from-yesterday" });
 
-  assert.deepEqual(plugin.calls.filter((call) => call.method === "trace").map((call) => call.params[0]),
+  assert.deepEqual(plugin.calls.filter((call) => call.method === "trace").map((call) => call.params[1]),
     ["run-from-yesterday"]);
 });
 

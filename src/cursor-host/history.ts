@@ -619,19 +619,45 @@ async function listRunEvents(
 // One turn's reasoning trace: what the model said it was doing, in order, with the moment of
 // each entry.
 //
-// Read ON DEMAND and never in a history page. Measured on a real 26-minute turn, the trace is
-// 18 KB in 57 entries -- the panel walks twelve turns per page, so carrying traces along would
-// add a hundred kilobytes or more to every panel load and every reconnect, to serve a view most
-// turns never have opened. Cursor's own store keeps them permanently either way, so there is
-// nothing for QiYan to store: this reads them back when someone actually asks.
+// Read ON DEMAND and never in a history page, for two costs rather than one.
+//
+// The OUTPUT is 18 KB in 57 entries on a real 26-minute turn, and the panel walks twelve turns
+// per page -- so carrying traces along would add a hundred kilobytes or more to every panel
+// load and every reconnect, to serve a view most turns never have opened.
+//
+// The READ is heavier than that again, and it is the reason this must not be casual: finding
+// the `thinking` events means paging the WHOLE run, hundreds of pages of token-level assistant
+// deltas on a long turn, through a synchronous SQLite driver on the cursor host's main thread
+// -- the same process running turns, on an NFS home where lock latency is already the thing
+// that stalls this bot. The HTTP route in front of it allows one read at a time per
+// subscription for exactly that reason.
+//
+// Cursor's own store keeps the entries permanently either way, so there is nothing for QiYan
+// to store: this reads them back when someone actually asks.
 //
 // Headers are not stripped. The model writes each entry as "**Gathering Information**\n\n..."
 // and the header is what makes the trace navigable -- measured, 57 of 57 non-empty entries on
 // that turn carried one, all distinct.
 export async function readTurnTrace(
   store: LocalAgentStoreLike,
+  agentId: string,
   runId: string,
 ): Promise<Array<{ atMs?: number; text: string }>> {
+  // ATTRIBUTION FIRST, the same rule `listRuns` enforces per row: the store is opened per
+  // WORKSPACE, and two QiYan workers sharing a cwd share it. A caller-supplied run id taken
+  // straight to `runEvents.list` would hand one worker's panel another worker's reasoning --
+  // and the id does come from the caller, so this is the only place that can refuse.
+  //
+  // An unattributed row is accepted, as there: a stand-in store that records no `agentId` must
+  // not make this answer "there is no reasoning", which is the one answer it may not invent.
+  const runs = await listRuns(store, agentId);
+  const own = runs.find((run) => run.runId === runId);
+  if (!own) {
+    // Said, not swallowed. An id that does not resolve is a different thing from a turn that
+    // recorded no reasoning, and reporting the second for the first is a confident falsehood
+    // about a trace that may well exist -- which is exactly what a stale turn id would produce.
+    throw new AppError("THREAD_NOT_FOUND", `no run ${runId} belongs to cursor agent ${agentId}`);
+  }
   const events = await listRunEvents(store, runId);
   const entries: Array<{ atMs?: number; text: string }> = [];
   for (const event of events) {

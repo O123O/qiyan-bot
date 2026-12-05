@@ -1002,7 +1002,7 @@ test("a turn's reasoning is read back in order, with the moment of each entry", 
         sdkMessage({ type: "thinking", text: "**Submitting probe job**" }, 8_000),
       ],
     },
-  ), "run-1");
+  ), "agent-1", "run-1");
 
   assert.deepEqual(entries, [
     { text: "**Gathering Information**\n\nreading the skill", atMs: 4_000 },
@@ -1016,7 +1016,29 @@ test("a turn that recorded no reasoning reads as an empty trace", async () => {
   const entries = await readTurnTrace(store(
     [{ runId: "run-1", turnNumber: 1, status: "finished", result: "done" }],
     { "run-1": [sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "done" }] } }, 1)] },
-  ), "run-1");
+  ), "agent-1", "run-1");
 
   assert.deepEqual(entries, []);
+});
+
+// The store is opened per WORKSPACE, and two QiYan workers sharing a cwd share it -- that is
+// why `listRuns` filters per row at all. The run id here comes from the caller, so this is the
+// only place that can refuse one belonging to a neighbour.
+test("a run that belongs to another worker is refused, not read", async () => {
+  await assert.rejects(
+    readTurnTrace(store(
+      [{ runId: "run-1", agentId: "agent-2", turnNumber: 1, status: "finished", result: "done" }],
+      { "run-1": [sdkMessage({ type: "thinking", text: "the neighbour's reasoning" }, 1)] },
+    ), "agent-1", "run-1"),
+    (error: AppError) => error.code === "THREAD_NOT_FOUND",
+  );
+});
+
+// A missing run is REPORTED. Answering "this turn recorded no reasoning" for an id that does
+// not resolve states something false about a trace that may well exist.
+test("a run id that resolves to nothing is reported rather than read as silence", async () => {
+  await assert.rejects(
+    readTurnTrace(store([{ runId: "run-1", turnNumber: 1, status: "finished" }], {}), "agent-1", "run-missing"),
+    (error: AppError) => error.code === "THREAD_NOT_FOUND",
+  );
 });

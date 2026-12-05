@@ -118,7 +118,7 @@ async function invoke(host: LocalCursorHost, method: string, params: readonly un
       params[3] as Parameters<typeof host.send>[3],
     );
     case "history": return await host.history(params[0] as string, params[1] as string);
-    case "trace": return await host.trace(params[0] as string, params[1] as string);
+    case "trace": return await host.trace(params[0] as string, params[1] as string, params[2] as string);
     case "models": return await host.models();
     case "agents": return await host.listAgents(params[0] as Parameters<typeof host.listAgents>[0]);
     case "setArchived": return await host.setArchived(

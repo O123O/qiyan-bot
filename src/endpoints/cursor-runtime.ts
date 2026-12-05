@@ -542,7 +542,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const state = this.requireThread(threadId);
     let runId = turnId;
     for (const [run, turn] of state.runTurnIds) if (turn === turnId) { runId = run; break; }
-    const entries = await this.pluginRequest<Array<{ atMs?: number; text: string }>>("trace", [runId, state.cwd]);
+    // The thread id IS the Cursor agent id, which is what makes this scoping free: the host
+    // refuses a run that does not belong to it, so a turn id from another worker's panel reads
+    // as a missing run rather than as that worker's reasoning.
+    const entries = await this.pluginRequest<Array<{ atMs?: number; text: string }>>("trace", [threadId, runId, state.cwd]);
     return { entries: Array.isArray(entries) ? entries : [] };
   }
 
