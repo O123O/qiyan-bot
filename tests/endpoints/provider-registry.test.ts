@@ -22,6 +22,7 @@ test("the built-in providers answer every capability question", () => {
   assert.deepEqual(CODEX_PROVIDER.capabilities, {
     historySource: "rollout",
     supportsGoals: true,
+    goalObjectiveRestated: false,
     settingsPersistNatively: true,
     settingsSettablePerSession: true,
     settableOptions: ["model", "effort"] as const,
@@ -35,6 +36,7 @@ test("the built-in providers answer every capability question", () => {
   assert.deepEqual(CLAUDE_PROVIDER.capabilities, {
     historySource: "ready-work",
     supportsGoals: true,
+    goalObjectiveRestated: false,
     settingsPersistNatively: false,
     settingsSettablePerSession: true,
     settableOptions: ["model", "effort"] as const,
@@ -49,6 +51,8 @@ test("the built-in providers answer every capability question", () => {
     historySource: "plugin",
     // Readable, from the checkpointed conversation state; set and clear have no client call.
     supportsGoals: true,
+    // The model writes the goal, so the objective is its restatement of the request.
+    goalObjectiveRestated: true,
     settingsPersistNatively: false,
     // True: `send({ model })` applies a model to the next turn and the agent keeps it.
     settingsSettablePerSession: true,

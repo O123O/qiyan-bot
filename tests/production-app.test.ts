@@ -59,6 +59,8 @@ import {
   recoverCancelGoalInterrupt,
   interruptCancelledGoalTurn,
   restoredGoalControlIsActive,
+  priorGoalReceipt,
+  restatedGoalOperationVerdict,
   recoverReadyEndpointOwners,
   recoverRemovalOperation,
   recoverableLifecycleEndpointReferences,
@@ -2974,6 +2976,43 @@ test("startup managed recovery acknowledges only the exact ready generation", as
     () => requireManagedRecoveryAcknowledged("publication", "endpoint-a"),
     (error: unknown) => error instanceof AppError && error.code === "ENDPOINT_UNAVAILABLE",
   );
+});
+
+// Cursor stores the MODEL's restatement of an objective, so recovery cannot prove a goal command
+// by comparing text. It proves it by the goal's identity against what was there before dispatch.
+test("a goal command for a restating provider is proven by goal identity, never by wording", () => {
+  const before = { priorGoal: { goalId: "g-old", continuationCount: 4 } };
+  const none = { priorGoal: null };
+  // set: a goal that is not the one before.
+  assert.equal(restatedGoalOperationVerdict("set_goal", before, { goalId: "g-new", status: "active" }), "proven");
+  assert.equal(restatedGoalOperationVerdict("set_goal", none, { goalId: "g-new", status: "complete" }), "proven", "a goal finished at once still proves the set");
+  assert.equal(restatedGoalOperationVerdict("set_goal", before, { goalId: "g-old", status: "active" }), "unproven", "the old goal is not proof");
+  assert.equal(restatedGoalOperationVerdict("set_goal", before, null), "unproven");
+  // No receipt: written right before dispatch and fail-closed, so nothing was sent.
+  assert.equal(restatedGoalOperationVerdict("set_goal", undefined, { goalId: "g-new", status: "active" }), "not_dispatched");
+  assert.equal(restatedGoalOperationVerdict("set_goal", { turnId: "t" }, { goalId: "g-new", status: "active" }), "not_dispatched");
+  // resume: the same goal, active or continued since.
+  assert.equal(restatedGoalOperationVerdict("resume_goal", before, { goalId: "g-old", status: "active", continuationCount: 4 }), "proven");
+  assert.equal(restatedGoalOperationVerdict("resume_goal", before, { goalId: "g-old", status: "paused", continuationCount: 6 }), "proven", "re-paused after being continued");
+  assert.equal(restatedGoalOperationVerdict("resume_goal", before, { goalId: "g-old", status: "paused", continuationCount: 4 }), "unproven");
+  assert.equal(restatedGoalOperationVerdict("resume_goal", before, { goalId: "g-new", status: "active" }), "unproven", "a different goal is not this one resumed");
+  assert.equal(restatedGoalOperationVerdict("resume_goal", none, { goalId: "g-new", status: "active" }), "unproven");
+  // cancel: gone or ended.
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", undefined, null), "proven");
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", undefined, { goalId: "g-old", status: "complete" }), "proven");
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", undefined, { goalId: "g-old", status: "active" }), "unproven");
+  // pause has no prompt that reaches it.
+  assert.equal(restatedGoalOperationVerdict("pause_goal", before, { goalId: "g-old", status: "paused" }), "unproven");
+});
+
+test("the prior goal is recorded only from a real reading", () => {
+  assert.deepEqual(priorGoalReceipt({ goal: null, known: true }), { priorGoal: null });
+  assert.deepEqual(priorGoalReceipt({ goal: { goalId: "g", continuationCount: 3, objective: "x", status: "paused" } }), { priorGoal: { goalId: "g", continuationCount: 3 } });
+  assert.deepEqual(priorGoalReceipt({ goal: { goalId: "g", objective: "x", status: "active" } }), { priorGoal: { goalId: "g", continuationCount: 0 } });
+  // Without a reading there is nothing to prove against, so the command must not be sent.
+  assert.throws(() => priorGoalReceipt({ goal: null, known: false }), /could not be read/u, "unknown is not none");
+  assert.throws(() => priorGoalReceipt(undefined), /could not be read/u);
+  assert.throws(() => priorGoalReceipt({ goal: { objective: "x", status: "active" } }), /no id/u);
 });
 
 test("managed restart preserves only a validated active goal marker", () => {

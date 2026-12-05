@@ -72,6 +72,12 @@ export interface ProviderCapabilities {
   // and the next poll may resolve it. No consumer retries on unknown today; one that did would
   // loop forever here, so it must bound itself by this flag rather than by the reading.
   readonly supportsGoals: boolean;
+  // Whether the stored objective is the provider's RESTATEMENT of the one requested, rather than
+  // the requested text. True for Cursor, where the model writes the goal itself: "each fruit name
+  // I send you" was stored as "each fruit name the user sends". For such a provider an objective
+  // comparison proves nothing, so a goal operation is proven by goal identity instead -- which
+  // needs the goal that was there BEFORE, recorded ahead of dispatch.
+  readonly goalObjectiveRestated: boolean;
 }
 
 export type OptionName = "model" | "effort" | "context_len";
@@ -89,6 +95,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
   capabilities: {
     historySource: "rollout",
     supportsGoals: true,
+    goalObjectiveRestated: false,
     settingsPersistNatively: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
@@ -106,6 +113,7 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
   capabilities: {
     historySource: "ready-work",
     supportsGoals: true,
+    goalObjectiveRestated: false,
     settingsPersistNatively: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
@@ -134,6 +142,7 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // the agent's checkpointed conversation state, which the cursor host decodes. So a goal read
     // answers with what is there, and set/clear refuse by name.
     supportsGoals: true,
+    goalObjectiveRestated: true,
     // Nothing on the far side remembers a setting QiYan asked for and has not yet applied; the
     // runtime applies it on the next send or reports that it could not.
     settingsPersistNatively: false,

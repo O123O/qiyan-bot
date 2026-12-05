@@ -2306,6 +2306,49 @@ export function restoredGoalControlIsActive(value: unknown): boolean {
   return status === "active";
 }
 
+// The goal that was there before a goal command, recorded ahead of dispatch for a provider whose
+// stored objective is a restatement (`goalObjectiveRestated`). It is what lets recovery tell the
+// goal a set CREATED from the goal it replaced.
+export interface PriorGoalReceipt {
+  priorGoal: { goalId: string; continuationCount: number } | null;
+}
+
+export function priorGoalReceipt(reading: unknown): PriorGoalReceipt {
+  const answer = reading as { goal?: { goalId?: unknown; continuationCount?: unknown } | null; known?: unknown } | undefined;
+  const goal = answer?.known === false ? undefined : answer?.goal;
+  if (goal === undefined) throw new AppError("OPERATION_FAILED", "the worker's current goal could not be read before changing it");
+  if (goal === null) return { priorGoal: null };
+  if (typeof goal.goalId !== "string") throw new AppError("OPERATION_FAILED", "the worker's current goal carries no id to prove a change against");
+  return { priorGoal: { goalId: goal.goalId, continuationCount: typeof goal.continuationCount === "number" ? goal.continuationCount : 0 } };
+}
+
+// Recovery's verdict on a goal command for a provider that restates objectives, by goal IDENTITY:
+//
+//   set     a goal exists whose id is not the one recorded before dispatch
+//   resume  the same goal, active again or continued since (the backend re-pauses an idle goal
+//           within a few continuations, so `active` alone misses a resume that worked)
+//   cancel  no goal, or the goal ended -- Cursor's cancel leaves it `complete`
+//
+// `not_dispatched` when the receipt is absent: it is written immediately before dispatch and the
+// write fails closed, so its absence proves the command was never sent.
+export function restatedGoalOperationVerdict(
+  kind: "set_goal" | "resume_goal" | "cancel_goal" | "pause_goal",
+  receipt: unknown,
+  goal: { goalId?: unknown; status?: unknown; continuationCount?: unknown } | null | undefined,
+): "proven" | "unproven" | "not_dispatched" {
+  if (kind === "cancel_goal") return goal === null || goal?.status === "complete" ? "proven" : "unproven";
+  if (kind === "pause_goal") return "unproven";
+  const prior = receipt && typeof receipt === "object" && Object.hasOwn(receipt, "priorGoal")
+    ? (receipt as PriorGoalReceipt).priorGoal
+    : undefined;
+  if (prior === undefined) return "not_dispatched";
+  if (!goal || typeof goal.goalId !== "string") return "unproven";
+  if (kind === "set_goal") return goal.goalId !== prior?.goalId ? "proven" : "unproven";
+  if (prior === null || goal.goalId !== prior.goalId) return "unproven";
+  const count = typeof goal.continuationCount === "number" ? goal.continuationCount : 0;
+  return goal.status === "active" || count > prior.continuationCount ? "proven" : "unproven";
+}
+
 export async function recoverCancelGoalInterrupt(options: {
   requested: boolean;
   checkpoint?: { turnId?: string | null };
@@ -5304,7 +5347,8 @@ export async function buildProductionApp(
         await renderDashboardSafely();
         return result;
       },
-      set_goal: async (args) => {
+      set_goal: async (args, context) => {
+        await recordPriorGoal(args.nickname, context);
         const result = await sessions.setGoal(
           args.nickname,
           args.objective,
@@ -5323,7 +5367,8 @@ export async function buildProductionApp(
         await renderDashboardSafely();
         return result;
       },
-      resume_goal: async (args) => {
+      resume_goal: async (args, context) => {
+        await recordPriorGoal(args.nickname, context);
         const result = await sessions.resumeGoal(
           args.nickname,
           () => armGoalControl(args.nickname),
@@ -5583,6 +5628,14 @@ export async function buildProductionApp(
       status: String(goal.status ?? "unknown"),
       token_budget: typeof goal.tokenBudget === "number" ? goal.tokenBudget : typeof goal.token_budget === "number" ? goal.token_budget : null,
     }, updatedAt, sequence, updatedAt);
+  }
+
+  // For a provider that restates objectives, the goal a command is about to replace, written into
+  // the operation before anything is sent -- the only evidence recovery can prove the command by.
+  async function recordPriorGoal(nickname: string, context: { checkpoint(receipt: unknown): void }): Promise<void> {
+    const session = registry.get(nickname);
+    if (!session || providerRegistry.describe(session.endpoint)?.capabilities.goalObjectiveRestated !== true) return;
+    context.checkpoint(priorGoalReceipt(await sessions.getGoal(nickname)));
   }
 
   function setGoalControlled(nickname: string, controlled: boolean): void {
@@ -6644,7 +6697,16 @@ export async function buildProductionApp(
               }).then(() => undefined),
             });
           }
-          const proven = operation.kind === "set_goal" ? goal?.objective === args.objective && goal?.status === "active" && actualBudget === (args.token_budget ?? null)
+          const restated = providerRegistry.describe(session.endpoint)?.capabilities.goalObjectiveRestated === true;
+          const verdict = restated
+            ? restatedGoalOperationVerdict(operation.kind as "set_goal" | "resume_goal" | "cancel_goal" | "pause_goal", operation.receipt, goal)
+            : undefined;
+          if (verdict === "not_dispatched") {
+            failRecoveredNoEffect(operation.id, "goal command was never sent to the worker");
+            return;
+          }
+          const proven = verdict !== undefined ? verdict === "proven" && cancelInterruptProven
+            : operation.kind === "set_goal" ? goal?.objective === args.objective && goal?.status === "active" && actualBudget === (args.token_budget ?? null)
             : operation.kind === "pause_goal" ? goal?.status === "paused"
               : operation.kind === "resume_goal" ? goal?.status === "active"
                 // `cancel_goal` is proven only by an ANSWER of "no goal", never by a read that
