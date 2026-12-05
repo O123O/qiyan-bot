@@ -440,12 +440,19 @@ export function applyWorkerSnapshot(
   const liveTerminalStatus = new Map(state.terminalTurns.map((turn) => [turn.turnId, turn.status]));
   const initialSnapshot = state.initialHistoryPending;
   const fullyObserved = new Set(state.observedTurnIds);
-  // A status line whose turn is no longer open is dead, whatever happened to the event that
-  // would have cleared it. `turn-completed` is the normal path, but a reconnect that comes back
-  // with a replay gap discards the missed events -- `acknowledgeWorkerSubscription` jumps
-  // `lastSeq` to the latest -- so a turn that finished during the outage would otherwise leave
-  // the row up forever, spinner and all, asserting activity that ended minutes ago.
-  if (state.status && !snapshot.openTurnIds.includes(state.status.turnId)) {
+  // A status line whose turn has ENDED is dead, whatever happened to the event that would have
+  // cleared it. `turn-completed` is the normal path, but a reconnect that comes back with a
+  // replay gap discards the missed events -- `acknowledgeWorkerSubscription` jumps `lastSeq` to
+  // the latest -- so a turn that finished during the outage would otherwise leave the row up
+  // forever, spinner and all, asserting activity that ended minutes ago.
+  //
+  // The test is `terminalTurnIds`, not absence from `openTurnIds`. Every snapshot is ONE PAGE:
+  // its open set lists only the turns that page happens to carry, so an older page -- scrolled
+  // back to, or fetched by the backfill loop without anyone asking -- names no running turn at
+  // all. Reading that as "the turn ended" blanks the liveness row for a turn that is still
+  // going, which is the symptom this row exists to prevent. Absence from a bounded page is not
+  // evidence; `terminalTurnIds` is a statement that the turn finished.
+  if (state.status && snapshot.terminalTurnIds.includes(state.status.turnId)) {
     const { status: _ended, ...withoutStatus } = state;
     state = withoutStatus;
   }

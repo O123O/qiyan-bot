@@ -742,3 +742,22 @@ test("a stored turn keyed by the run id duplicates the answer, at the top", () =
   assert.deepEqual(state.recoveredTurnIds, [], "recovery cannot confirm: the id it waits for is not in the snapshot");
   assert.deepEqual(state.pendingRecoveryTurnIds, ["ctx:call"], "so the finished turn stays pending and is re-fetched");
 });
+
+// Each snapshot is one page. Paging BACK -- by scrolling, or by the backfill loop that runs on
+// its own -- hands this function a page that cannot possibly mention the running turn, and a
+// clear keyed on "not in openTurnIds" would read that as the turn having ended and blank the
+// row mid-turn. Cursor's reasoning arrives every few seconds at the median but went 364s
+// between lines on a measured real turn, so the row would stay blank for minutes.
+test("an older history page does not retire the status line of a turn that is still running", () => {
+  let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "cursor", ids.requestId), ids.subscriptionId);
+  state = receiveWorkerEvent(state, envelope({ kind: "status-updated", turnId: "live", text: "**Reading The Store**", atMs: 1000 }));
+  assert.equal(state.status?.text, "**Reading The Store**");
+
+  state = applyWorkerSnapshot(state, { messages: [], hasOlder: true, terminalTurnIds: ["old-1", "old-2"], openTurnIds: [] }, undefined, true);
+  assert.deepEqual(state.status, { turnId: "live", text: "**Reading The Store**", atMs: 1000 }, "an older page says nothing about the live turn");
+
+  // A page that does say the turn ended retires it -- this is the replay-gap case, where the
+  // `turn-completed` event itself was dropped and the snapshot is the only witness.
+  state = applyWorkerSnapshot(state, { messages: [], hasOlder: true, terminalTurnIds: ["live"], openTurnIds: [] });
+  assert.equal(state.status, undefined);
+});
