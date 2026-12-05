@@ -22,7 +22,28 @@ export type CursorSessionEvent =
   // without it the two views of one turn are two turns, and the owner's panel shows every
   // answer twice.
   | { type: "turn/completed"; sessionId: string; at: number; uuid?: string; runId?: string; status: "completed" | "failed" | "interrupted"; result?: Record<string, unknown> }
-  | { type: "content/assistant"; sessionId: string; at: number; message: Record<string, unknown> };
+  | { type: "content/assistant"; sessionId: string; at: number; message: Record<string, unknown> }
+  // A tool the model ran. Forwarded because it is the ONLY message boundary Cursor gives:
+  // the SDK streams token-level deltas with no message id (`SDKAssistantMessage.message` is
+  // `{ role, content }` and carries none), so without this the whole turn is one message.
+  // Measured on a run that narrates between reads -- three text runs, each ended by a tool:
+  //
+  //   assistant x12  "Narrating step one, then reading `alpha.txt`."
+  //   tool_call      glob     running -> completed
+  //   tool_call      read     running -> completed
+  //   assistant x8   "Step two: reading beta.txt now."
+  //   tool_call      read     running -> completed
+  //   assistant x56  "Step three: here are both files..."
+  //
+  // `status` is the SDK's own: "running" | "completed" | "error" (messages.d.ts:42-55).
+  | {
+    type: "content/tool";
+    sessionId: string;
+    at: number;
+    callId: string;
+    name: string;
+    status: string;
+  };
 
 export interface CursorSessionStatus {
   sessionId: string;
@@ -292,6 +313,26 @@ export class CursorSession {
     }
     if (event.type === "assistant" && event.message) {
       this.emit({ type: "content/assistant", sessionId: this.options.sessionId, at: this.now, message: event.message });
+      return;
+    }
+    // Dropped once, which is why a turn that spent thirteen minutes in tool calls showed the
+    // owner nothing after its first sentence and read as dead. Forwarded now as the boundary
+    // that closes the open message, so each run of narration lands the moment the model moves
+    // on rather than at the end of the turn.
+    if (event.type === "tool_call") {
+      const callId = typeof event.call_id === "string" ? event.call_id : undefined;
+      const name = typeof event.name === "string" ? event.name : undefined;
+      // No id is no boundary: a call that cannot be told apart from the next one would close
+      // the open message twice and split one sentence in half. Left alone rather than guessed.
+      if (callId === undefined || name === undefined) return;
+      this.emit({
+        type: "content/tool",
+        sessionId: this.options.sessionId,
+        at: this.now,
+        callId,
+        name,
+        status: typeof event.status === "string" ? event.status : "running",
+      });
       return;
     }
     if (event.type === "system" && event.subtype === "init") {

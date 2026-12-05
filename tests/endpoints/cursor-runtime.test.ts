@@ -68,6 +68,11 @@ class FakePlugin implements CursorPluginClient {
   finish(sessionId: string, uuid: string, status: "completed" | "failed" | "interrupted" = "completed", runId?: string): void {
     this.emit({ type: "turn/completed", sessionId, at: 0, uuid, status, ...(runId ? { runId } : {}) });
   }
+  // A tool the model ran. The SDK reports each call at least twice -- "running", then
+  // "completed" -- and only the first frame is a message boundary.
+  tool(sessionId: string, callId: string, status = "running", name = "read"): void {
+    this.emit({ type: "content/tool", sessionId, at: 0, callId, name, status });
+  }
   emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
 }
 
@@ -138,7 +143,8 @@ test("a turn is announced, streamed and settled with the caller's own id", async
 // Cursor streams TOKEN-LEVEL deltas, not messages: one short answer arrived as 66 parts in a
 // real run. Completing an item per part published one message per fragment -- the owner's panel
 // showed "Hi! How can I" and "help you today?" as two separate messages of a single turn. A
-// delta streams into ONE open item; exactly one completion follows, carrying the whole answer.
+// delta streams into ONE open item. What ends that item is a tool call or the turn settling --
+// never a fragment boundary -- so an uninterrupted answer is still exactly one message.
 test("streamed deltas become one message, not one message per fragment", async () => {
   const { endpoint, plugin, notes } = await runtime();
   const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
@@ -161,13 +167,111 @@ test("streamed deltas become one message, not one message per fragment", async (
   plugin.finish(session, "t1", "completed");
 
   const completions = notes.filter((note) => note.method === "item/completed");
-  assert.equal(completions.length, 1, "one message for the turn, whatever the fragment count");
+  assert.equal(completions.length, 1, "one message for an uninterrupted answer, whatever the fragment count");
   assert.deepEqual(completions[0]!.params.item,
     { type: "agentMessage", id: "t1:0", text: "Hi! How can I help you today?", phase: "final_answer" });
   // The terminal carries the same single item, so a client that rebuilds from it agrees with
   // the one that followed the stream.
   const completed = notes.find((note) => note.method === "turn/completed")!;
   assert.deepEqual(completed.params.turn.items, [completions[0]!.params.item]);
+});
+
+// Measured against a real run that narrates between reads. Three runs of text, each ended by a
+// tool call, and the SDK publishes no message id -- so the tool call is the only thing that says
+// "that sentence is finished":
+//
+//   assistant x12  "Narrating step one, then reading `alpha.txt`."
+//   tool_call      glob  running -> completed
+//   tool_call      read  running -> completed
+//   assistant x8   "Step two: reading beta.txt now."
+//   tool_call      read  running -> completed
+//   assistant x56  "Step three: here are both files..."
+//
+// Keyed on one open item per turn, that was ONE message delivered when the turn ended. On a
+// worker measured mid-incident, the turn ran thirteen minutes and the owner saw nothing after
+// the first sentence.
+test("each run of text is its own message, published when the model moves on", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "t1", input: [{ text: "go" }] });
+
+  plugin.say(session, "Narrating step one,");
+  plugin.say(session, " then reading alpha.txt.");
+  plugin.tool(session, "call-1", "running", "glob");
+
+  // Published NOW -- not at settle. This is the whole point: the owner reads it while the
+  // worker is still working.
+  const first = notes.filter((note) => note.method === "item/completed");
+  assert.equal(first.length, 1);
+  assert.deepEqual(first[0]!.params.item,
+    { type: "agentMessage", id: "t1:0", text: "Narrating step one, then reading alpha.txt.", phase: "response" });
+
+  plugin.tool(session, "call-1", "completed", "glob");
+  plugin.tool(session, "call-2", "running", "read");
+  plugin.tool(session, "call-2", "completed", "read");
+  assert.equal(notes.filter((note) => note.method === "item/completed").length, 1,
+    "a tool call with no text since the last one closes nothing");
+
+  plugin.say(session, "Step two: reading beta.txt now.");
+  plugin.tool(session, "call-3", "running", "read");
+  plugin.say(session, "Step three: here are both files.");
+
+  // The second message streams into its OWN item, so the panel never appends it to the first.
+  assert.deepEqual(
+    notes.filter((note) => note.method === "item/agentMessage/delta").map((note) => note.params.itemId),
+    ["t1:0", "t1:0", "t1:1", "t1:2"],
+  );
+
+  plugin.finish(session, "t1", "completed");
+  const items = notes.find((note) => note.method === "turn/completed")!.params.turn.items;
+  assert.deepEqual(items.map((item: any) => [item.id, item.text, item.phase]), [
+    ["t1:0", "Narrating step one, then reading alpha.txt.", "response"],
+    ["t1:1", "Step two: reading beta.txt now.", "response"],
+    // Only settling can say which message was the answer, so only settling assigns this.
+    ["t1:2", "Step three: here are both files.", "final_answer"],
+  ]);
+});
+
+test("a message already published is not doubled by the turn ending", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "t1", input: [{ text: "go" }] });
+
+  plugin.say(session, "first");
+  plugin.tool(session, "call-1");
+  plugin.say(session, "second");
+  plugin.finish(session, "t1", "completed");
+
+  const completions = notes.filter((note) => note.method === "item/completed");
+  // Re-emitted at settle with the SAME id and text, which a consumer upserts. The terminal has
+  // to carry the whole turn, so the alternative -- emitting only what settling closed -- would
+  // hand a client rebuilding from the terminal a turn missing its first message.
+  assert.deepEqual(completions.map((note) => [note.params.item.id, note.params.item.text]),
+    [["t1:0", "first"], ["t1:0", "first"], ["t1:1", "second"]]);
+});
+
+test("a tool call before anything is said publishes no empty message", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "t1", input: [{ text: "go" }] });
+
+  // The measured ordering: sixteen thinking events and a tool call before the first word.
+  plugin.tool(session, "call-1");
+  assert.equal(notes.some((note) => note.method === "item/completed"), false);
+
+  plugin.say(session, "done");
+  plugin.finish(session, "t1", "completed");
+  assert.deepEqual(
+    notes.filter((note) => note.method === "item/completed").map((note) => note.params.item.id),
+    ["t1:0"],
+    "and the first thing actually said is still the turn's first message",
+  );
 });
 
 // The SDK runs one turn per agent. A queue here would be QiYan's own invention, and one the

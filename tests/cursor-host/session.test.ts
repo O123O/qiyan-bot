@@ -936,3 +936,38 @@ test("a store that cannot be read does not stop a resume, and says so to the ope
   assert.match(said[0]!, /agent-kept/u);
   assert.match(said[0]!, /store is locked/u);
 });
+
+// Dropped once, and that drop is why a Cursor turn reads as dead. The SDK's event vocabulary is
+// `system`, `thinking`, `assistant`, `tool_call`, `result`; this host forwarded only the first,
+// third and last, so everything a turn did between sentences was invisible. A tool call is also
+// the ONLY message boundary Cursor publishes -- `SDKAssistantMessage.message` is `{ role,
+// content }` and carries no id -- so without it the runtime cannot tell one sentence from the
+// next. Measured on a real run: three text runs, each ended by a tool call.
+test("a tool call is forwarded, in the SDK's own vocabulary", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "read the file");
+  const run = fake.agents[0]!.runs[0]!;
+
+  run.push({ type: "tool_call", call_id: "call-1", name: "read", status: "running", args: { path: "a.txt" } });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const tools = events.filter((event) => event.type === "content/tool");
+  assert.deepEqual(tools.map((event) => [(event as any).callId, (event as any).name, (event as any).status]),
+    [["call-1", "read", "running"]]);
+});
+
+test("a tool call that cannot be told apart from the next one is left alone", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "go");
+  const run = fake.agents[0]!.runs[0]!;
+
+  // No `call_id`: forwarding it would close the open message twice on one call, splitting a
+  // sentence in half. A boundary that cannot be identified is not a boundary.
+  run.push({ type: "tool_call", name: "read", status: "running" });
+  run.push({ type: "tool_call", call_id: "call-2", status: "running" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  assert.deepEqual(events.filter((event) => event.type === "content/tool"), []);
+});

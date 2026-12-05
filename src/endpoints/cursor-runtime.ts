@@ -56,6 +56,9 @@ interface ThreadState {
   sessionId: string;
   running: string[];
   items: Map<string, Array<{ type: string; id: string; text: string; phase: string }>>;
+  // The message currently being streamed, per turn. Absent once a tool call closes it, which is
+  // what makes the NEXT run of text a new message instead of more of the old one.
+  openItem: Map<string, string>;
   // Cursor's run id for each turn THIS process ran, against the turn id QiYan gave that turn.
   //
   // The two views of one turn are keyed differently -- the live stream by the id the caller
@@ -236,7 +239,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("ENDPOINT_UNAVAILABLE", "cursor agent was created without an id to resume it by");
     }
     this.threads.set(agentId, {
-      cwd, sessionId, running: [], items: new Map(), runTurnIds: new Map(), generation: 0,
+      cwd, sessionId, running: [], items: new Map(), openItem: new Map(), runTurnIds: new Map(), generation: 0,
       ...(threadSource === undefined ? {} : { threadSource }),
     });
     return this.threadView(agentId, cwd);
@@ -249,7 +252,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (existing) return this.threadView(threadId, existing.cwd);
     const sessionId = randomUUID();
     await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
-    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), runTurnIds: new Map(), generation: 0 });
+    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), runTurnIds: new Map(), generation: 0 });
     return this.threadView(threadId, cwd);
   }
 
@@ -546,7 +549,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // meet, so a Cursor-shaped event never reaches anything above.
   private static readonly EVENT_TYPES = new Set([
     "session/init", "session/error", "session/closed", "turn/accepted", "turn/completed",
-    "content/assistant", "session/compacted", "task/set",
+    "content/assistant", "content/tool", "session/compacted", "task/set",
   ]);
 
   private project(event: CursorSessionEvent): void {
@@ -589,12 +592,44 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // really two messages, they will join without a separator, and the fix is a boundary --
       // which needs something from the SDK to key on that does not exist today.
       const items = state.items.get(turnId) ?? [];
-      const itemId = `${turnId}:0`;
-      const open = items[0];
-      if (open) open.text += text;
-      else items.push({ type: "agentMessage", id: itemId, text, phase: "response" });
+      // One item per RUN OF TEXT, not per turn. A tool call closes the open one (see
+      // `content/tool`), so the next delta starts a new message -- which is what the model
+      // actually said: three sentences separated by reads are three messages, not one.
+      let itemId = state.openItem.get(turnId);
+      let open = itemId === undefined ? undefined : items.find((item) => item.id === itemId);
+      if (!open) {
+        itemId = `${turnId}:${items.length}`;
+        open = { type: "agentMessage", id: itemId, text: "", phase: "response" };
+        items.push(open);
+        state.openItem.set(turnId, itemId);
+      }
+      open.text += text;
       state.items.set(turnId, items);
       this.emitter.emit("notification", "item/agentMessage/delta", { threadId, turnId, itemId, delta: text });
+      return;
+    }
+    // The boundary. Cursor publishes no message id, so a tool call is the only thing that says
+    // "that sentence is finished" -- and publishing it HERE rather than at settle is the whole
+    // point: the owner reads what the worker said while it is still working, instead of a wall
+    // of text when the turn ends. Measured on a real worker, a turn spent thirteen minutes in
+    // tool calls with nothing on screen after its first sentence.
+    if (event.type === "content/tool") {
+      const state = this.threads.get(threadId);
+      const turnId = state?.running[0];
+      if (!state || !turnId) return;
+      // Only the first frame of a call closes anything. The SDK reports a call twice or more
+      // ("running" then "completed", and measured duplicates of each), and closing on every
+      // frame would end a message that has already been ended -- or worse, split the text that
+      // arrives between two frames of the SAME call into two messages.
+      if (event.status !== "running") return;
+      const itemId = state.openItem.get(turnId);
+      if (itemId === undefined) return;
+      state.openItem.delete(turnId);
+      const item = (state.items.get(turnId) ?? []).find((entry) => entry.id === itemId);
+      // Empty text is not a message. An item can be open with nothing in it only if a delta
+      // arrived empty, and publishing that would put a blank bubble in the panel.
+      if (!item || item.text.length === 0) return;
+      this.emitter.emit("notification", "item/completed", { threadId, turnId, item });
       return;
     }
     if (event.type === "turn/completed" && event.uuid) {
@@ -657,9 +692,12 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     state.lastTurnId = turnId;
     const items = finalAnswer(state.items.get(turnId) ?? [], status);
     state.items.delete(turnId);
-    // The turn's text was streamed as deltas into an item nothing has completed yet. This is
-    // that item's completion -- one per turn, carrying the whole answer -- and it has to precede
-    // the terminal below, because the terminal is what stops the relay waiting for more.
+    state.openItem.delete(turnId);
+    // Completions for the whole turn. The messages a tool call already closed are re-emitted
+    // unchanged -- same id, same text, so a consumer upserts and nothing doubles -- and the
+    // LAST one is emitted here for the first time, carrying the `final_answer` phase that only
+    // settling can assign. It has to precede the terminal below, because the terminal is what
+    // stops the relay waiting for more.
     for (const item of items) this.emitter.emit("notification", "item/completed", { threadId, turnId, item });
     // The terminal carries the turn's text when this endpoint streamed it, so the relay reads
     // what Cursor actually said rather than going looking for a transcript it cannot read.

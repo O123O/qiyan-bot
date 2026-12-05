@@ -672,6 +672,20 @@ var CursorSession = class {
       this.emit({ type: "content/assistant", sessionId: this.options.sessionId, at: this.now, message: event.message });
       return;
     }
+    if (event.type === "tool_call") {
+      const callId = typeof event.call_id === "string" ? event.call_id : void 0;
+      const name = typeof event.name === "string" ? event.name : void 0;
+      if (callId === void 0 || name === void 0) return;
+      this.emit({
+        type: "content/tool",
+        sessionId: this.options.sessionId,
+        at: this.now,
+        callId,
+        name,
+        status: typeof event.status === "string" ? event.status : "running"
+      });
+      return;
+    }
     if (event.type === "system" && event.subtype === "init") {
       this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { ...event } });
     }
