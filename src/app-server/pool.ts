@@ -237,8 +237,14 @@ export class AppServerPool {
         // small scalar discriminants read as `error.details?.x`, and passing { cause } there
         // leaves the NATIVE `error.cause` undefined while hiding the error where nobody looks.
         // Same idiom as manager.ts, which keeps the two channels deliberately separate.
+        // The reason goes in the MESSAGE as well as in `cause`. Carrying it only on `cause` put
+        // it somewhere nothing reads: the web UI, the chat relays and the operational log all
+        // render `error.message`, so an owner whose send failed saw "uncertain" and nothing
+        // else, and neither did the journal. That is the one thing an operator cannot act on.
+        const reason = error instanceof Error ? error.message : String(error);
         throw Object.assign(
-          new AppError("OPERATION_UNCERTAIN", "turn/start outcome is uncertain; history reconciliation was not started"),
+          new AppError("OPERATION_UNCERTAIN",
+            `turn/start outcome is uncertain; history reconciliation was not started: ${reason}`),
           { cause: error },
         );
       }
