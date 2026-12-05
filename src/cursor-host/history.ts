@@ -31,6 +31,16 @@ export interface CursorHistoryTurn {
     readonly text: string;
     readonly phase: string;
     readonly content?: unknown;
+    // The ITEM's own moment, epoch milliseconds, from the event that carried it.
+    //
+    // Without one the panel falls back to the TURN's times, and a steer is the case that
+    // breaks: the owner's message is recorded inside the run that was already running, so it
+    // inherits a start from long before it was typed. It then sorts above answers written
+    // hours earlier, and -- because the panel reunites a pending message with its reloaded
+    // self only when the reloaded row is not OLDER -- the pending bubble never matches, so the
+    // owner sees everything they steered in twice. Measured on a real worker: a 27-minute turn
+    // steered 20 minutes in, whose request item claimed the turn's start.
+    readonly atMs?: number;
   }>;
 }
 
@@ -71,7 +81,9 @@ export interface LocalAgentStoreLike {
   };
   readonly runEvents: {
     list(input: { runId: string; afterOffset?: string | null; limit?: number }): Promise<{
-      items: ReadonlyArray<{ payload: unknown; offset?: string }>;
+      // `createdAt` is the store's own column on every event row, checked against a real store.
+      // It is the ONLY per-item moment available: the SDK's message records carry no time.
+      items: ReadonlyArray<{ payload: unknown; offset?: string; createdAt?: unknown }>;
       nextOffset?: string;
     }>;
   };
@@ -346,7 +358,21 @@ function findExchange(
 }
 
 // The owner's own words for a run, from the first user message in its event stream.
-function requestText(events: ReadonlyArray<{ payload: unknown }>): string {
+// One stored run event. `createdAt` is the store's own column -- every row has one, checked
+// against a real store rather than assumed -- and it is the only per-item moment there is: the
+// SDK's message records carry no timestamp of their own.
+interface StoredEvent {
+  readonly payload: unknown;
+  readonly createdAt?: unknown;
+}
+
+function eventMs(event: StoredEvent): number | undefined {
+  // `createdAt` is `unknown` here on purpose: it is the store's column, not something the SDK
+  // declares on an event, so it is checked rather than trusted to be a number.
+  return typeof event.createdAt === "number" ? epochMs(event.createdAt) : undefined;
+}
+
+function requestText(events: ReadonlyArray<StoredEvent>): { text: string; atMs?: number } {
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null) continue;
@@ -354,17 +380,18 @@ function requestText(events: ReadonlyArray<{ payload: unknown }>): string {
     if (typeof message !== "object" || message === null) continue;
     const typed = message as { type?: unknown; message?: { role?: unknown; content?: unknown } };
     if (typed.type !== "user") continue;
+    const at = eventMs(event);
     const content = typed.message?.content;
-    if (typeof content === "string") return content;
+    if (typeof content === "string") return { text: content, ...(at === undefined ? {} : { atMs: at }) };
     if (!Array.isArray(content)) continue;
     const text = content
       .map((part) => (typeof part === "object" && part !== null && typeof (part as { text?: unknown }).text === "string"
         ? (part as { text: string }).text
         : ""))
       .join("");
-    if (text.length > 0) return text;
+    if (text.length > 0) return { text, ...(at === undefined ? {} : { atMs: at }) };
   }
-  return "";
+  return { text: "" };
 }
 
 // What the worker said. The run's own `result` is preferred: the SDK declares it on both
@@ -373,7 +400,10 @@ function requestText(events: ReadonlyArray<{ payload: unknown }>): string {
 // are their own `SDKSummaryMessage`). Checked at `@cursor/sdk/dist/esm/run.d.ts:44-50` and
 // `store/local-agent-store.d.ts:11-19` rather than assumed. The streamed assistant messages are the fallback, because a run that ended without
 // a result still said things, and reporting nothing would be a transcript that lies by omission.
-function answerTexts(result: string | null | undefined, events: ReadonlyArray<{ payload: unknown }>): string[] {
+function answerTexts(
+  result: string | null | undefined,
+  events: ReadonlyArray<StoredEvent>,
+): Array<{ text: string; atMs?: number }> {
   // THE STREAMED PARTS ARE TOKEN-LEVEL DELTAS, NOT MESSAGES. Measured against a real stored run:
   // one short answer arrived as 66 parts -- "No", " personal", " Git", "/de", "velopment". An
   // earlier version pushed each part as its own turn item, so the owner's panel showed 66
@@ -391,15 +421,19 @@ function answerTexts(result: string | null | undefined, events: ReadonlyArray<{ 
   // -- with the narration before it absent. Returning it alone was a transcript that dropped
   // everything the worker said before its final sentence. It stays as the fallback for a run
   // whose events are gone, where one message is better than none.
-  const texts: string[] = [];
+  // Each message carries the moment of the LAST event that fed it -- when it was finished, not
+  // when it began -- so the panel orders it where it actually belongs among the turn's items.
+  const texts: Array<{ text: string; atMs?: number }> = [];
   // Call ids already used as a boundary, so a repeat frame of one call closes nothing. The same
   // rule as the live stream's, and it has to be the same: cursor-runtime gates `content/tool` on
   // the call id too, and a view that split a turn differently would key its items differently.
   const boundaries = new Set<string>();
   let open = "";
+  let openAt: number | undefined;
   const close = (): void => {
-    if (open.length > 0) texts.push(open);
+    if (open.length > 0) texts.push({ text: open, ...(openAt === undefined ? {} : { atMs: openAt }) });
     open = "";
+    openAt = undefined;
   };
   for (const event of events) {
     const payload = event.payload;
@@ -427,12 +461,13 @@ function answerTexts(result: string | null | undefined, events: ReadonlyArray<{ 
       if (typeof part === "object" && part !== null && (part as { type?: unknown }).type === "text"
         && typeof (part as { text?: unknown }).text === "string") {
         open += (part as { text: string }).text;
+        openAt = eventMs(event) ?? openAt;
       }
     }
   }
   close();
   if (texts.length > 0) return texts;
-  return typeof result === "string" && result.length > 0 ? [result] : [];
+  return typeof result === "string" && result.length > 0 ? [{ text: result }] : [];
 }
 
 // Whether this run is a compaction rather than a turn of the conversation, and whether that
@@ -535,8 +570,8 @@ export async function listRuns(store: LocalAgentStoreLike, agentId: string): Pro
 async function listRunEvents(
   store: LocalAgentStoreLike,
   runId: string,
-): Promise<ReadonlyArray<{ payload: unknown }>> {
-  const collected: Array<{ payload: unknown; offset?: string }> = [];
+): Promise<ReadonlyArray<StoredEvent>> {
+  const collected: Array<StoredEvent & { offset?: string }> = [];
   let afterOffset: string | undefined;
   const walked = new Set<string>();
   for (;;) {
@@ -590,12 +625,17 @@ export async function readAgentHistory(
   // a long worker's reload cost memory in proportion to its whole history; these two strings
   // are what the turns are built from either way. Same reads as before, ordered so the matcher
   // can see them.
-  const read = new Map<string, { request: string; answers: string[]; summarized: boolean; completed: boolean }>();
+  const read = new Map<string, {
+    request: { text: string; atMs?: number };
+    answers: Array<{ text: string; atMs?: number }>;
+    summarized: boolean;
+    completed: boolean;
+  }>();
   for (const run of ordered) {
     const events = await listRunEvents(store, run.runId);
     const outcome = summaryOutcome(events);
     read.set(run.runId, {
-      request: outcome.summarized ? "" : requestText(events),
+      request: outcome.summarized ? { text: "" } : requestText(events),
       answers: outcome.summarized ? [] : answerTexts(run.result, events),
       ...outcome,
     });
@@ -604,7 +644,7 @@ export async function readAgentHistory(
   // transcript holds no exchange for them, so leaving them in would let the positional pass hand
   // one of them the next prompt in the file and shift every later turn's prompt by one.
   const requests = matchRequests(ordered.filter((run) => !read.get(run.runId)?.summarized),
-    options.transcript ?? [], (runId) => read.get(runId)?.request ?? "");
+    options.transcript ?? [], (runId) => read.get(runId)?.request.text ?? "");
   for (const run of ordered) {
     const own = read.get(run.runId);
     // The event stream FIRST, and Cursor's transcript when it has nothing.
@@ -614,7 +654,7 @@ export async function readAgentHistory(
     // only ids. So every reload rebuilt the panel out of the worker's replies alone and the
     // owner's own messages vanished. The event stream is still consulted first because a
     // version of the SDK that does record the prompt there needs no transcript to be right.
-    const items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown }> = [];
+    const items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown; atMs?: number }> = [];
     if (own?.completed) {
       // The boundary itself, under the item type the rest of QiYan already means by it: the
       // compaction tool waits for a `contextCompaction` item to appear after the turn it
@@ -645,18 +685,23 @@ export async function readAgentHistory(
       });
       continue;
     }
-    const request = (own?.request ?? "") || requests.get(run.runId) || "";
+    const request = (own?.request.text ?? "") || requests.get(run.runId) || "";
     if (request.length > 0) {
+      // The owner's own moment when the stream recorded one. A request taken from Cursor's
+      // transcript instead has none, and falls back to the turn's start as before -- which is
+      // right for it, because a transcript request is the one that STARTED the turn.
+      const requestAt = own?.request.text === request ? own.request.atMs : undefined;
       // A userMessage carries `content` as typed parts, NOT a bare `text` field: the reader that
       // serves the owner's transcript reads `item.content` for a user message and `item.text`
       // for an agent one, and an item in the wrong shape is dropped without a word.
       items.push({
         type: "userMessage", id: `${run.runId}:request`, text: request, phase: "request",
         content: [{ type: "text", text: request }],
+        ...(requestAt === undefined ? {} : { atMs: requestAt }),
       });
     }
     const answers = [...(own?.answers ?? [])];
-    if (answers.length === 0 && endedBadly(run.status)) answers.push(failureText(run));
+    if (answers.length === 0 && endedBadly(run.status)) answers.push({ text: failureText(run) });
     // EVERY message of a finished turn is phased `final_answer`, not just the last.
     //
     // The phase is what the relay delivers on: it takes the `final_answer` items and posts one
@@ -665,9 +710,10 @@ export async function readAgentHistory(
     // turn was one joined message. Marking only the last would have turned splitting into a
     // silent loss: Slack would get "Step three: here are both files" and never the two
     // sentences before it.
-    answers.forEach((text, index) => {
+    answers.forEach((answer, index) => {
       items.push({
-        type: "agentMessage", id: `${run.runId}:${index}`, text,
+        type: "agentMessage", id: `${run.runId}:${index}`, text: answer.text,
+        ...(answer.atMs === undefined ? {} : { atMs: answer.atMs }),
         // Gated on the TURN's terminal, which is what the live side gates on
         // (cursor-runtime's `finalAnswer` marks nothing unless the turn `completed`), so a
         // turn read from the store carries the phases it carried while it streamed. A run that

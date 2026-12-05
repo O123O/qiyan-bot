@@ -9,8 +9,11 @@ import type { AppError } from "../../src/core/errors.ts";
 // `runEvents`, as ordinary JSON. These are the shapes this host reads, observed from a real
 // store on disk rather than guessed: a run event's payload is
 // `{ schemaVersion, type: "sdk_message", agentId, runId, message: <SDKMessage> }`.
-function sdkMessage(message: Record<string, unknown>): { payload: unknown } {
-  return { payload: { schemaVersion: 1, type: "sdk_message", agentId: "agent-1", runId: "run-1", message } };
+function sdkMessage(message: Record<string, unknown>, createdAt?: number): { payload: unknown; createdAt?: number } {
+  return {
+    payload: { schemaVersion: 1, type: "sdk_message", agentId: "agent-1", runId: "run-1", message },
+    ...(createdAt === undefined ? {} : { createdAt }),
+  };
 }
 
 // Models the real store: scoped to the WORKSPACE, filtering on `filter.agentIds`, and paging --
@@ -31,7 +34,7 @@ type StoreRun = {
 
 function store(
   runs: ReadonlyArray<StoreRun>,
-  events: Record<string, Array<{ payload: unknown }>>,
+  events: Record<string, Array<{ payload: unknown; createdAt?: number }>>,
 ): LocalAgentStoreLike {
   // Rows default to the agent under test, so a fixture says who owns a run only when that is the
   // point of the fixture.
@@ -184,6 +187,50 @@ test("a repeated frame of one call does not split the sentence between them", as
 // borrowed from the cloud API's enum, so every turn read as "completed" — a cancelled turn, a
 // running one, all of them — and the test agreed, because both sides were written from the same
 // wrong assumption. The uppercase spellings stay covered because the host pins no SDK version.
+// A STEER is recorded inside the run that was already running, so the turn's start is the one
+// time it must NOT inherit: measured on a real worker, a 27-minute turn was steered 61 seconds
+// in, and the owner's message claimed a moment from before they typed it. The panel sorts on
+// that moment and reunites a pending message with its reloaded self only when the reloaded row
+// is not older -- so the pending bubble never matched, and every message the owner steered in
+// appeared twice.
+test("a steered request carries the moment it was sent, not the turn's start", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: "done" }],
+    {
+      "run-1": [
+        sdkMessage({ type: "status", status: "RUNNING" }, 1000),
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "and in my own folder" }] } }, 61_000),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "done" }] } }, 95_000),
+      ],
+    },
+  ), "agent-1");
+
+  assert.deepEqual(history[0]!.items.map((item) => [item.type, item.atMs]), [
+    ["userMessage", 61_000],
+    // And the answer carries the moment it FINISHED, so the two sort in the order they happened.
+    ["agentMessage", 95_000],
+  ]);
+});
+
+// A request taken from Cursor's transcript rather than the run's own stream has no moment of
+// its own, and must not be given one it did not have. It is also the request that STARTED the
+// turn, so the turn's start -- which the panel falls back to -- is the right time for it.
+test("a request matched out of the transcript is left without a moment of its own", async () => {
+  const history = await readAgentHistory(
+    store(
+      [{ runId: "run-1", turnNumber: 1, status: "finished", result: "forty-two" }],
+      { "run-1": [sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "forty-two" }] } }, 500)] },
+    ),
+    "agent-1",
+    { transcript: [{ request: "what is it", answer: "forty-two" }] },
+  );
+
+  assert.deepEqual(history[0]!.items.map((item) => [item.type, item.text, item.atMs]), [
+    ["userMessage", "what is it", undefined],
+    ["agentMessage", "forty-two", 500],
+  ]);
+});
+
 test("a run's status maps to the terminal the owner acts on", async () => {
   const cases: Array<[string, string]> = [
     ["finished", "completed"], ["error", "completed"], ["expired", "completed"],

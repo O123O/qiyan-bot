@@ -37,8 +37,10 @@ interface HistoryTurn {
   // panel sorts on these; absent reads as 0, which sorts a turn above every live message.
   startedAt?: number;
   completedAt?: number;
-  // `content` is present on a user message only; see the note where one is built.
-  items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown }>;
+  // `content` is present on a user message only; see the note where one is built. `atMs` is the
+  // item's OWN moment, which the panel sorts on and reunites a pending message by; absent only
+  // where the stored event carried no time.
+  items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown; atMs?: number }>;
 }
 
 interface ThreadState {

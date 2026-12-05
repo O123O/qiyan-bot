@@ -287,6 +287,9 @@ function findExchange(exchanges, from, matches) {
   }
   return void 0;
 }
+function eventMs(event) {
+  return typeof event.createdAt === "number" ? epochMs(event.createdAt) : void 0;
+}
 function requestText(events) {
   for (const event of events) {
     const payload = event.payload;
@@ -295,21 +298,24 @@ function requestText(events) {
     if (typeof message !== "object" || message === null) continue;
     const typed = message;
     if (typed.type !== "user") continue;
+    const at = eventMs(event);
     const content = typed.message?.content;
-    if (typeof content === "string") return content;
+    if (typeof content === "string") return { text: content, ...at === void 0 ? {} : { atMs: at } };
     if (!Array.isArray(content)) continue;
     const text = content.map((part) => typeof part === "object" && part !== null && typeof part.text === "string" ? part.text : "").join("");
-    if (text.length > 0) return text;
+    if (text.length > 0) return { text, ...at === void 0 ? {} : { atMs: at } };
   }
-  return "";
+  return { text: "" };
 }
 function answerTexts(result, events) {
   const texts = [];
   const boundaries = /* @__PURE__ */ new Set();
   let open = "";
+  let openAt;
   const close = () => {
-    if (open.length > 0) texts.push(open);
+    if (open.length > 0) texts.push({ text: open, ...openAt === void 0 ? {} : { atMs: openAt } });
     open = "";
+    openAt = void 0;
   };
   for (const event of events) {
     const payload = event.payload;
@@ -331,12 +337,13 @@ function answerTexts(result, events) {
     for (const part of content) {
       if (typeof part === "object" && part !== null && part.type === "text" && typeof part.text === "string") {
         open += part.text;
+        openAt = eventMs(event) ?? openAt;
       }
     }
   }
   close();
   if (texts.length > 0) return texts;
-  return typeof result === "string" && result.length > 0 ? [result] : [];
+  return typeof result === "string" && result.length > 0 ? [{ text: result }] : [];
 }
 function summaryOutcome(events) {
   let summary = false;
@@ -407,7 +414,7 @@ async function readAgentHistory(store, agentId, options = {}) {
     const events = await listRunEvents(store, run.runId);
     const outcome = summaryOutcome(events);
     read.set(run.runId, {
-      request: outcome.summarized ? "" : requestText(events),
+      request: outcome.summarized ? { text: "" } : requestText(events),
       answers: outcome.summarized ? [] : answerTexts(run.result, events),
       ...outcome
     });
@@ -415,7 +422,7 @@ async function readAgentHistory(store, agentId, options = {}) {
   const requests = matchRequests(
     ordered.filter((run) => !read.get(run.runId)?.summarized),
     options.transcript ?? [],
-    (runId) => read.get(runId)?.request ?? ""
+    (runId) => read.get(runId)?.request.text ?? ""
   );
   for (const run of ordered) {
     const own = read.get(run.runId);
@@ -445,23 +452,26 @@ async function readAgentHistory(store, agentId, options = {}) {
       });
       continue;
     }
-    const request = (own?.request ?? "") || requests.get(run.runId) || "";
+    const request = (own?.request.text ?? "") || requests.get(run.runId) || "";
     if (request.length > 0) {
+      const requestAt = own?.request.text === request ? own.request.atMs : void 0;
       items.push({
         type: "userMessage",
         id: `${run.runId}:request`,
         text: request,
         phase: "request",
-        content: [{ type: "text", text: request }]
+        content: [{ type: "text", text: request }],
+        ...requestAt === void 0 ? {} : { atMs: requestAt }
       });
     }
     const answers = [...own?.answers ?? []];
-    if (answers.length === 0 && endedBadly(run.status)) answers.push(failureText(run));
-    answers.forEach((text, index) => {
+    if (answers.length === 0 && endedBadly(run.status)) answers.push({ text: failureText(run) });
+    answers.forEach((answer, index) => {
       items.push({
         type: "agentMessage",
         id: `${run.runId}:${index}`,
-        text,
+        text: answer.text,
+        ...answer.atMs === void 0 ? {} : { atMs: answer.atMs },
         // Gated on the TURN's terminal, which is what the live side gates on
         // (cursor-runtime's `finalAnswer` marks nothing unless the turn `completed`), so a
         // turn read from the store carries the phases it carried while it streamed. A run that
