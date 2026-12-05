@@ -99,9 +99,12 @@ interface ThreadState {
   historyCache?: { generation: number; turns: HistoryTurn[] };
   // What this process last told the panel about the goal: `undefined` until the first read, then
   // the goal's identity-and-status key, or null for none. See `watchGoal`.
-  goalSeen?: string | null;
+  goalSeen?: string | null | undefined;
   goalCheckedAt?: number;
   goalReading?: boolean;
+  // A forced look asked for while one was in flight. That read may have started before the
+  // change it was asked to see, so it is run again rather than dropped.
+  goalRecheck?: boolean;
 }
 
 export interface CursorRuntimeOptions {
@@ -122,8 +125,9 @@ export interface CursorRuntimeOptions {
 // A goal command is an ordinary prompt the MODEL acts on, so its effect lands when the model gets
 // to it: early in the run, but behind the model's own first response. Measured on a scratch agent,
 // a `/goal` turn created its goal inside the first step. The budget bounds how long a set_goal
-// blocks its caller; an effect that has not landed by then is reported as not landed yet
-// (`pending` / `clearing`), never as done.
+// blocks its caller -- and, since the tool runs under the worker's mutation lease, how long other
+// changes to that worker wait behind it; an effect that has not landed by then is reported as not
+// landed yet (`pending` / `clearing`), never as done.
 const GOAL_CONFIRM_MS = 30_000;
 const GOAL_CONFIRM_POLL_MS = 1_000;
 // How often a RUNNING turn's goal is re-read. The model can create, finish or re-scope a goal at
@@ -131,6 +135,10 @@ const GOAL_CONFIRM_POLL_MS = 1_000;
 // row and one blob, against a run that is itself making model calls, so this is a cost bounded
 // well below the work it reports on.
 const GOAL_WATCH_MS = 20_000;
+// The words `/goal` takes as a command rather than as an objective: the two measured ones, and
+// the verbs a model may plausibly read the same way. Not "set" or "complete": "set up CI" and
+// "complete the migration" are objectives, and refusing them would cost more than it saves.
+const GOAL_COMMAND_WORDS = new Set(["clear", "resume", "pause", "cancel", "stop", "reset"]);
 
 // The goal as the host reads it from the checkpoint. `goalId` and `continuationCount` are what
 // make a Cursor goal command provable: the stored objective is the MODEL's restatement of the
@@ -246,12 +254,12 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       case "thread/goal/get": return await this.goalGet(args) as T;
       case "thread/goal/set": {
         const result = await this.goalSet(args);
-        this.watchGoal(requireString(args.threadId, "threadId"), true);
+        this.afterGoalCommand(requireString(args.threadId, "threadId"));
         return result as T;
       }
       case "thread/goal/clear": {
         const result = await this.goalClear(args);
-        this.watchGoal(requireString(args.threadId, "threadId"), true);
+        this.afterGoalCommand(requireString(args.threadId, "threadId"));
         return result as T;
       }
       // NOT IMPLEMENTED, which is different from unsupported by Cursor:
@@ -629,10 +637,15 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // panel keeps showing the last thing that was actually read.
   private watchGoal(threadId: string, force: boolean): void {
     const state = this.threads.get(threadId);
-    if (!state || state.goalReading) return;
+    if (!state) return;
+    if (state.goalReading) {
+      if (force) state.goalRecheck = true;
+      return;
+    }
     const now = (this.options.now ?? Date.now)();
     if (!force && state.goalCheckedAt !== undefined && now - state.goalCheckedAt < GOAL_WATCH_MS) return;
     state.goalReading = true;
+    state.goalRecheck = false;
     state.goalCheckedAt = now;
     void this.readGoal(threadId).then((goal) => {
       if (this.threads.get(threadId) !== state) return;
@@ -643,12 +656,30 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
         this.emitter.emit("notification", "thread/goal/cleared", { threadId });
         return;
       }
+      // Stamped with when the read STARTED: a goal event the dashboard already holds that is newer
+      // than this read must not be overwritten by it.
       this.emitter.emit("notification", "thread/goal/updated", {
         threadId,
         turnId: state.running[0] ?? null,
-        goal: { objective: goal.objective, status: goal.status, updatedAt: (this.options.now ?? Date.now)() },
+        goal: { objective: goal.objective, status: goal.status, updatedAt: now },
       });
-    }, () => undefined).finally(() => { state.goalReading = false; });
+    }, () => undefined).finally(() => {
+      state.goalReading = false;
+      if (state.goalRecheck && this.threads.get(threadId) === state) this.watchGoal(threadId, true);
+    });
+  }
+
+  // A goal command's caller shows what the command returned (`pending`, `clearing`, or the goal
+  // itself), so the watcher's memory of what it last emitted no longer describes the panel. It is
+  // forgotten, and the next read is emitted even if the goal is unchanged -- otherwise a command
+  // the model never acted on would leave `pending` on the panel for good. That read is not taken
+  // at once, which would race the caller's own answer; it comes with the next activity window or
+  // the end of the turn, both of which are moments the command can have been acted on.
+  private afterGoalCommand(threadId: string): void {
+    const state = this.threads.get(threadId);
+    if (!state) return;
+    state.goalSeen = undefined;
+    state.goalCheckedAt = (this.options.now ?? Date.now)();
   }
 
   // Cursor has no client call for a goal: its goal tools are the MODEL's, and it uses them when a
@@ -671,11 +702,21 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (params.tokenBudget !== undefined) {
       throw new AppError("UNSUPPORTED_CAPABILITY", "cursor goals have no token budget");
     }
+    if (objective.length > 0) {
+      // `/goal clear the cache` would reach the model as the clear command. The wording is the
+      // model's to interpret, so an objective that opens with a command word is refused rather
+      // than sent in the hope it is read as an objective.
+      const first = /^[a-z]+/iu.exec(objective)?.[0]?.toLowerCase();
+      if (first !== undefined && GOAL_COMMAND_WORDS.has(first)) {
+        throw new AppError("CONFIGURATION_ERROR",
+          `a cursor goal objective cannot start with "${first}", which /goal reads as a command; reword it`);
+      }
+    }
     const before = await this.readGoal(threadId);
     if (objective.length > 0) {
       await this.deliverGoalCommand(threadId, `/goal ${objective}`);
       // A goal whose id is not the one that was there before: the one this command created.
-      const applied = await this.confirmGoal(threadId, (goal) => goal !== null && goal.goalId !== before?.goalId);
+      const applied = await this.confirmAfterDelivery(threadId, (goal) => goal !== null && goal.goalId !== before?.goalId);
       return { goal: applied ?? { objective, status: "pending" } };
     }
     if (params.status === "paused") {
@@ -685,16 +726,23 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (params.status !== "active") {
       throw new AppError("CONFIGURATION_ERROR", "thread/goal/set needs an objective, or status active to resume");
     }
-    if (before === null) throw new AppError("OPERATION_FAILED", "this cursor worker has no goal to resume");
+    // Refusals before anything is sent carry a no-effect code, so the operation ends failed with
+    // the reason instead of waiting on a recovery that has nothing to find.
+    if (before === null) throw new AppError("CONFIGURATION_ERROR", "this cursor worker has no goal to resume");
     if (before.status === "active") return { goal: before };
+    // Only a PAUSED goal was ever resumed by prompt. A complete one is finished work: whether the
+    // model would reopen it or start another is unmeasured, so it is not asked.
+    if (before.status === "complete") {
+      throw new AppError("CONFIGURATION_ERROR", "this cursor worker's goal is complete; set a new goal instead of resuming it");
+    }
     await this.deliverGoalCommand(threadId, "/goal resume");
     // Re-activated, or already continued since: an idle goal is paused again by the backend
     // within a few continuations, so `active` alone would miss a resume that worked.
-    const applied = await this.confirmGoal(threadId, (goal) => goal?.goalId === before.goalId
+    const applied = await this.confirmAfterDelivery(threadId, (goal) => goal?.goalId === before.goalId
       && (goal.status === "active" || goal.continuationCount > before.continuationCount));
-    // Not seen yet: the goal as it still is. There is no status word for "resume on its way" the
-    // dashboard accepts, and inventing one would be a status nothing else can read.
-    return { goal: applied ?? before };
+    // Not seen yet: `pending`, as for a set -- the command is on its way. Answering with the goal
+    // as it still is (`paused`) would read as a resume that did nothing.
+    return { goal: applied ?? { ...before, status: "pending" } };
   }
 
   private async goalClear(params: Record<string, unknown>): Promise<{ goal: unknown }> {
@@ -704,8 +752,9 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // say so would cost a model call to change nothing.
     if (before === null || before.status === "complete") return { goal: before };
     await this.deliverGoalCommand(threadId, "/goal clear");
-    const applied = await this.confirmGoal(threadId, (goal) => goal === null
-      || goal.goalId !== before.goalId || goal.status === "complete");
+    // Ended, and nothing else: a DIFFERENT goal in its place is the model starting new work, not
+    // the cancel this asked for.
+    const applied = await this.confirmAfterDelivery(threadId, (goal) => goal === null || goal.status === "complete");
     // `clearing`, as for Claude: the command is on its way and the goal is still there. Reporting
     // it gone would show the panel a stopped goal the worker is still pursuing.
     if (applied === undefined) return { goal: { ...before, status: "clearing" } };
@@ -732,6 +781,22 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
         const timer = setTimeout(resolve, Math.min(poll, remaining));
         timer.unref?.();
       });
+    }
+  }
+
+  // Once the command is delivered, nothing that goes wrong may read as "no effect": the worker
+  // has the prompt and may act on it, so a failure to CONFIRM it (the host dying, a read failing)
+  // is uncertain. Reporting it with its own code -- THREAD_NOT_FOUND from a dead host, say --
+  // would let the caller conclude nothing happened and send the command a second time.
+  private async confirmAfterDelivery(
+    threadId: string,
+    matches: (goal: CursorGoalReading | null) => boolean,
+  ): Promise<CursorGoalReading | null | undefined> {
+    try {
+      return await this.confirmGoal(threadId, matches);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new AppError("OPERATION_UNCERTAIN", `goal command was delivered, but its effect could not be read: ${reason}`);
     }
   }
 

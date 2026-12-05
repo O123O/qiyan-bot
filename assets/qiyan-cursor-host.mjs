@@ -59,6 +59,7 @@ var GOAL_FIELD = {
   continuationCount: 8,
   agentSessionId: 9
 };
+var CHECKPOINT_SCHEMA_VERSION = 1;
 var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 function readVarint(bytes, at) {
   let value = 0n;
@@ -142,8 +143,12 @@ function decodeCheckpointGoal(checkpoint, agentId) {
 async function readAgentGoal(store, agentId) {
   const agent = await store.agents.get({ agentId });
   if (agent === null) throw new AppError("THREAD_NOT_FOUND", `cursor agent ${agentId} is not in this workspace's store`);
-  const blobId = agent.latestCheckpoint?.rootBlobId;
-  if (blobId === void 0 || blobId === null) return { goal: null, known: true };
+  const latest = agent.latestCheckpoint;
+  if (latest === void 0 || latest === null) return { goal: null, known: true };
+  if (latest.schemaVersion !== CHECKPOINT_SCHEMA_VERSION) {
+    throw new AppError("OPERATION_FAILED", `cursor checkpoint schema ${String(latest.schemaVersion)} is not the one goals are read from (${CHECKPOINT_SCHEMA_VERSION})`);
+  }
+  const blobId = latest.rootBlobId;
   if (typeof blobId !== "string" || blobId.length === 0) {
     throw new AppError("OPERATION_FAILED", "cursor agent record carries a malformed checkpoint reference");
   }

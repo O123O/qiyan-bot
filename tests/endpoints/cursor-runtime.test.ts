@@ -492,7 +492,18 @@ test("what Cursor cannot do is refused with the reason, before anything is sent"
   await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, objective: "x", tokenBudget: 5 }),
     (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY" && /token budget/u.test(error.message));
   plugin.goalAnswer = { goal: null, known: true };
-  await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, status: "active" }), /no goal to resume/u);
+  // Refused with a no-effect code: nothing was sent, so the operation can end failed, not uncertain.
+  await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, status: "active" }),
+    (error: AppError) => error.code === "CONFIGURATION_ERROR" && /no goal to resume/u.test(error.message));
+  // Only a paused goal was ever resumed by prompt; a finished one is not reopened on a guess.
+  plugin.goalAnswer = { goal: { ...GOAL_A, status: "complete" }, known: true };
+  await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, status: "active" }),
+    (error: AppError) => error.code === "CONFIGURATION_ERROR" && /is complete/u.test(error.message));
+  // `/goal clear the cache` is the clear command to the model, whatever the caller meant.
+  for (const objective of ["clear the cache", "Resume training", "stop-the-leak"]) {
+    await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, objective }),
+      (error: AppError) => error.code === "CONFIGURATION_ERROR" && /reads as a command/u.test(error.message));
+  }
   // An active goal needs no resume.
   plugin.goalAnswer = { goal: GOAL_A, known: true };
   assert.deepEqual(await endpoint.request("thread/goal/set", { threadId: thread.id, status: "active" }), { goal: GOAL_A });
@@ -1199,4 +1210,84 @@ test("a store read that a compaction overtakes is not cached as the current tran
   assert.equal(reads(), 2, "the overtaken read must not be filed under the post-compaction key");
   assert.ok(after.data.some((turn) => turn.items.some((item) => item.type === "contextCompaction")),
     "the boundary must be visible to the next read");
+});
+
+// Once `/goal` is delivered the worker may act on it, so a failure to READ the outcome cannot be
+// reported as no effect -- THREAD_NOT_FOUND from a host that died would invite a second send.
+test("a goal command whose outcome cannot be read after delivery is uncertain", async () => {
+  const { endpoint, plugin } = await runtime();
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  plugin.onGoalCommand = () => { plugin.goalAnswer = undefined; };
+  await assert.rejects(() => endpoint.request("thread/goal/clear", { threadId: thread.id }),
+    (error: AppError) => error.code === "OPERATION_UNCERTAIN" && /was delivered/u.test(error.message));
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, objective: "ship it" }),
+    (error: AppError) => error.code === "OPERATION_UNCERTAIN");
+});
+
+// A different goal appearing is the model starting other work, not the cancel that was asked for.
+test("a cancel is not proven by a new goal taking the old one's place", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 30 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  plugin.onGoalCommand = () => { plugin.goalAnswer = { goal: GOAL_B, known: true }; };
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/clear", { threadId: thread.id });
+  assert.deepEqual(result.goal, { ...GOAL_A, status: "clearing" });
+});
+
+test("a resume not yet acted on is pending, not the paused goal as if nothing was asked", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 30 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: { ...GOAL_A, status: "paused" }, known: true };
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, status: "active" });
+  assert.deepEqual(result.goal, { ...GOAL_A, status: "pending" });
+});
+
+// After a command the panel shows what the command returned (here `pending`), so the watcher
+// must report the next reading even when the goal itself did not change -- or `pending` stays.
+test("after a goal command the next reading reaches the panel even if the goal is unchanged", async () => {
+  let clock = 1_000_000;
+  const { endpoint, plugin, notes } = await runtime({ goalConfirmMs: 30, now: () => clock });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  await endpoint.request("turn/start", { threadId: thread.id, clientUserMessageId: "t1", input: [{ text: "go" }] });
+  const session = sessionIdOf(plugin);
+  clock += 20_000;
+  plugin.think(session, "working");
+  await settle();
+  assert.deepEqual(goalNotes(notes), [`active:${GOAL_A.objective}`]);
+
+  await endpoint.request("thread/goal/set", { threadId: thread.id, objective: "replace it" });
+  plugin.finish(session, "t1");
+  await settle();
+  assert.deepEqual(goalNotes(notes), [`active:${GOAL_A.objective}`, `active:${GOAL_A.objective}`]);
+});
+
+// A forced look that lands while a read is in flight may be about a change that read predates.
+test("a forced goal look during an in-flight read is run again, not dropped", async () => {
+  let clock = 1_000_000;
+  const { endpoint, plugin, notes } = await runtime({ now: () => clock });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: null, known: true };
+  await settle();
+  await endpoint.request("turn/start", { threadId: thread.id, clientUserMessageId: "t1", input: [{ text: "go" }] });
+  const session = sessionIdOf(plugin);
+  // Hold the next read open, then end the turn (a forced look) while it is in flight.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const original = plugin.request.bind(plugin);
+  let held = false;
+  plugin.request = (async (method: string, params: readonly unknown[] = []) => {
+    if (method === "goal" && !held) { held = true; const answer = plugin.goalAnswer; await gate; return answer; }
+    return original(method, params);
+  }) as typeof plugin.request;
+  clock += 20_000;
+  plugin.think(session, "working");
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  plugin.finish(session, "t1");
+  release();
+  await settle();
+  await settle();
+  assert.equal(goalNotes(notes).at(-1), `active:${GOAL_A.objective}`);
 });

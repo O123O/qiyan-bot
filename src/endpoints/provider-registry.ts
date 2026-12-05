@@ -140,7 +140,8 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // prompt explicitly asks for one; there is no client call to set or clear one. They ARE
     // readable: the SDK hides both tool calls from its event stream, but the goal is written into
     // the agent's checkpointed conversation state, which the cursor host decodes. So a goal read
-    // answers with what is there, and set/clear refuse by name.
+    // answers with what is there, and set/resume/cancel are `/goal` prompts the model acts on --
+    // each judged afterwards by what the checkpoint says, never by the prompt having been sent.
     supportsGoals: true,
     goalObjectiveRestated: true,
     // Nothing on the far side remembers a setting QiYan asked for and has not yet applied; the
@@ -182,8 +183,9 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // proof that its thread is or is not among them.
     threadsDiscoverableBySource: false,
     // A local run owns its own turn loop, so an ACTIVE goal is continued by the SDK inside the
-    // cursor host process -- at the end of each lap it sends the backend a continuation action
-    // (wired whenever the host has an API key, which it always does). That process dies with
+    // cursor host process -- at the end of each lap it sends the backend a continuation action.
+    // The hook is wired whenever the host has an API key (it always does) and acts only while the
+    // account's `agent_goal_continuation` gate is on (it was, when measured). That process dies with
     // QiYan, and the run it was driving is closed as orphaned, so after a restart the goal is
     // still ACTIVE with nothing pursuing it: the same position as a Claude goal, and the same
     // remedy -- one message starts a lap, and the SDK continues from there.
