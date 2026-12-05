@@ -56,6 +56,50 @@ test("implicit worker starts do not retain claims or read history", async () => 
   assert.equal(pool.activeTurnCount, 0);
 });
 
+// The owner saw only "turn/start outcome is uncertain; history reconciliation was not started"
+// and had no way to tell a refusal from a dropped connection -- the one fact that says whether to
+// retry. Diagnosing one such send cost an hour of elimination. The endpoint's own words carry it.
+test("the endpoint's reason for refusing a turn reaches the owner", async () => {
+  const endpoint: AppServerEndpoint = {
+    id: "local", state: "ready",
+    request: async <T>(method: string, params: any) => {
+      if (method === "turn/start") {
+        throw new Error("Agent agent-7 already has active run. Cancel it with Agent.cancelRun(...)");
+      }
+      return pagedHistory<T>(method, params, { status: "idle", turns: [] });
+    },
+  };
+  await assert.rejects(
+    new AppServerPool([endpoint]).startTurn("local", { threadId: "t1", input: [] }),
+    (error: unknown) => {
+      assert.ok(error instanceof AppError);
+      assert.equal(error.code, "OPERATION_UNCERTAIN");
+      assert.match(error.message, /turn\/start outcome is uncertain/u);
+      // Not merely "an error happened": the sentence names the active run, which is what
+      // turned an hour of elimination into one reading.
+      assert.match(error.message, /already has active run/u);
+      // And the original is kept as the cause, so a caller can read more than the sentence.
+      assert.ok((error as { cause?: unknown }).cause instanceof Error);
+      return true;
+    },
+  );
+});
+
+test("a non-Error refusal still says what the endpoint gave back", async () => {
+  const endpoint: AppServerEndpoint = {
+    id: "local", state: "ready",
+    request: async <T>(method: string, params: any) => {
+      // eslint-disable-next-line @typescript-eslint/no-throw-literal
+      if (method === "turn/start") throw "stream closed";
+      return pagedHistory<T>(method, params, { status: "idle", turns: [] });
+    },
+  };
+  await assert.rejects(
+    new AppServerPool([endpoint]).startTurn("local", { threadId: "t1", input: [] }),
+    (error: unknown) => error instanceof AppError && /stream closed/u.test(error.message),
+  );
+});
+
 test("a failed implicit start releases its claim without reading history", async () => {
   const endpoint: AppServerEndpoint = {
     id: "local", state: "ready",
