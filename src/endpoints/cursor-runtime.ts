@@ -108,6 +108,29 @@ export interface CursorRuntimeOptions {
     onExit(reason: string): void;
   }) => CursorPluginClient;
   readonly now?: () => number;
+  // How long a goal command waits to see its effect in the agent's checkpoint. Overridable so
+  // tests do not sit out the production budget.
+  readonly goalConfirmMs?: number;
+  readonly goalConfirmPollMs?: number;
+}
+
+// A goal command is an ordinary prompt the MODEL acts on, so its effect lands when the model gets
+// to it: early in the run, but behind the model's own first response. Measured on a scratch agent,
+// a `/goal` turn created its goal inside the first step. The budget bounds how long a set_goal
+// blocks its caller; an effect that has not landed by then is reported as not landed yet
+// (`pending` / `clearing`), never as done.
+const GOAL_CONFIRM_MS = 30_000;
+const GOAL_CONFIRM_POLL_MS = 1_000;
+
+// The goal as the host reads it from the checkpoint. `goalId` and `continuationCount` are what
+// make a Cursor goal command provable: the stored objective is the MODEL's restatement of the
+// request -- measured, "each fruit name I send you" came back as "each fruit name the user
+// sends" -- so equality with the requested text proves nothing.
+interface CursorGoalReading {
+  objective: string;
+  status: "active" | "paused" | "complete";
+  goalId: string;
+  continuationCount: number;
 }
 
 interface CursorAgentRow {
@@ -208,21 +231,18 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       case "thread/turn/trace": return await this.turnTrace(args) as T;
       case "thread/archive": return await this.threadSetArchived(args, true) as T;
       case "thread/unarchive": return await this.threadSetArchived(args, false) as T;
-      // A goal is read from the agent's checkpointed conversation state; see `cursor-host/goal.ts`.
+      // A goal is read from the agent's checkpointed conversation state (`cursor-host/goal.ts`),
+      // and changed by prompting the model, which owns Cursor's goal tools -- see `goalSet`.
       case "thread/goal/get": return await this.goalGet(args) as T;
+      case "thread/goal/set": return await this.goalSet(args) as T;
+      case "thread/goal/clear": return await this.goalClear(args) as T;
       // NOT IMPLEMENTED, which is different from unsupported by Cursor:
-      //   thread/goal/set,   — Cursor has no client call for either. Its goal tools are the
-      //   thread/goal/clear    MODEL's, used when a prompt explicitly asks; a set or clear from
-      //                        QiYan would mean sending the worker a turn and reading the goal
-      //                        back, which is a different operation from this one.
       //   thread/tasks/stop  — tasks are reported, but the SDK offers no stop for an individual
       //                        one; `turn/interrupt` ends the run they live in
       // Each refuses by name rather than answering emptily, so nothing reads a gap as a fact
       // about the session.
       case "thread/turns/list": return await this.turnsList(args) as T;
       case "thread/name/set":
-      case "thread/goal/set":
-      case "thread/goal/clear":
       case "thread/tasks/stop":
         throw new AppError("UNSUPPORTED_CAPABILITY", `cursor endpoint does not implement ${method}`);
       default:
@@ -551,20 +571,125 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     return { entries: Array.isArray(entries) ? entries : [] };
   }
 
+  private async goalGet(params: Record<string, unknown>): Promise<{ goal: CursorGoalReading | null; known: true }> {
+    return { goal: await this.readGoal(requireString(params.threadId, "threadId")), known: true };
+  }
+
   // The thread id IS the Cursor agent id, so the host reads exactly this agent's state.
-  private async goalGet(params: Record<string, unknown>): Promise<{ goal: { objective: string; status: string } | null; known: true }> {
-    const threadId = requireString(params.threadId, "threadId");
+  private async readGoal(threadId: string): Promise<CursorGoalReading | null> {
     const state = this.requireThread(threadId);
-    const answer = await this.pluginRequest<{ goal?: { objective?: unknown; status?: unknown } | null; known?: unknown }>("goal", [threadId, state.cwd]);
+    const answer = await this.pluginRequest<{ goal?: Partial<Record<keyof CursorGoalReading, unknown>> | null; known?: unknown }>("goal", [threadId, state.cwd]);
     const goal = answer?.goal;
     if (answer?.known !== true || goal === undefined) {
       throw new AppError("OPERATION_FAILED", "cursor host returned no goal reading");
     }
-    if (goal === null) return { goal: null, known: true };
-    if (typeof goal.objective !== "string" || typeof goal.status !== "string") {
+    if (goal === null) return null;
+    if (typeof goal.objective !== "string" || typeof goal.goalId !== "string"
+      || (goal.status !== "active" && goal.status !== "paused" && goal.status !== "complete")) {
       throw new AppError("OPERATION_FAILED", "cursor host returned a malformed goal");
     }
-    return { goal: { objective: goal.objective, status: goal.status }, known: true };
+    return {
+      objective: goal.objective,
+      status: goal.status,
+      goalId: goal.goalId,
+      continuationCount: typeof goal.continuationCount === "number" ? goal.continuationCount : 0,
+    };
+  }
+
+  // Cursor has no client call for a goal: its goal tools are the MODEL's, and it uses them when a
+  // prompt explicitly asks. So every command here is a prompt, delivered like any other, and
+  // judged only by what the agent's checkpoint says afterwards. Each wording below was checked
+  // against a real agent before it was written down:
+  //
+  //   `/goal <objective>`  created a goal; sent while another goal existed, it REPLACED it
+  //                        (new goal id). The objective is stored as the model restates it.
+  //   `/goal resume`       re-activated a paused goal (it was continued again)
+  //   `/goal clear`        ended the goal: the model sets it `complete`. Cursor has no clear
+  //                        a prompt can reach -- CLEARED exists in the enum, not in the tools.
+  //
+  // There is no pause. The model's tool can set `active` or `complete` and nothing else, and the
+  // backend pauses an idle goal ON ITS OWN (measured: after 3-9 continuations with nothing to
+  // do), so `paused` is a state Cursor reaches, not one QiYan can ask for.
+  private async goalSet(params: Record<string, unknown>): Promise<{ goal: unknown }> {
+    const threadId = requireString(params.threadId, "threadId");
+    const objective = typeof params.objective === "string" ? params.objective.trim() : "";
+    if (params.tokenBudget !== undefined) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "cursor goals have no token budget");
+    }
+    const before = await this.readGoal(threadId);
+    if (objective.length > 0) {
+      await this.deliverGoalCommand(threadId, `/goal ${objective}`);
+      // A goal whose id is not the one that was there before: the one this command created.
+      const applied = await this.confirmGoal(threadId, (goal) => goal !== null && goal.goalId !== before?.goalId);
+      return { goal: applied ?? { objective, status: "pending" } };
+    }
+    if (params.status === "paused") {
+      throw new AppError("UNSUPPORTED_CAPABILITY",
+        "cursor goals cannot be paused on request: the backend pauses an idle goal by itself, and the model's goal tool can only set active or complete");
+    }
+    if (params.status !== "active") {
+      throw new AppError("CONFIGURATION_ERROR", "thread/goal/set needs an objective, or status active to resume");
+    }
+    if (before === null) throw new AppError("OPERATION_FAILED", "this cursor worker has no goal to resume");
+    if (before.status === "active") return { goal: before };
+    await this.deliverGoalCommand(threadId, "/goal resume");
+    // Re-activated, or already continued since: an idle goal is paused again by the backend
+    // within a few continuations, so `active` alone would miss a resume that worked.
+    const applied = await this.confirmGoal(threadId, (goal) => goal?.goalId === before.goalId
+      && (goal.status === "active" || goal.continuationCount > before.continuationCount));
+    return { goal: applied ?? { ...before, status: "resuming" } };
+  }
+
+  private async goalClear(params: Record<string, unknown>): Promise<{ goal: unknown }> {
+    const threadId = requireString(params.threadId, "threadId");
+    const before = await this.readGoal(threadId);
+    // Nothing is being pursued, so there is nothing to stop -- and sending the worker a turn to
+    // say so would cost a model call to change nothing.
+    if (before === null || before.status === "complete") return { goal: before };
+    await this.deliverGoalCommand(threadId, "/goal clear");
+    const applied = await this.confirmGoal(threadId, (goal) => goal === null
+      || goal.goalId !== before.goalId || goal.status === "complete");
+    // `clearing`, as for Claude: the command is on its way and the goal is still there. Reporting
+    // it gone would show the panel a stopped goal the worker is still pursuing.
+    if (applied === undefined) return { goal: { ...before, status: "clearing" } };
+    return { goal: applied };
+  }
+
+  // Polls the checkpoint until it agrees, or the budget runs out. `undefined` is "not yet" rather
+  // than a failure: the prompt was delivered and the model will very likely act on it, and
+  // throwing would invite a retry that sends it twice. A read that FAILS is not "not yet" -- it is
+  // a reason, and it is thrown.
+  private async confirmGoal(
+    threadId: string,
+    matches: (goal: CursorGoalReading | null) => boolean,
+  ): Promise<CursorGoalReading | null | undefined> {
+    const budget = this.options.goalConfirmMs ?? GOAL_CONFIRM_MS;
+    const poll = this.options.goalConfirmPollMs ?? GOAL_CONFIRM_POLL_MS;
+    const deadline = Date.now() + budget;
+    for (;;) {
+      const goal = await this.readGoal(threadId);
+      if (matches(goal)) return goal;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return undefined;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(poll, remaining));
+        timer.unref?.();
+      });
+    }
+  }
+
+  // An idle worker takes the command as its own turn; a working one takes it as a steer into the
+  // turn it is running, which is the only way a goal that is driving a run can be reached at all.
+  // Each refusal (`SESSION_BUSY` racing a turn that just started, a steer the run would not take)
+  // reaches the caller with its reason.
+  private async deliverGoalCommand(threadId: string, command: string): Promise<void> {
+    const state = this.requireThread(threadId);
+    const input = [{ type: "text", text: command }];
+    if (state.running.length > 0) {
+      await this.turnSteer({ threadId, input });
+      return;
+    }
+    await this.turnStart({ threadId, clientUserMessageId: randomUUID(), input });
   }
 
   private threadUnsubscribe(params: Record<string, unknown>): Record<string, never> {

@@ -25,6 +25,9 @@ class FakePlugin implements CursorPluginClient {
   agentPage: { items: unknown[]; nextCursor?: string } = { items: [] };
   traceEntries: Array<{ atMs?: number; text: string }> | undefined;
   goalAnswer: unknown;
+  // The model acting on a `/goal` prompt: called with the prompt's text when one arrives as a turn
+  // or as a steer, so a test can change what the checkpoint says in response.
+  onGoalCommand: ((text: string) => void) | undefined;
   private agents = 0;
 
   constructor(private readonly emit: (event: CursorSessionEvent) => void) {}
@@ -39,6 +42,7 @@ class FakePlugin implements CursorPluginClient {
       case "agentId": { this.agents += 1; return `agent-${this.agents}` as unknown as T; }
       case "send": {
         if (this.sendError) throw this.sendError;
+        if (typeof params[2] === "string" && params[2].startsWith("/goal")) this.onGoalCommand?.(params[2]);
         return this.acceptSend as unknown as T;
       }
       case "compact": {
@@ -57,7 +61,10 @@ class FakePlugin implements CursorPluginClient {
       }
       case "models": return this.models as unknown as T;
       case "agents": return this.agentPage as unknown as T;
-      case "steer": return this.steerOutcome as unknown as T;
+      case "steer": {
+        if (typeof params[1] === "string" && params[1].startsWith("/goal")) this.onGoalCommand?.(params[1]);
+        return this.steerOutcome as unknown as T;
+      }
       case "interrupt": return undefined as T;
       case "close": return undefined as T;
       case "quiesce": return { empty: true, sessions: [] } as T;
@@ -83,12 +90,14 @@ class FakePlugin implements CursorPluginClient {
   emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
 }
 
-async function runtime(): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
+async function runtime(options: { goalConfirmMs?: number } = {}): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
   const notes: Array<{ method: string; params: any }> = [];
   let plugin!: FakePlugin;
   const endpoint = new CursorRuntime({
     id: "cursor-local",
     model: "composer-1",
+    goalConfirmMs: options.goalConfirmMs ?? 200,
+    goalConfirmPollMs: 5,
     createPlugin: (handlers) => { plugin = new FakePlugin(handlers.onEvent); return plugin; },
   });
   endpoint.onNotification((method, params) => notes.push({ method, params }));
@@ -334,7 +343,7 @@ test("a goal is read from the host for exactly this agent", async () => {
   const threadId = started.thread.id;
 
   plugin.goalAnswer = { goal: { objective: "ship it", status: "active", goalId: "g", continuationCount: 2 }, known: true };
-  assert.deepEqual(await endpoint.request("thread/goal/get", { threadId }), { goal: { objective: "ship it", status: "active" }, known: true });
+  assert.deepEqual(await endpoint.request("thread/goal/get", { threadId }), { goal: { objective: "ship it", status: "active", goalId: "g", continuationCount: 2 }, known: true });
   assert.deepEqual(plugin.calls.filter((call) => call.method === "goal").map((call) => call.params), [[threadId, "/w"]]);
 
   plugin.goalAnswer = { goal: null, known: true };
@@ -348,6 +357,99 @@ test("a goal is read from the host for exactly this agent", async () => {
   });
   plugin.goalAnswer = { goal: { objective: 7 }, known: true };
   await assert.rejects(() => endpoint.request("thread/goal/get", { threadId }), /malformed goal/u);
+});
+
+const GOAL_A = { objective: "eliminate the mismatch", status: "active", goalId: "aaaaaaaa-0000-4000-8000-000000000001", continuationCount: 2 };
+const GOAL_B = { objective: "ship what the user asked", status: "active", goalId: "bbbbbbbb-0000-4000-8000-000000000002", continuationCount: 0 };
+const goalTexts = (plugin: FakePlugin) => plugin.calls
+  .filter((call) => call.method === "send" || call.method === "steer")
+  .map((call) => (call.method === "send" ? call.params[2] : call.params[1]) as string)
+  .filter((text) => text.startsWith("/goal"));
+
+// Cursor has no client call for a goal, so a set IS a prompt -- proven by the checkpoint showing a
+// goal that was not there before. Not by the objective: the model stores its own restatement.
+test("a goal is set by prompting the worker and proven by a new goal id, not by the wording", async () => {
+  const { endpoint, plugin } = await runtime();
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  plugin.onGoalCommand = () => { plugin.goalAnswer = { goal: GOAL_B, known: true }; };
+
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, objective: "ship what I asked", status: "active" });
+
+  assert.deepEqual(goalTexts(plugin), ["/goal ship what I asked"]);
+  assert.deepEqual(result.goal, GOAL_B, "the goal as Cursor holds it, restated objective and all");
+});
+
+test("a set the checkpoint never shows is reported pending, not done", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 30 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, objective: "replace it" });
+
+  assert.deepEqual(result.goal, { objective: "replace it", status: "pending" }, "the old goal is still the goal");
+});
+
+// A goal that is driving a run can only be reached inside that run.
+test("a goal command to a working worker is steered into its running turn", async () => {
+  const { endpoint, plugin } = await runtime();
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", { threadId: thread.id, clientUserMessageId: "t1", input: [{ text: "work" }] });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  plugin.onGoalCommand = () => { plugin.goalAnswer = { goal: { ...GOAL_A, status: "complete" }, known: true }; };
+
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/clear", { threadId: thread.id });
+
+  assert.deepEqual(plugin.calls.filter((call) => call.method === "steer").map((call) => call.params[1]), ["/goal clear"]);
+  assert.deepEqual(result.goal, { ...GOAL_A, status: "complete" });
+});
+
+// The model's goal tool can set `complete` and nothing like "cleared"; that IS Cursor's cancel.
+test("a cancel ends the goal as complete, and is reported clearing until it has", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 30 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+
+  const unconfirmed = await endpoint.request<{ goal: unknown }>("thread/goal/clear", { threadId: thread.id });
+  assert.deepEqual(unconfirmed.goal, { ...GOAL_A, status: "clearing" }, "still pursued until the checkpoint says otherwise");
+
+  // Nothing to stop: answered without spending a model call.
+  plugin.goalAnswer = { goal: { ...GOAL_A, status: "complete" }, known: true };
+  await endpoint.request("thread/goal/clear", { threadId: thread.id });
+  plugin.goalAnswer = { goal: null, known: true };
+  assert.deepEqual(await endpoint.request("thread/goal/clear", { threadId: thread.id }), { goal: null });
+  assert.deepEqual(goalTexts(plugin), ["/goal clear"], "only the live goal was sent a clear");
+});
+
+// The backend pauses an idle goal by itself, often within a few continuations of a resume -- so a
+// resume that worked can read `paused` again a moment later. Being continued again is the proof.
+test("a resume is proven by the goal being continued again, not only by reading active", async () => {
+  const { endpoint, plugin } = await runtime();
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: { ...GOAL_A, status: "paused" }, known: true };
+  plugin.onGoalCommand = () => { plugin.goalAnswer = { goal: { ...GOAL_A, status: "paused", continuationCount: 5 }, known: true }; };
+
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, status: "active" });
+
+  assert.deepEqual(goalTexts(plugin), ["/goal resume"]);
+  assert.deepEqual(result.goal, { ...GOAL_A, status: "paused", continuationCount: 5 });
+});
+
+test("what Cursor cannot do is refused with the reason, before anything is sent", async () => {
+  const { endpoint, plugin } = await runtime();
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+
+  await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, status: "paused" }),
+    (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY" && /pauses an idle goal by itself/u.test(error.message));
+  await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, objective: "x", tokenBudget: 5 }),
+    (error: AppError) => error.code === "UNSUPPORTED_CAPABILITY" && /token budget/u.test(error.message));
+  plugin.goalAnswer = { goal: null, known: true };
+  await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, status: "active" }), /no goal to resume/u);
+  // An active goal needs no resume.
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  assert.deepEqual(await endpoint.request("thread/goal/set", { threadId: thread.id, status: "active" }), { goal: GOAL_A });
+  assert.deepEqual(goalTexts(plugin), []);
 });
 
 // A turn this process never ran carries the STORE's id already -- that is what the history read
@@ -561,7 +663,7 @@ test("the capabilities this provider lacks are refused by name", async () => {
   // `thread/archive` used to be here. It is implemented now, so listing it would assert the
   // opposite of the truth; what still refuses are the capabilities Cursor genuinely lacks a
   // client entry point for.
-  for (const method of ["thread/goal/set", "thread/goal/clear", "thread/tasks/stop", "thread/name/set"]) {
+  for (const method of ["thread/tasks/stop", "thread/name/set"]) {
     await assert.rejects(() => endpoint.request(method, { threadId: "agent-1" }), (error: AppError) => {
       assert.equal(error.code, "UNSUPPORTED_CAPABILITY");
       assert.match(error.message, new RegExp(method.replace("/", "\\/"), "u"));

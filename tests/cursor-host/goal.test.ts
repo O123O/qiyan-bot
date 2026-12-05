@@ -25,7 +25,7 @@ const intField = (no: number, value: number) => [...key(no, 0), ...varint(value)
 const AGENT = "agent-4c011fb9-6a8a-4cb8-9cb6-90ded8105043";
 const GOAL_ID = "734089b6-f43a-55a8-bcea-4c66e72a3bd6";
 
-function goalState(fields: { conversationId?: string; goalId?: string; objective?: string; status?: number; continuationCount?: number; agentSessionId?: string }): Uint8Array {
+function goalState(fields: { conversationId?: string | undefined; goalId?: string | undefined; objective?: string | undefined; status?: number | undefined; continuationCount?: number | undefined; agentSessionId?: string | undefined }): Uint8Array {
   return new Uint8Array([
     ...(fields.conversationId === undefined ? [] : stringField(1, fields.conversationId)),
     ...(fields.goalId === undefined ? [] : stringField(2, fields.goalId)),
