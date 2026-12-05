@@ -151,6 +151,14 @@ var ClaudeHostSession = class {
   // nothing in flight, cleared by the end-of-turn that follows it. See `unattributedTurn` on
   // SessionStatus for why the session is otherwise reported idle while it works.
   unattributed = false;
+  // Whether this query has ever carried a send. A turn Claude starts for itself always FOLLOWS
+  // one: a task notification can only report work some turn spawned, and a Stop hook can only
+  // fire after a turn. So top-level output before the first send is not a self-started turn,
+  // and treating it as one would hold a session working with no result coming to clear it.
+  // The case that matters is a resume, where the SDK re-reads a conversation this query did
+  // not run -- I found no path that replays assistant rows into the stream, and this makes the
+  // question moot rather than resting on its absence.
+  everSent = false;
   drained;
   // When this session last did anything observable. Eviction orders on it, so a session a
   // worker uses constantly outlives one that was merely opened earlier.
@@ -176,6 +184,7 @@ var ClaudeHostSession = class {
       origin: { kind: "human" },
       uuid
     });
+    this.everSent = true;
     this.emit({ type: "turn/accepted", sessionId: this.sessionId, uuid, at: this.now() });
     return true;
   }
@@ -343,7 +352,7 @@ var ClaudeHostSession = class {
       return;
     }
     const nested = message.parent_tool_use_id != null;
-    if (type === "assistant" && !nested && this.inFlight.length === 0) this.setUnattributed(true);
+    if (type === "assistant" && !nested && this.inFlight.length === 0 && this.everSent) this.setUnattributed(true);
     if (type === "assistant") {
       this.emit({
         type: nested ? "content/nested" : "content/assistant",

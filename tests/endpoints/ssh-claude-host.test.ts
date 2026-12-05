@@ -382,7 +382,13 @@ test("a turn QiYan did not send is adopted across a restart, not re-learned as i
   const { runtime, queries, streams } = await harness(t);
   await runtime.start();
   await runtime.host.open({ sessionId: "thread-1", mode: "create", cwd: "/work" });
-  // Top-level output with nothing in flight: Claude picked up work on its own.
+  // A turn runs and settles, then Claude picks up work on its own. The turn first is not
+  // scene-setting: output before this query has ever carried a send is a resume re-reading an
+  // older conversation, not a turn, and the host declines to count it.
+  assert.equal(await runtime.host.send("thread-1", "turn-1", "go"), true);
+  await delay(20);
+  queries.get("thread-1")!.settle("turn-1");
+  await delay(20);
   queries.get("thread-1")!.speakUnprompted();
   await delay(20);
 

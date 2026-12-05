@@ -312,6 +312,11 @@ test("a turn Claude started for itself is not an empty host", async () => {
 
   assert.deepEqual(await host.quiesce().then((report) => report.empty), true, "nothing running yet");
 
+  // A turn runs and settles; then Claude picks up work of its own, as a task notification
+  // leaves it. (Output before any send is not a self-started turn -- see the session tests.)
+  await host.send("s-1", "uuid-a", "go");
+  query.push({ type: "result", subtype: "success", is_error: false, user_message_uuid: "uuid-a", result: "ok" });
+  await delay(5);
   query.push({ type: "assistant", message: { content: [{ type: "text", text: "picking up a task result" }] } });
   await delay(5);
 

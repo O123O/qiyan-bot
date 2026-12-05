@@ -1224,9 +1224,18 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
       return { stopped: 0, remaining: 0 };
     }
     const targets = status.backgroundTasks.map((task) => task.taskId);
+    // A turn Claude started for itself is live work with no task id, so there is nothing for
+    // stopTask to target -- the notification that started it is exactly what emptied the task
+    // set. Interrupt is what ends it, and issuing it HERE is what makes the new `active` state
+    // actable: without this, the one operation an operator or the manager has against a busy
+    // session answered "nothing to stop", retracted the active it could not explain, and left
+    // the turn running behind a published `idle` -- which is the incident this reports, entered
+    // through its own remedy. Safe on an empty in-flight set: `interrupt` reads `inFlight[0]`
+    // as undefined, reconciles nothing, and the SDK's abort result clears the flag.
+    if (status.unattributedTurn) await this.options.host.interrupt(threadId).catch(() => undefined);
     // Nothing running: skip the drain wait entirely. turn/interrupt calls this on every
     // interrupt, and an interrupt of an ordinary turn must not pay for a poll it cannot need.
-    if (targets.length === 0) {
+    if (targets.length === 0 && !status.unattributedTurn) {
       if (this.taskActivity.delete(threadId)) this.publishActivityStatus(threadId);
       return { stopped: 0, remaining: 0 };
     }
@@ -1234,15 +1243,26 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
     // and the drain below — not the call that threw — decides the outcome. Sequentially, a
     // degraded ssh link multiplied one transport timeout by the number of tasks.
     await Promise.all(targets.map((taskId) => this.options.host.stopTask(threadId, taskId).catch(() => undefined)));
-    const live = await this.drainedTasks(threadId);
+    const drained = await this.drainedWork(threadId);
+    const live = drained.tasks;
     // Only when the session has NO live work at all — not merely none of the tasks this call
     // targeted. A task that started while the stop was in flight is live work, and claiming
     // idle over it is what would let the following archive close the session on top of it.
-    if (live.size === 0) {
+    // The unattributed turn counts for exactly the same reason: retracting the activity while
+    // the host still holds the flag publishes an idle the host itself contradicts, and nothing
+    // would correct it until that turn ends.
+    if (live.size === 0 && !drained.unattributed) {
       this.taskActivity.delete(threadId);
       this.publishActivityStatus(threadId);
     }
-    return { stopped: targets.filter((taskId) => !live.has(taskId)).length, remaining: live.size };
+    // The interrupted turn is counted as stopped, and as remaining if it outlived the drain:
+    // "nothing was running after all" is SESSION_IDLE to the caller, and saying that over a
+    // turn this call just interrupted would report no effect for one that had every effect.
+    const turnStopped = status.unattributedTurn && !drained.unattributed ? 1 : 0;
+    return {
+      stopped: targets.filter((taskId) => !live.has(taskId)).length + turnStopped,
+      remaining: live.size + (drained.unattributed ? 1 : 0),
+    };
   }
 
   // stopTask is acknowledged the moment the CLI accepts it; the task only retires when the
@@ -1250,13 +1270,19 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
   // session idle while its subagent is still running — the exact lie that let archive close
   // a session out from under live work. Poll the host's own set until it is empty, and return
   // whatever is still there when the wait runs out.
-  private async drainedTasks(threadId: string): Promise<Set<string>> {
+  private async drainedWork(threadId: string): Promise<{ tasks: Set<string>; unattributed: boolean }> {
     const deadline = Date.now() + (this.options.taskStopConfirmationMs ?? TASK_STOP_CONFIRMATION_MS);
     let delayMs = 25;
     while (true) {
-      const live = new Set((await this.options.host.status(threadId)).backgroundTasks.map((task) => task.taskId));
+      // Both kinds of live work, from the one status the host already answers. An interrupt is
+      // acknowledged before the abort's result lands, so the flag retires on the same schedule
+      // as a task's notification and needs the same poll rather than a separate assumption.
+      const current = await this.options.host.status(threadId);
+      const live = new Set(current.backgroundTasks.map((task) => task.taskId));
       const remainingMs = deadline - Date.now();
-      if (live.size === 0 || remainingMs <= 0) return live;
+      if ((live.size === 0 && !current.unattributedTurn) || remainingMs <= 0) {
+        return { tasks: live, unattributed: current.unattributedTurn };
+      }
       await new Promise((resolve) => setTimeout(resolve, Math.min(delayMs, remainingMs)));
       delayMs = Math.min(delayMs * 2, 250);
     }

@@ -599,6 +599,10 @@ test("a turn Claude starts for itself reports the session working, not idle", as
 
 test("the end of such a turn returns the session to idle", async () => {
   const { session, query } = makeSession();
+  session.send("uuid-a", "a turn, so the session has one to follow");
+  await delay(5);
+  query.push(successResult("uuid-a"));
+  await delay(5);
   query.push({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
   await delay(5);
   assert.equal(session.status().activity, "working");
@@ -619,6 +623,10 @@ test("the end of such a turn returns the session to idle", async () => {
 
 test("a stream that ends mid-turn does not leave the session working forever", async () => {
   const { session, query } = makeSession();
+  session.send("uuid-a", "a turn to follow");
+  await delay(5);
+  query.push(successResult("uuid-a"));
+  await delay(5);
   query.push({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
   await delay(5);
   assert.equal(session.status().unattributedTurn, true);
@@ -632,20 +640,25 @@ test("a stream that ends mid-turn does not leave the session working forever", a
 
 test("the flag is reported as a task/set, so the status is republished at the hand-off", async () => {
   const { session, query, events } = makeSession();
+  session.send("uuid-a", "a turn to follow");
+  await delay(5);
+  query.push(successResult("uuid-a"));
+  await delay(5);
+  const before = events.filter((event) => event.type === "task/set").length;
   query.push({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
   await delay(5);
 
   // A silent flip would leave every consumer reading the last published status, which at the
   // hand-off is the idle one the retiring task just caused.
   const sets = events.filter((event) => event.type === "task/set");
-  assert.equal(sets.length, 1);
+  assert.equal(sets.length - before, 1);
   assert.equal((sets[0] as { unattributed: boolean }).unattributed, true);
 
   query.push({ type: "result", subtype: "success", is_error: false, result: "done", origin: { kind: "task-notification" } });
   await delay(5);
   const after = events.filter((event) => event.type === "task/set");
-  assert.equal(after.length, 2, "and the retraction is published too");
-  assert.equal((after[1] as { unattributed: boolean }).unattributed, false);
+  assert.equal(after.length - before, 2, "and the retraction is published too");
+  assert.equal((after.at(-1) as { unattributed: boolean }).unattributed, false);
   session.close();
 });
 
@@ -675,5 +688,30 @@ test("output during a turn QiYan sent is attributed to it, not counted twice", a
   query.push(successResult("uuid-a"));
   await delay(5);
   assert.equal(session.status().activity, "idle");
+  session.close();
+});
+
+// A self-started turn always FOLLOWS one of ours -- a task notification reports work some turn
+// spawned, and a Stop hook fires after a turn. Output before the first send is therefore not
+// one, and the case that matters is a RESUME, which re-reads a conversation this query did not
+// run. Nothing here would clear a flag set that way: no result is coming, so the session would
+// read working until the host was restarted.
+test("output before this query ever carried a send is not a turn of Claude's", async () => {
+  const { session, query } = makeSession();
+  query.push({ type: "assistant", message: { content: [{ type: "text", text: "an older answer" }] } });
+  await delay(5);
+
+  assert.equal(session.status().unattributedTurn, false);
+  assert.equal(session.status().activity, "idle");
+  assert.equal(session.isEvictable(), true);
+
+  // And once a turn really has run, the next one Claude starts for itself does count.
+  session.send("uuid-a", "go");
+  await delay(5);
+  query.push(successResult("uuid-a"));
+  await delay(5);
+  query.push({ type: "assistant", message: { content: [{ type: "text", text: "picking it up" }] } });
+  await delay(5);
+  assert.equal(session.status().unattributedTurn, true);
   session.close();
 });

@@ -193,9 +193,15 @@ test("a thread view establishes background work, so a reconnect does not lose it
 });
 
 // A turn Claude started for itself arrives here as activity with no turn id, exactly like a
-// background task. It has to suppress the identity probe for the same reason: there is no turn
+// background task, and has to suppress the identity probe for the same reason: there is no turn
 // of ours to find, and a probe that finds none records the session UNKNOWN, after which every
 // operation on the worker fails as if its endpoint were gone.
+//
+// This pins the CONSUMER, not the producer: `hasNativeActivity` reads `Object.values(...)` and
+// would already answer this payload correctly, so nothing in the change that introduced
+// `unattributedTurns` can be reverted to make it fail. Its value is against a later rewrite
+// that destructures named keys and silently stops seeing this one. The test that proves the
+// producer is in `claude-runtime.test.ts`.
 test("a turn QiYan did not send is busy-without-a-turn, not a turn awaiting identification", async () => {
   const native = new NativeSessionState();
   const identity = { endpointId: "local", threadId: "thread", mappingId: "mapping" };

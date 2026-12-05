@@ -153,6 +153,14 @@ export class ClaudeHostSession {
   // nothing in flight, cleared by the end-of-turn that follows it. See `unattributedTurn` on
   // SessionStatus for why the session is otherwise reported idle while it works.
   private unattributed = false;
+  // Whether this query has ever carried a send. A turn Claude starts for itself always FOLLOWS
+  // one: a task notification can only report work some turn spawned, and a Stop hook can only
+  // fire after a turn. So top-level output before the first send is not a self-started turn,
+  // and treating it as one would hold a session working with no result coming to clear it.
+  // The case that matters is a resume, where the SDK re-reads a conversation this query did
+  // not run -- I found no path that replays assistant rows into the stream, and this makes the
+  // question moot rather than resting on its absence.
+  private everSent = false;
   readonly drained: Promise<void>;
 
   constructor(
@@ -187,6 +195,7 @@ export class ClaudeHostSession {
       origin: { kind: "human" },
       uuid,
     });
+    this.everSent = true;
     this.emit({ type: "turn/accepted", sessionId: this.sessionId, uuid, at: this.now() });
     return true;
   }
@@ -375,13 +384,17 @@ export class ClaudeHostSession {
   private consume(message: Record<string, unknown>): void {
     const type = String(message.type ?? "");
     if (type === "system") { this.consumeSystem(message); return; }
+    // Routed before `nested` is computed, so a result carrying `parent_tool_use_id` would be
+    // treated as the session's own end-of-turn. `SDKResultMessage` carries no such field, and
+    // this has always been the assumption -- a nested result would have settled an in-flight
+    // turn long before it could clear a flag. Written down because the flag now depends on it.
     if (type === "result") { this.consumeResult(message); return; }
     // Subagent output is nested content, never a top-level bubble.
     const nested = message.parent_tool_use_id != null;
     // Top-level output with nothing in flight is the only evidence this host gets that Claude
     // started a turn by itself: no `turn/accepted` was recorded for it, and the SDK announces
     // no start. Nested output is a subagent's, which the background-task set already covers.
-    if (type === "assistant" && !nested && this.inFlight.length === 0) this.setUnattributed(true);
+    if (type === "assistant" && !nested && this.inFlight.length === 0 && this.everSent) this.setUnattributed(true);
     if (type === "assistant") {
       this.emit({
         type: nested ? "content/nested" : "content/assistant",
@@ -468,10 +481,19 @@ export class ClaudeHostSession {
   }
 
   private consumeResult(message: Record<string, unknown>): void {
-    // Whatever this result settles, it is a top-level end-of-turn: nothing is executing that
-    // this host has not been told about. Cleared FIRST and unconditionally, because a flag that
-    // can stick is a session that reports working forever and is never evictable again -- the
-    // failure the in-flight set already learned the hard way.
+    // Whatever this result settles, it is a top-level end-of-turn. Cleared FIRST and
+    // unconditionally, because a flag that can stick is a session that reports working forever
+    // and is never evictable again -- the failure the in-flight set already learned the hard
+    // way, and one this flag is MORE exposed to: the in-flight set has two escapes, the
+    // interrupt receipt sweep and the next result's fold sweep, and this has neither.
+    //
+    // Unconditionally is a deliberate over-clear, not a claim that every result ends what is
+    // running. Two branches below return without settling anything -- a uuid naming nothing in
+    // flight is a late or duplicate result for a turn already gone -- so a self-started turn
+    // running when one of those arrives reads idle until its next word. That is self-healing
+    // (`inFlight` is empty, so the next top-level message sets the flag again) and is the right
+    // way round: a flag that clears early costs one gap, a flag that clears late costs the
+    // session.
     this.setUnattributed(false);
     const uuid = typeof message.user_message_uuid === "string" ? message.user_message_uuid : undefined;
     const origin = (message.origin ?? {}) as Record<string, unknown>;

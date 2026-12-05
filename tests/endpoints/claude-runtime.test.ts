@@ -26,6 +26,8 @@ class FakeClaude implements ClaudeHost, ClaudeCommandRunner {
   readonly setModels: Array<{ sessionId: string; model?: string }> = [];
   readonly setEfforts: Array<{ sessionId: string; effort?: string }> = [];
   readonly interrupts: string[] = [];
+  // Stands for an interrupt the turn does not honour before the drain runs out.
+  ignoreInterrupts = false;
   readonly closes: string[] = [];
   shutdowns = 0;
   transcriptReadCount = 0;
@@ -82,6 +84,10 @@ class FakeClaude implements ClaudeHost, ClaudeCommandRunner {
     const session = this.require(sessionId);
     const head = session.inFlight.shift();
     if (head !== undefined) this.settle(sessionId, head, "interrupted");
+    // A turn Claude started for itself has no in-flight entry to settle; what ends it is the
+    // abort's own result, which retires the flag. Faithful to the host, where `interrupt` on an
+    // empty in-flight set reconciles nothing and the result clears it.
+    if (!this.ignoreInterrupts) this.unattributed.delete(sessionId);
   }
 
   // Sessions the fake reports as running a turn QiYan did not send.
@@ -2059,6 +2065,63 @@ test("a stop that cannot find out what is running does not retract a live sessio
   await assert.rejects(stopping, "the stop reports that it could not find out, rather than a clean zero");
   assert.equal(statuses.some((params) => params.status?.type === "idle"), false,
     "and nothing published idle over work that was never shown to have stopped");
+});
+
+// The remedy must not be the relapse. An unattributed turn has no task id, so stopTask has
+// nothing to target -- the notification that started the turn is exactly what emptied the task
+// set. Reading only the task list, the stop answered "nothing to stop", RETRACTED the active it
+// could not explain, and left the turn running behind a published `idle`: safe-restart would
+// wave it through and archive's active guard would pass, which is the incident this whole
+// change exists to prevent, re-entered through its own remedy.
+test("stopping work that belongs to no turn interrupts the turn, rather than denying it exists", async () => {
+  const claude = new FakeClaude();
+  const rt = makeRuntime(claude);
+  await rt.start();
+  const { thread } = await rt.request<{ thread: any }>("thread/start", { cwd: "/w" });
+  const statuses: any[] = [];
+  rt.onNotification((method, params) => { if (method === "thread/status/changed") statuses.push(params); });
+  // A turn runs and settles -- which is what loads the session -- and then Claude picks up
+  // work of its own, exactly as a task notification leaves it.
+  await rt.request("turn/start", { threadId: thread.id, clientUserMessageId: "ctx:a", input: [{ type: "text", text: "go" }] });
+  claude.complete(thread.id);
+  claude.unattributed.add(thread.id);
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 0, descriptions: [], unattributed: true, at: 1 });
+  assert.deepEqual(statuses.at(-1)?.status, { type: "active" });
+
+  const result = await rt.request<{ stopped: number; remaining: number }>("thread/tasks/stop", { threadId: thread.id });
+
+  assert.deepEqual(claude.interrupts, [thread.id], "the only thing that can end it was actually issued");
+  // Counted as stopped: "nothing was running after all" is SESSION_IDLE to the caller, and
+  // saying that over a turn this call just interrupted reports no effect for one that had every
+  // effect -- which is what the operator would have seen.
+  assert.deepEqual({ ...result }, { stopped: 1, remaining: 0 });
+  assert.deepEqual(statuses.at(-1)?.status, { type: "idle" }, "and idle is published only once it is true");
+});
+
+test("a turn that outlives the stop is still reported running, not retracted", async () => {
+  const claude = new FakeClaude();
+  const rt = new ClaudeCodeRuntime({
+    id: "claude-local", host: claude, runner: claude,
+    launchFlags: { model: "claude-opus-4-8" }, taskStopConfirmationMs: 20,
+  });
+  await rt.start();
+  const { thread } = await rt.request<{ thread: any }>("thread/start", { cwd: "/w" });
+  const statuses: any[] = [];
+  rt.onNotification((method, params) => { if (method === "thread/status/changed") statuses.push(params); });
+  await rt.request("turn/start", { threadId: thread.id, clientUserMessageId: "ctx:a", input: [{ type: "text", text: "go" }] });
+  claude.complete(thread.id);
+  claude.unattributed.add(thread.id);
+  claude.emit({ type: "task/set", sessionId: thread.id, background: 0, subagents: 0, descriptions: [], unattributed: true, at: 1 });
+  // The interrupt does not take: the host still holds the flag when the drain runs out.
+  claude.ignoreInterrupts = true;
+
+  const result = await rt.request<{ stopped: number; remaining: number }>("thread/tasks/stop", { threadId: thread.id });
+
+  assert.deepEqual({ ...result }, { stopped: 0, remaining: 1 });
+  // The caller turns `remaining > 0` into SESSION_BUSY. Publishing idle here instead is the
+  // precise failure: the host still says it is working and nothing else would correct us until
+  // that turn ends on its own.
+  assert.equal(statuses.some((params) => params.status?.type === "idle"), false);
 });
 
 // "The host does not hold this session" is a whole answer, and the load belief is half of it.
