@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { READ_ONLY_TOOLS } from "../src/assistant/tools.ts";
-import {
+import { hasUnresolvedGoalCancel,
   assistantEventIsActionable,
   createOperationReconciliationLoop,
   createAttachmentCleanupOwner,
@@ -59,6 +59,8 @@ import {
   recoverCancelGoalInterrupt,
   interruptCancelledGoalTurn,
   restoredGoalControlIsActive,
+  priorGoalReceipt,
+  restatedGoalOperationVerdict,
   recoverReadyEndpointOwners,
   recoverRemovalOperation,
   recoverableLifecycleEndpointReferences,
@@ -2976,6 +2978,46 @@ test("startup managed recovery acknowledges only the exact ready generation", as
   );
 });
 
+// Cursor stores the MODEL's restatement of an objective, so recovery cannot prove a goal command
+// by comparing text. It proves it by the goal's identity against what was there before dispatch.
+test("a goal command for a restating provider is proven by goal identity, never by wording", () => {
+  const before = { priorGoal: { goalId: "g-old", continuationCount: 4 } };
+  const none = { priorGoal: null };
+  // set: a goal that is not the one before.
+  assert.equal(restatedGoalOperationVerdict("set_goal", before, { goalId: "g-new", status: "active" }), "proven");
+  assert.equal(restatedGoalOperationVerdict("set_goal", none, { goalId: "g-new", status: "complete" }), "proven", "a goal finished at once still proves the set");
+  assert.equal(restatedGoalOperationVerdict("set_goal", before, { goalId: "g-old", status: "active" }), "unproven", "the old goal is not proof");
+  assert.equal(restatedGoalOperationVerdict("set_goal", before, null), "unproven");
+  // No receipt: written right before dispatch and fail-closed, so nothing was sent.
+  assert.equal(restatedGoalOperationVerdict("set_goal", undefined, { goalId: "g-new", status: "active" }), "not_dispatched");
+  assert.equal(restatedGoalOperationVerdict("set_goal", { turnId: "t" }, { goalId: "g-new", status: "active" }), "not_dispatched");
+  // resume: the same goal, active or continued since.
+  assert.equal(restatedGoalOperationVerdict("resume_goal", before, { goalId: "g-old", status: "active", continuationCount: 4 }), "proven");
+  assert.equal(restatedGoalOperationVerdict("resume_goal", before, { goalId: "g-old", status: "paused", continuationCount: 6 }), "proven", "re-paused after being continued");
+  assert.equal(restatedGoalOperationVerdict("resume_goal", before, { goalId: "g-old", status: "paused", continuationCount: 4 }), "unproven");
+  assert.equal(restatedGoalOperationVerdict("resume_goal", before, { goalId: "g-new", status: "active" }), "unproven", "a different goal is not this one resumed");
+  assert.equal(restatedGoalOperationVerdict("resume_goal", none, { goalId: "g-new", status: "active" }), "unproven");
+  // cancel: gone or ended.
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", before, null), "proven");
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", before, { goalId: "g-old", status: "complete" }), "proven");
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", before, { goalId: "g-old", status: "active" }), "unproven");
+  // The prior goal is recorded immediately before the clear is sent; without it nothing was sent.
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", undefined, { goalId: "g-old", status: "active" }), "not_dispatched");
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", none, { goalId: "g-new", status: "active" }), "not_dispatched", "no goal then, nothing sent");
+  // pause has no prompt that reaches it.
+  assert.equal(restatedGoalOperationVerdict("pause_goal", before, { goalId: "g-old", status: "paused" }), "not_dispatched", "refused before dispatch");
+});
+
+test("the prior goal is recorded only from a real reading", () => {
+  assert.deepEqual(priorGoalReceipt({ goal: null, known: true }), { priorGoal: null });
+  assert.deepEqual(priorGoalReceipt({ goal: { goalId: "g", continuationCount: 3, objective: "x", status: "paused" } }), { priorGoal: { goalId: "g", continuationCount: 3 } });
+  assert.deepEqual(priorGoalReceipt({ goal: { goalId: "g", objective: "x", status: "active" } }), { priorGoal: { goalId: "g", continuationCount: 0 } });
+  // Without a reading there is nothing to prove against, so the command must not be sent.
+  assert.throws(() => priorGoalReceipt({ goal: null, known: false }), /could not be read/u, "unknown is not none");
+  assert.throws(() => priorGoalReceipt(undefined), /could not be read/u);
+  assert.throws(() => priorGoalReceipt({ goal: { objective: "x", status: "active" } }), /no id/u);
+});
+
 test("managed restart preserves only a validated active goal marker", () => {
   assert.equal(restoredGoalControlIsActive({ goal: { status: "active" } }), true);
   for (const status of ["paused", "blocked", "usageLimited", "budgetLimited", "complete"]) {
@@ -4142,4 +4184,18 @@ test("a delegated set_option settles as the kind that performed the write", () =
   const { kind, args } = delegatedSettingOperation("set_option", { option: "effort", value: "medium" });
   assert.equal(provenPendingSetting(kind, { effort: "low" }, args, { resolved: "low" }), true,
     "a delegated effort that resolved and committed must not be reported as having had no effect");
+});
+
+// A cancel whose `/goal clear` died with the host leaves the goal reading active; the restart
+// resume must not start that goal's loop again while the cancel is unresolved.
+test("an unresolved cancel for the session holds back the restart resume", () => {
+  const cancel = (nickname: string, goalId?: string) => ({
+    kind: "cancel_goal", args: { nickname }, ...(goalId ? { receipt: { priorGoal: { goalId, continuationCount: 0 } } } : {}),
+  });
+  assert.equal(hasUnresolvedGoalCancel([cancel("w1", "g1")], "w1", "g1"), true);
+  assert.equal(hasUnresolvedGoalCancel([cancel("w1", "g1")], "w1", "g2"), false, "a later goal the owner set is not the cancelled one");
+  assert.equal(hasUnresolvedGoalCancel([cancel("w2", "g1")], "w1", "g1"), false, "another session's cancel");
+  assert.equal(hasUnresolvedGoalCancel([cancel("w1")], "w1", "g1"), false, "a cancel that recorded no goal holds nothing back");
+  assert.equal(hasUnresolvedGoalCancel([{ kind: "set_goal", args: { nickname: "w1" }, receipt: { priorGoal: { goalId: "g1", continuationCount: 0 } } }], "w1", "g1"), false);
+  assert.equal(hasUnresolvedGoalCancel([cancel("w1", "g1")], "w1", undefined), false);
 });

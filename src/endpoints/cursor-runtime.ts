@@ -97,6 +97,14 @@ interface ThreadState {
   // stalled by lock latency on NFS-backed storage, so a hundred-turn worker opening its
   // transcript is a shape worth not repeating.
   historyCache?: { generation: number; turns: HistoryTurn[] };
+  // What this process last told the panel about the goal: `undefined` until the first read, then
+  // the goal's identity-and-status key, or null for none. See `watchGoal`.
+  goalSeen?: string | null | undefined;
+  goalCheckedAt?: number;
+  goalReading?: boolean;
+  // A forced look asked for while one was in flight. That read may have started before the
+  // change it was asked to see, so it is run again rather than dropped.
+  goalRecheck?: boolean;
 }
 
 export interface CursorRuntimeOptions {
@@ -108,6 +116,43 @@ export interface CursorRuntimeOptions {
     onExit(reason: string): void;
   }) => CursorPluginClient;
   readonly now?: () => number;
+  // How long a goal command waits to see its effect in the agent's checkpoint. Overridable so
+  // tests do not sit out the production budget.
+  readonly goalConfirmMs?: number;
+  readonly goalConfirmPollMs?: number;
+  readonly goalSettleLookMs?: number;
+}
+
+// A goal command is an ordinary prompt the MODEL acts on, so its effect lands when the model gets
+// to it: early in the run, but behind the model's own first response. Measured on a scratch agent,
+// a `/goal` turn created its goal inside the first step. The budget bounds how long a set_goal
+// blocks its caller -- and, since the tool runs under the worker's mutation lease, how long other
+// changes to that worker wait behind it; an effect that has not landed by then is reported as not
+// landed yet (`pending` / `clearing`), never as done.
+const GOAL_CONFIRM_MS = 30_000;
+const GOAL_CONFIRM_POLL_MS = 1_000;
+// How long after a goal command on an IDLE worker its own follow-up look waits. See
+// `afterGoalCommand`.
+const GOAL_SETTLE_LOOK_MS = 2_000;
+// How often a RUNNING turn's goal is re-read. The model can create, finish or re-scope a goal at
+// any step, and nothing tells the panel: the SDK publishes no goal event. Each read is one agent
+// row and one blob, against a run that is itself making model calls, so this is a cost bounded
+// well below the work it reports on.
+const GOAL_WATCH_MS = 20_000;
+// The words `/goal` takes as a command rather than as an objective: the two measured ones, and
+// the verbs a model may plausibly read the same way. Not "set" or "complete": "set up CI" and
+// "complete the migration" are objectives, and refusing them would cost more than it saves.
+const GOAL_COMMAND_WORDS = new Set(["clear", "resume", "pause", "cancel", "stop", "reset"]);
+
+// The goal as the host reads it from the checkpoint. `goalId` and `continuationCount` are what
+// make a Cursor goal command provable: the stored objective is the MODEL's restatement of the
+// request -- measured, "each fruit name I send you" came back as "each fruit name the user
+// sends" -- so equality with the requested text proves nothing.
+interface CursorGoalReading {
+  objective: string;
+  status: "active" | "paused" | "complete";
+  goalId: string;
+  continuationCount: number;
 }
 
 interface CursorAgentRow {
@@ -208,19 +253,26 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       case "thread/turn/trace": return await this.turnTrace(args) as T;
       case "thread/archive": return await this.threadSetArchived(args, true) as T;
       case "thread/unarchive": return await this.threadSetArchived(args, false) as T;
-      // NOT IMPLEMENTED, which is different from unsupported by Cursor — and several of these
-      // ARE supported by the SDK, so the refusal is QiYan's gap, not Cursor's limit:
-      //   thread/goal/*      — goals exist; the SDK exposes CONTINUING one but no way to read
-      //                        or set one, so QiYan has nothing to answer a get with
+      // A goal is read from the agent's checkpointed conversation state (`cursor-host/goal.ts`),
+      // and changed by prompting the model, which owns Cursor's goal tools -- see `goalSet`.
+      case "thread/goal/get": return await this.goalGet(args) as T;
+      case "thread/goal/set": {
+        const result = await this.goalSet(args);
+        this.afterGoalCommand(requireString(args.threadId, "threadId"));
+        return result as T;
+      }
+      case "thread/goal/clear": {
+        const result = await this.goalClear(args);
+        this.afterGoalCommand(requireString(args.threadId, "threadId"));
+        return result as T;
+      }
+      // NOT IMPLEMENTED, which is different from unsupported by Cursor:
       //   thread/tasks/stop  — tasks are reported, but the SDK offers no stop for an individual
       //                        one; `turn/interrupt` ends the run they live in
       // Each refuses by name rather than answering emptily, so nothing reads a gap as a fact
       // about the session.
       case "thread/turns/list": return await this.turnsList(args) as T;
       case "thread/name/set":
-      case "thread/goal/get":
-      case "thread/goal/set":
-      case "thread/goal/clear":
       case "thread/tasks/stop":
         throw new AppError("UNSUPPORTED_CAPABILITY", `cursor endpoint does not implement ${method}`);
       default:
@@ -263,6 +315,9 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const sessionId = randomUUID();
     await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
     this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), generation: 0 });
+    // A goal this agent already has -- set by its model before QiYan last restarted -- reaches the
+    // panel now, rather than at the end of whatever turn runs next.
+    this.watchGoal(threadId, true);
     return this.threadView(threadId, cwd);
   }
 
@@ -549,6 +604,232 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     return { entries: Array.isArray(entries) ? entries : [] };
   }
 
+  private async goalGet(params: Record<string, unknown>): Promise<{ goal: CursorGoalReading | null; known: true }> {
+    return { goal: await this.readGoal(requireString(params.threadId, "threadId")), known: true };
+  }
+
+  // The thread id IS the Cursor agent id, so the host reads exactly this agent's state.
+  private async readGoal(threadId: string): Promise<CursorGoalReading | null> {
+    const state = this.requireThread(threadId);
+    const answer = await this.pluginRequest<{ goal?: Partial<Record<keyof CursorGoalReading, unknown>> | null; known?: unknown }>("goal", [threadId, state.cwd]);
+    const goal = answer?.goal;
+    if (answer?.known !== true || goal === undefined) {
+      throw new AppError("OPERATION_FAILED", "cursor host returned no goal reading");
+    }
+    if (goal === null) return null;
+    if (typeof goal.objective !== "string" || typeof goal.goalId !== "string"
+      || (goal.status !== "active" && goal.status !== "paused" && goal.status !== "complete")) {
+      throw new AppError("OPERATION_FAILED", "cursor host returned a malformed goal");
+    }
+    return {
+      objective: goal.objective,
+      status: goal.status,
+      goalId: goal.goalId,
+      continuationCount: typeof goal.continuationCount === "number" ? goal.continuationCount : 0,
+    };
+  }
+
+  // Tells the panel when the goal changes, as Codex does natively with `thread/goal/updated`.
+  //
+  // Cursor publishes no goal event -- its goal tool calls are filtered out of the stream -- so
+  // the only way to notice a goal the MODEL set mid-run is to look. This looks at the moments a
+  // change can have become visible: a turn ending, a goal command returning, a thread opening,
+  // and, while a turn runs, at most every GOAL_WATCH_MS on the back of the worker's own activity.
+  // Only a CHANGE is emitted, so a long turn costs reads, not notifications.
+  //
+  // A failed read is dropped, not reported as "no goal": the next trigger reads again, and the
+  // panel keeps showing the last thing that was actually read.
+  private watchGoal(threadId: string, force: boolean): void {
+    const state = this.threads.get(threadId);
+    if (!state) return;
+    if (state.goalReading) {
+      if (force) state.goalRecheck = true;
+      return;
+    }
+    const now = (this.options.now ?? Date.now)();
+    if (!force && state.goalCheckedAt !== undefined && now - state.goalCheckedAt < GOAL_WATCH_MS) return;
+    state.goalReading = true;
+    state.goalRecheck = false;
+    state.goalCheckedAt = now;
+    void this.readGoal(threadId).then((goal) => {
+      if (this.threads.get(threadId) !== state) return;
+      const key = goal === null ? null : `${goal.goalId}\0${goal.status}\0${goal.objective}`;
+      if (key === state.goalSeen) return;
+      state.goalSeen = key;
+      if (goal === null) {
+        this.emitter.emit("notification", "thread/goal/cleared", { threadId });
+        return;
+      }
+      // Stamped with when the read STARTED: a goal event the dashboard already holds that is newer
+      // than this read must not be overwritten by it.
+      this.emitter.emit("notification", "thread/goal/updated", {
+        threadId,
+        turnId: state.running[0] ?? null,
+        goal: { objective: goal.objective, status: goal.status, updatedAt: now },
+      });
+    }, () => undefined).finally(() => {
+      state.goalReading = false;
+      if (state.goalRecheck && this.threads.get(threadId) === state) this.watchGoal(threadId, true);
+    });
+  }
+
+  // A goal command's caller shows what the command returned (`pending`, `clearing`, or the goal
+  // itself), so the watcher's memory of what it last emitted no longer describes the panel. It is
+  // forgotten, and the next read is emitted even if the goal is unchanged -- otherwise a command
+  // the model never acted on would leave `pending` on the panel for good. That read is not taken
+  // at once, which would race the caller's own answer; it comes with the next activity window or
+  // the end of the turn, both of which are moments the command can have been acted on.
+  //
+  // An idle worker has neither: its command turn already ended, and its end-of-turn read ran
+  // before the caller wrote `pending`. So it gets one look of its own, a moment later -- late
+  // enough that the read is stamped after the caller's answer and is not discarded as older.
+  private afterGoalCommand(threadId: string): void {
+    const state = this.threads.get(threadId);
+    if (!state) return;
+    state.goalSeen = undefined;
+    state.goalCheckedAt = (this.options.now ?? Date.now)();
+    if (state.running.length > 0) return;
+    const timer = setTimeout(() => {
+      if (this.threads.get(threadId) === state) this.watchGoal(threadId, true);
+    }, this.options.goalSettleLookMs ?? GOAL_SETTLE_LOOK_MS);
+    timer.unref?.();
+  }
+
+  // Cursor has no client call for a goal: its goal tools are the MODEL's, and it uses them when a
+  // prompt explicitly asks. So every command here is a prompt, delivered like any other, and
+  // judged only by what the agent's checkpoint says afterwards. Each wording below was checked
+  // against a real agent before it was written down:
+  //
+  //   `/goal <objective>`  created a goal; sent while another goal existed, it REPLACED it
+  //                        (new goal id). The objective is stored as the model restates it.
+  //   `/goal resume`       re-activated a paused goal (it was continued again)
+  //   `/goal clear`        ended the goal: the model sets it `complete`. Cursor has no clear
+  //                        a prompt can reach -- CLEARED exists in the enum, not in the tools.
+  //
+  // There is no pause. The model's tool can set `active` or `complete` and nothing else, and the
+  // backend pauses an idle goal ON ITS OWN (measured: after 3-9 continuations with nothing to
+  // do), so `paused` is a state Cursor reaches, not one QiYan can ask for.
+  private async goalSet(params: Record<string, unknown>): Promise<{ goal: unknown }> {
+    const threadId = requireString(params.threadId, "threadId");
+    const objective = typeof params.objective === "string" ? params.objective.trim() : "";
+    if (params.tokenBudget !== undefined) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "cursor goals have no token budget");
+    }
+    if (objective.length > 0) {
+      // `/goal clear the cache` would reach the model as the clear command. The wording is the
+      // model's to interpret, so an objective that opens with a command word is refused rather
+      // than sent in the hope it is read as an objective.
+      const first = /^[a-z]+/iu.exec(objective)?.[0]?.toLowerCase();
+      if (first !== undefined && GOAL_COMMAND_WORDS.has(first)) {
+        throw new AppError("CONFIGURATION_ERROR",
+          `a cursor goal objective cannot start with "${first}", which /goal reads as a command; reword it`);
+      }
+    }
+    const before = await this.readGoal(threadId);
+    if (objective.length > 0) {
+      await this.deliverGoalCommand(threadId, `/goal ${objective}`);
+      // A goal whose id is not the one that was there before: the one this command created.
+      const applied = await this.confirmAfterDelivery(threadId, (goal) => goal !== null && goal.goalId !== before?.goalId);
+      return { goal: applied ?? { objective, status: "pending" } };
+    }
+    if (params.status === "paused") {
+      throw new AppError("UNSUPPORTED_CAPABILITY",
+        "cursor goals cannot be paused on request: the backend pauses an idle goal by itself, and the model's goal tool can only set active or complete");
+    }
+    if (params.status !== "active") {
+      throw new AppError("CONFIGURATION_ERROR", "thread/goal/set needs an objective, or status active to resume");
+    }
+    // Refusals before anything is sent carry a no-effect code, so the operation ends failed with
+    // the reason instead of waiting on a recovery that has nothing to find.
+    if (before === null) throw new AppError("CONFIGURATION_ERROR", "this cursor worker has no goal to resume");
+    if (before.status === "active") return { goal: before };
+    // Only a PAUSED goal was ever resumed by prompt. A complete one is finished work: whether the
+    // model would reopen it or start another is unmeasured, so it is not asked.
+    if (before.status === "complete") {
+      throw new AppError("CONFIGURATION_ERROR", "this cursor worker's goal is complete; set a new goal instead of resuming it");
+    }
+    await this.deliverGoalCommand(threadId, "/goal resume");
+    // Re-activated, or already continued since: an idle goal is paused again by the backend
+    // within a few continuations, so `active` alone would miss a resume that worked.
+    const applied = await this.confirmAfterDelivery(threadId, (goal) => goal?.goalId === before.goalId
+      && (goal.status === "active" || goal.continuationCount > before.continuationCount));
+    // Not seen yet: `pending`, as for a set -- the command is on its way. Answering with the goal
+    // as it still is (`paused`) would read as a resume that did nothing.
+    return { goal: applied ?? { ...before, status: "pending" } };
+  }
+
+  private async goalClear(params: Record<string, unknown>): Promise<{ goal: unknown }> {
+    const threadId = requireString(params.threadId, "threadId");
+    const before = await this.readGoal(threadId);
+    // Nothing is being pursued, so there is nothing to stop -- and sending the worker a turn to
+    // say so would cost a model call to change nothing.
+    if (before === null || before.status === "complete") return { goal: before };
+    await this.deliverGoalCommand(threadId, "/goal clear");
+    // Ended, and nothing else: a DIFFERENT goal in its place is the model starting new work, not
+    // the cancel this asked for.
+    const applied = await this.confirmAfterDelivery(threadId, (goal) => goal === null || goal.status === "complete");
+    // `clearing`, as for Claude: the command is on its way and the goal is still there. Reporting
+    // it gone would show the panel a stopped goal the worker is still pursuing.
+    if (applied === undefined) return { goal: { ...before, status: "clearing" } };
+    return { goal: applied };
+  }
+
+  // Polls the checkpoint until it agrees, or the budget runs out. `undefined` is "not yet" rather
+  // than a failure: the prompt was delivered and the model will very likely act on it, and
+  // throwing would invite a retry that sends it twice. A read that FAILS is not "not yet" -- it is
+  // a reason, and it is thrown.
+  private async confirmGoal(
+    threadId: string,
+    matches: (goal: CursorGoalReading | null) => boolean,
+  ): Promise<CursorGoalReading | null | undefined> {
+    const budget = this.options.goalConfirmMs ?? GOAL_CONFIRM_MS;
+    const poll = this.options.goalConfirmPollMs ?? GOAL_CONFIRM_POLL_MS;
+    const deadline = Date.now() + budget;
+    for (;;) {
+      const goal = await this.readGoal(threadId);
+      if (matches(goal)) return goal;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return undefined;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(poll, remaining));
+        timer.unref?.();
+      });
+    }
+  }
+
+  // Once the command is delivered, nothing that goes wrong may read as "no effect": the worker
+  // has the prompt and may act on it, so a failure to CONFIRM it (the host dying, a read failing)
+  // is uncertain. Reporting it with its own code -- THREAD_NOT_FOUND from a dead host, say --
+  // would let the caller conclude nothing happened and send the command a second time.
+  private async confirmAfterDelivery(
+    threadId: string,
+    matches: (goal: CursorGoalReading | null) => boolean,
+  ): Promise<CursorGoalReading | null | undefined> {
+    try {
+      return await this.confirmGoal(threadId, matches);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new AppError("OPERATION_UNCERTAIN", `goal command was delivered, but its effect could not be read: ${reason}`);
+    }
+  }
+
+  // An idle worker takes the command as its own turn; a working one takes it as a steer into the
+  // turn it is running, which is the only way a goal that is driving a run can be reached at all.
+  // Measured for `/goal clear` steered into a goal-driven run: the steer was `complete_delivered`
+  // and the goal read `complete`. A steered set or resume is inferred from the same mechanism.
+  // Each outcome is judged by the checkpoint afterwards either way, never by the delivery.
+  // Each refusal (`SESSION_BUSY` racing a turn that just started, a steer the run would not take)
+  // reaches the caller with its reason.
+  private async deliverGoalCommand(threadId: string, command: string): Promise<void> {
+    const state = this.requireThread(threadId);
+    const input = [{ type: "text", text: command }];
+    if (state.running.length > 0) {
+      await this.turnSteer({ threadId, input });
+      return;
+    }
+    await this.turnStart({ threadId, clientUserMessageId: randomUUID(), input });
+  }
+
   private threadUnsubscribe(params: Record<string, unknown>): Record<string, never> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.threads.get(threadId);
@@ -595,6 +876,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // produces ~89 of these and only the newest is worth anything, so it goes out as a
     // notification the panel overwrites and nothing else keeps. Nothing of it is ever written to
     // QiYan's storage or sent to the owner's chat.
+    if (event.type === "content/thinking" || event.type === "content/tool") this.watchGoal(threadId, false);
     if (event.type === "content/thinking") {
       const state = this.threads.get(threadId);
       const turnId = state?.running[0];
@@ -761,6 +1043,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
         ? { id: turnId, status, itemsView: "full", items }
         : { id: turnId, status },
     });
+    // A turn ending is when a goal the model finished, or a lap it paused, becomes settled.
+    this.watchGoal(threadId, true);
     this.emitter.emit("notification", "thread/status/changed", { threadId, status: { type: "idle" } });
   }
 

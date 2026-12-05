@@ -1,4 +1,5 @@
 import { AppError } from "../core/errors.ts";
+import type { CursorCheckpointStoreLike } from "./goal.ts";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { carriesFinalAnswer, runInProgress, runTerminal } from "./terminal.ts";
@@ -94,6 +95,10 @@ export interface LocalAgentStoreLike {
       nextOffset?: string;
     }>;
   };
+  // The agent record and its checkpoint blobs, which is where a goal lives -- see `goal.ts`.
+  // Optional because only the goal read needs them, and a host without them says so.
+  readonly agents?: CursorCheckpointStoreLike["agents"];
+  readonly checkpoints?: CursorCheckpointStoreLike["checkpoints"];
   dispose?(): Promise<void>;
 }
 
