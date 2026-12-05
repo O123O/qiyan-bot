@@ -38,6 +38,12 @@ class FakeQuery implements SessionQuery {
     this.push({ type: "result", subtype: "success", user_message_uuid: uuid });
   }
 
+  // Top-level assistant output, which with nothing in flight is the only evidence the host
+  // gets that Claude started a turn of its own.
+  speakUnprompted(): void {
+    this.push({ type: "assistant", message: { content: [{ type: "text", text: "on it" }] } });
+  }
+
   // The SDK's own signal that a Task-tool subagent is now running detached from any turn.
   startSubagent(taskId: string): void {
     this.push({ type: "system", subtype: "task_started", task_id: taskId, subagent_type: "explore" });
@@ -235,7 +241,7 @@ test("background work still running on the host is recovered as well as a turn",
   await delay(20);
 
   assert.deepEqual(await runtime.recoverTurn("thread-1"), {
-    activity: { backgroundTasks: 0, subagents: 1 },
+    activity: { backgroundTasks: 0, subagents: 1, unattributedTurns: 0 },
   }, "no turn to adopt, but the session is still busy and says so");
 });
 
@@ -366,4 +372,30 @@ test("closing the connection leaves the remote host running; shutdown stops it b
     identity,
   );
   assert.equal(invocations.some((item) => item.operation === "stop-claude-host"), false);
+});
+
+// A turn Claude started for itself survives a QiYan restart the same way background work does:
+// the host kept running it. task/set reports only CHANGES, so a turn that merely continued
+// across the restart is reported by nothing else, and the session would read idle to every
+// archive, unadopt and restart check -- each of which would then close the query it runs in.
+test("a turn QiYan did not send is adopted across a restart, not re-learned as idle", async (t) => {
+  const { runtime, queries, streams } = await harness(t);
+  await runtime.start();
+  await runtime.host.open({ sessionId: "thread-1", mode: "create", cwd: "/work" });
+  // A turn runs and settles, then Claude picks up work on its own. The turn first is not
+  // scene-setting: output before this query has ever carried a send is a resume re-reading an
+  // older conversation, not a turn, and the host declines to count it.
+  assert.equal(await runtime.host.send("thread-1", "turn-1", "go"), true);
+  await delay(20);
+  queries.get("thread-1")!.settle("turn-1");
+  await delay(20);
+  queries.get("thread-1")!.speakUnprompted();
+  await delay(20);
+
+  streams[0]!.output.destroy();
+  await delay(20);
+
+  assert.deepEqual(await runtime.recoverTurn("thread-1"), {
+    activity: { backgroundTasks: 0, subagents: 0, unattributedTurns: 1 },
+  }, "no turn id to adopt -- it has none -- but the session is working and says so");
 });

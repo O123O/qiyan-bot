@@ -150,7 +150,7 @@ test("the built plugin answers quiesce in the shape the drain contract expects",
     await cursor.request("open", [{ sessionId: "s1", cwd: "/w", model: "composer-1" }]);
     assert.deepEqual(await cursor.request("quiesce"), {
       empty: true,
-      sessions: [{ sessionId: "s1", activity: "idle", inFlightTurns: [], backgroundTasks: [] }],
+      sessions: [{ sessionId: "s1", activity: "idle", inFlightTurns: [], unattributedTurn: false, backgroundTasks: [] }],
     });
 
     await cursor.request("send", ["s1", "turn-1", "hold while we look"]);

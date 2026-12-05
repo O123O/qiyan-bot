@@ -134,6 +134,11 @@ export class LocalClaudeHost implements ClaudeHost {
     // particular turn.
     const working = sessions.find((session) => session.inFlightTurns.length > 0);
     if (working) return { empty: false, sessions, reason: "turn_in_flight" };
+    // A turn Claude started for itself is work in exactly the sense this reading exists to
+    // protect -- it writes files and runs commands -- and it is named separately because
+    // "wait for it" is the same advice while "which turn?" has no answer.
+    const unattributed = sessions.find((session) => session.unattributedTurn);
+    if (unattributed) return { empty: false, sessions, reason: "unattributed_turn" };
     const busy = sessions.find((session) => session.backgroundTasks.length > 0);
     if (busy) return { empty: false, sessions, reason: "background_tasks" };
     return { empty: true, sessions };

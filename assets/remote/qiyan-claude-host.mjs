@@ -147,6 +147,18 @@ var ClaudeHostSession = class {
   backgroundTasks = /* @__PURE__ */ new Map();
   closed = false;
   lastActiveAt = 0;
+  // A turn QiYan did not send is executing. Set by top-level assistant output arriving with
+  // nothing in flight, cleared by the end-of-turn that follows it. See `unattributedTurn` on
+  // SessionStatus for why the session is otherwise reported idle while it works.
+  unattributed = false;
+  // Whether this query has ever carried a send. A turn Claude starts for itself always FOLLOWS
+  // one: a task notification can only report work some turn spawned, and a Stop hook can only
+  // fire after a turn. So top-level output before the first send is not a self-started turn,
+  // and treating it as one would hold a session working with no result coming to clear it.
+  // The case that matters is a resume, where the SDK re-reads a conversation this query did
+  // not run -- I found no path that replays assistant rows into the stream, and this makes the
+  // question moot rather than resting on its absence.
+  everSent = false;
   drained;
   // When this session last did anything observable. Eviction orders on it, so a session a
   // worker uses constantly outlives one that was merely opened earlier.
@@ -172,6 +184,7 @@ var ClaudeHostSession = class {
       origin: { kind: "human" },
       uuid
     });
+    this.everSent = true;
     this.emit({ type: "turn/accepted", sessionId: this.sessionId, uuid, at: this.now() });
     return true;
   }
@@ -238,6 +251,7 @@ var ClaudeHostSession = class {
       sessionId: this.sessionId,
       activity: this.activity(),
       inFlightTurns: this.inFlight.map((turn) => turn.uuid),
+      unattributedTurn: this.unattributed,
       backgroundTasks: [...this.backgroundTasks.entries()].map(([id, task]) => ({
         taskId: id,
         kind: task.kind,
@@ -250,8 +264,16 @@ var ClaudeHostSession = class {
   // background task outstanding. Eviction uses the same rule — a session with a live
   // background task must not be unloaded, or the task's result is lost.
   activity() {
-    if (this.inFlight.length > 0) return "working";
+    if (this.inFlight.length > 0 || this.unattributed) return "working";
     return this.backgroundTasks.size > 0 ? "background" : "idle";
+  }
+  // Flips the unattributed flag and reports it, returning whether anything changed. The report
+  // goes out on `task/set` because that is the event a consumer already turns into a published
+  // status; a silent flip would leave the session reading idle until the next task change.
+  setUnattributed(value) {
+    if (this.unattributed === value) return;
+    this.unattributed = value;
+    this.emitTaskSet();
   }
   isEvictable() {
     return this.activity() === "idle";
@@ -284,6 +306,7 @@ var ClaudeHostSession = class {
       background: tasks.filter((task) => task.kind === "background").length,
       subagents: tasks.filter((task) => task.kind === "subagent").length,
       descriptions: tasks.map((task) => task.description).filter((text) => text !== void 0),
+      unattributed: this.unattributed,
       at: this.now()
     });
   }
@@ -304,6 +327,7 @@ var ClaudeHostSession = class {
         at: this.now()
       });
     } finally {
+      this.setUnattributed(false);
       for (const turn of this.inFlight.splice(0)) {
         this.emit({
           type: "turn/completed",
@@ -328,6 +352,7 @@ var ClaudeHostSession = class {
       return;
     }
     const nested = message.parent_tool_use_id != null;
+    if (type === "assistant" && !nested && this.inFlight.length === 0 && this.everSent) this.setUnattributed(true);
     if (type === "assistant") {
       this.emit({
         type: nested ? "content/nested" : "content/assistant",
@@ -401,6 +426,7 @@ var ClaudeHostSession = class {
     });
   }
   consumeResult(message) {
+    this.setUnattributed(false);
     const uuid = typeof message.user_message_uuid === "string" ? message.user_message_uuid : void 0;
     const origin = message.origin ?? {};
     const isTaskNotification = origin.kind === "task-notification";
@@ -556,6 +582,8 @@ var LocalClaudeHost = class {
     const sessions = [...this.sessions.values()].map((session) => session.status());
     const working = sessions.find((session) => session.inFlightTurns.length > 0);
     if (working) return { empty: false, sessions, reason: "turn_in_flight" };
+    const unattributed = sessions.find((session) => session.unattributedTurn);
+    if (unattributed) return { empty: false, sessions, reason: "unattributed_turn" };
     const busy = sessions.find((session) => session.backgroundTasks.length > 0);
     if (busy) return { empty: false, sessions, reason: "background_tasks" };
     return { empty: true, sessions };

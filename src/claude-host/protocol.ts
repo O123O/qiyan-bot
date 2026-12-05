@@ -25,6 +25,15 @@ export interface SessionStatus {
   // Accepted sends that have not settled, in submission order.
   inFlightTurns: string[];
   backgroundTasks: BackgroundTaskView[];
+  // A turn is executing that QiYan did not send and cannot name.
+  //
+  // Claude starts turns of its own: a background task finishing re-invokes the agent with a
+  // `<task-notification>` row, and a Stop hook can do the same. Those turns are real work --
+  // tool calls, edits, API requests -- but they are in neither of the two sets above, so a
+  // session running one reported `idle` while it was plainly working. Worse than the wrong
+  // badge: the restart guard refuses on `active`, so an unattributed turn read as a session
+  // safe to restart on top of.
+  unattributedTurn: boolean;
 }
 
 export interface HostStatus {
@@ -73,7 +82,19 @@ export type HostEvent =
   | (HostEventBase & { type: "content/assistant"; message: Record<string, unknown> })
   | (HostEventBase & { type: "content/nested"; message: Record<string, unknown> })
   // The whole live set after any change, so a consumer never maintains its own counters.
-  | (HostEventBase & { type: "task/set"; background: number; subagents: number; descriptions: string[] });
+  //
+  // `unattributed` rides this event rather than one of its own because it is the same question
+  // the counts answer -- "is this session busy with something no turn of ours owns?" -- and the
+  // consumer already turns this event into a published status. It is emitted on its own
+  // transitions too, so the moment a task notification hands off to the turn it triggers is
+  // reported rather than falling into the gap between the two.
+  | (HostEventBase & {
+    type: "task/set";
+    background: number;
+    subagents: number;
+    descriptions: string[];
+    unattributed: boolean;
+  });
 
 // What a host reports when asked whether it can be replaced. An `empty` reading means every
 // loaded session has no accepted-but-unsettled turn and no live background task.
@@ -86,7 +107,7 @@ export interface QuiesceReport {
   empty: boolean;
   sessions: SessionStatus[];
   // A safeToken naming what is not empty, so a deferral says why without a formatted sentence.
-  reason?: "turn_in_flight" | "background_tasks";
+  reason?: "turn_in_flight" | "background_tasks" | "unattributed_turn";
 }
 
 // One request per ClaudeHost method, so the server's dispatch is mechanical and the wire

@@ -246,11 +246,13 @@ export class SessionService {
       let active = current.status === "active" ? current.activeTurnId ?? undefined : undefined;
       if (!active && current.status === "active" && options.recoverExactTurn && turnId) active = turnId;
       if (current.status === "active" && !active && current.backgroundWork) {
-        // The session is busy with work that belongs to no turn: a Claude background command
-        // or subagent still running after the turn that started it ended. Stopping that is the
-        // only way back to idle, and therefore the only way to archive or restart the session —
-        // there is no turn to interrupt, so refusing here left it busy with nothing able to
-        // end it.
+        // The session is busy with work that belongs to no turn of OURS: a Claude background
+        // command or subagent still running after the turn that started it ended, or a turn
+        // Claude started for itself answering a task notification. Stopping that is the only
+        // way back to idle, and therefore the only way to archive or restart the session —
+        // there is no turn WE can name to interrupt, so refusing here left it busy with nothing
+        // able to end it. The endpoint decides which of the two it is and acts accordingly;
+        // from here they are the same request.
         //
         // Only a Claude endpoint ever reports background work, so this is not a capability
         // probe and a failure here is a real failure — reported as OPERATION_UNCERTAIN

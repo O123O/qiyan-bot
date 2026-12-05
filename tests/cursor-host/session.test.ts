@@ -281,7 +281,7 @@ test("closing a session cancels its run and settles the turn as interrupted", as
 test("quiesce reports a turn in flight, and emptiness once it settles", async () => {
   const { host: cursor, fake } = host();
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
-  assert.deepEqual(await cursor.quiesce(), { empty: true, sessions: [{ sessionId: "s1", activity: "idle", inFlightTurns: [], backgroundTasks: [] }] });
+  assert.deepEqual(await cursor.quiesce(), { empty: true, sessions: [{ sessionId: "s1", activity: "idle", inFlightTurns: [], unattributedTurn: false, backgroundTasks: [] }] });
 
   await cursor.send("s1", "turn-1", "hello");
   const busy = await cursor.quiesce();

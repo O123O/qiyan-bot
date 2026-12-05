@@ -29,6 +29,11 @@ export interface CursorSessionStatus {
   activity: "idle" | "working";
   inFlightTurns: string[];
   backgroundTasks: Array<{ taskId: string; kind: "subagent" | "background"; description?: string; startedAt: number }>;
+  // Always false, and a fact rather than a placeholder: a Cursor run starts only from a `send`
+  // or a `summarize` this host issued, so there is no path by which a turn executes that this
+  // host did not start. Claude has one -- a task notification re-invokes the agent -- which is
+  // why the shared `SessionStatus` carries the field at all.
+  unattributedTurn: false;
 }
 
 // What a steer did, and where the owner's text will actually run.
@@ -199,6 +204,7 @@ export class CursorSession {
       sessionId: this.options.sessionId,
       activity: this.run ? "working" : "idle",
       inFlightTurns: this.activeUuid ? [this.activeUuid] : [],
+      unattributedTurn: false,
       // Reported as "subagent" because that is what a Cursor task is — a `Task` child with its
       // own session. QiYan's two kinds exist because the Web UI reports them separately.
       backgroundTasks: [...this.tasks.values()].map((task) => ({ kind: "subagent" as const, ...task })),
