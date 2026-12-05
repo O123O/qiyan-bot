@@ -2336,13 +2336,13 @@ export function restatedGoalOperationVerdict(
   receipt: unknown,
   goal: { goalId?: unknown; status?: unknown; continuationCount?: unknown } | null | undefined,
 ): "proven" | "unproven" | "not_dispatched" {
-  if (kind === "cancel_goal") return goal === null || goal?.status === "complete" ? "proven" : "unproven";
   // Refused by the runtime before anything is sent: such a provider has no pause to send.
   if (kind === "pause_goal") return "not_dispatched";
   const prior = receipt && typeof receipt === "object" && Object.hasOwn(receipt, "priorGoal")
     ? (receipt as PriorGoalReceipt).priorGoal
     : undefined;
   if (prior === undefined) return "not_dispatched";
+  if (kind === "cancel_goal") return goal === null || goal?.status === "complete" ? "proven" : "unproven";
   if (!goal || typeof goal.goalId !== "string") return "unproven";
   if (kind === "set_goal") return goal.goalId !== prior?.goalId ? "proven" : "unproven";
   if (prior === null || goal.goalId !== prior.goalId) return "unproven";
@@ -2354,12 +2354,20 @@ export function restatedGoalOperationVerdict(
 // host before the model acted on it -- which is exactly why the goal can still read active after a
 // restart -- so the restart resume must not start the loop again: that would revive a goal the
 // owner stopped.
+//
+// Matched by GOAL ID, from the goal the cancel recorded before dispatch: a cancel row can stay
+// unresolved for as long as its goal reads active, and matching by nickname alone would also hold
+// back a later goal the owner set, or a new session that reused the nickname. A cancel with no
+// recorded goal (a provider whose goals have no id) holds nothing back.
 export function hasUnresolvedGoalCancel(
-  recoverable: ReadonlyArray<{ kind: string; args?: unknown }>,
+  recoverable: ReadonlyArray<{ kind: string; args?: unknown; receipt?: unknown }>,
   nickname: string,
+  goalId: unknown,
 ): boolean {
+  if (typeof goalId !== "string") return false;
   return recoverable.some((operation) => operation.kind === "cancel_goal"
-    && (operation.args as { nickname?: unknown } | undefined)?.nickname === nickname);
+    && (operation.args as { nickname?: unknown } | undefined)?.nickname === nickname
+    && (operation.receipt as Partial<PriorGoalReceipt> | undefined)?.priorGoal?.goalId === goalId);
 }
 
 export async function recoverCancelGoalInterrupt(options: {
@@ -5403,6 +5411,9 @@ export async function buildProductionApp(
               "this worker's goal is cancelled by a prompt the interrupt would cut off; cancel the goal, then interrupt once get_goal reads complete");
           }
         }
+        // Which goal this cancel is for, so a restart that finds it still active and the cancel
+        // unresolved holds back exactly that goal's resume -- see `hasUnresolvedGoalCancel`.
+        await recordPriorGoal(args.nickname, context);
         await sessions.refreshNativeState(args.nickname);
         let turnId: string | null = null;
         try { turnId = sessions.activeTurnId(args.nickname); }
@@ -6969,7 +6980,7 @@ export async function buildProductionApp(
     // even after the read itself was fixed. Every live read is a chance to correct that.
     observeGoal(nickname, goal);
     if (goal?.goal?.status !== "active") return;
-    if (hasUnresolvedGoalCancel(operations.listRecoverable(), nickname)) return;
+    if (hasUnresolvedGoalCancel(operations.listRecoverable(), nickname, (goal.goal as { goalId?: unknown }).goalId)) return;
     scheduling?.enqueueRuntimeRecovery({
       nickname,
       endpointId: session.endpoint,

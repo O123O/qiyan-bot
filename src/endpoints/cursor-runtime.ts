@@ -815,6 +815,9 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
 
   // An idle worker takes the command as its own turn; a working one takes it as a steer into the
   // turn it is running, which is the only way a goal that is driving a run can be reached at all.
+  // Measured for `/goal clear` steered into a goal-driven run: the steer was `complete_delivered`
+  // and the goal read `complete`. A steered set or resume is inferred from the same mechanism.
+  // Each outcome is judged by the checkpoint afterwards either way, never by the delivery.
   // Each refusal (`SESSION_BUSY` racing a turn that just started, a steer the run would not take)
   // reaches the caller with its reason.
   private async deliverGoalCommand(threadId: string, command: string): Promise<void> {

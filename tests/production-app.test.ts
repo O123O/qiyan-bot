@@ -2998,9 +2998,11 @@ test("a goal command for a restating provider is proven by goal identity, never 
   assert.equal(restatedGoalOperationVerdict("resume_goal", before, { goalId: "g-new", status: "active" }), "unproven", "a different goal is not this one resumed");
   assert.equal(restatedGoalOperationVerdict("resume_goal", none, { goalId: "g-new", status: "active" }), "unproven");
   // cancel: gone or ended.
-  assert.equal(restatedGoalOperationVerdict("cancel_goal", undefined, null), "proven");
-  assert.equal(restatedGoalOperationVerdict("cancel_goal", undefined, { goalId: "g-old", status: "complete" }), "proven");
-  assert.equal(restatedGoalOperationVerdict("cancel_goal", undefined, { goalId: "g-old", status: "active" }), "unproven");
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", before, null), "proven");
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", before, { goalId: "g-old", status: "complete" }), "proven");
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", before, { goalId: "g-old", status: "active" }), "unproven");
+  // The prior goal is recorded immediately before the clear is sent; without it nothing was sent.
+  assert.equal(restatedGoalOperationVerdict("cancel_goal", undefined, { goalId: "g-old", status: "active" }), "not_dispatched");
   // pause has no prompt that reaches it.
   assert.equal(restatedGoalOperationVerdict("pause_goal", before, { goalId: "g-old", status: "paused" }), "not_dispatched", "refused before dispatch");
 });
@@ -4186,8 +4188,13 @@ test("a delegated set_option settles as the kind that performed the write", () =
 // A cancel whose `/goal clear` died with the host leaves the goal reading active; the restart
 // resume must not start that goal's loop again while the cancel is unresolved.
 test("an unresolved cancel for the session holds back the restart resume", () => {
-  assert.equal(hasUnresolvedGoalCancel([{ kind: "cancel_goal", args: { nickname: "w1" } }], "w1"), true);
-  assert.equal(hasUnresolvedGoalCancel([{ kind: "cancel_goal", args: { nickname: "w2" } }], "w1"), false, "another session's cancel");
-  assert.equal(hasUnresolvedGoalCancel([{ kind: "set_goal", args: { nickname: "w1" } }], "w1"), false);
-  assert.equal(hasUnresolvedGoalCancel([], "w1"), false);
+  const cancel = (nickname: string, goalId?: string) => ({
+    kind: "cancel_goal", args: { nickname }, ...(goalId ? { receipt: { priorGoal: { goalId, continuationCount: 0 } } } : {}),
+  });
+  assert.equal(hasUnresolvedGoalCancel([cancel("w1", "g1")], "w1", "g1"), true);
+  assert.equal(hasUnresolvedGoalCancel([cancel("w1", "g1")], "w1", "g2"), false, "a later goal the owner set is not the cancelled one");
+  assert.equal(hasUnresolvedGoalCancel([cancel("w2", "g1")], "w1", "g1"), false, "another session's cancel");
+  assert.equal(hasUnresolvedGoalCancel([cancel("w1")], "w1", "g1"), false, "a cancel that recorded no goal holds nothing back");
+  assert.equal(hasUnresolvedGoalCancel([{ kind: "set_goal", args: { nickname: "w1" }, receipt: { priorGoal: { goalId: "g1", continuationCount: 0 } } }], "w1", "g1"), false);
+  assert.equal(hasUnresolvedGoalCancel([cancel("w1", "g1")], "w1", undefined), false);
 });
