@@ -707,6 +707,9 @@ function terminalStatus(value) {
 }
 
 // src/cursor-host/host.ts
+function isUnclaimedReservation(run) {
+  return run.status.toLowerCase() === "queued" && (run.startedAt === null || run.startedAt === void 0);
+}
 var LocalCursorHost = class _LocalCursorHost {
   constructor(sdk, options) {
     this.sdk = sdk;
@@ -734,7 +737,54 @@ var LocalCursorHost = class _LocalCursorHost {
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
       for (const listener of this.listeners) listener(event);
     }));
+    if (request.agentId !== void 0) await this.releaseCreateReservation(request.agentId, request.cwd);
     return await session.open();
+  }
+  // `Agent.create` does not make an empty agent: it allocates turn 1 as a `queued` run, pins it
+  // as the agent's `activeRunId`, and RETURNS it to the caller (`createAgent` in the installed
+  // build). The first `send()` on that same object fills the reservation -- measured on a fresh
+  // agent: `1:queued` -> `1:running` -> `1:finished`, `activeRunId` back to null.
+  //
+  // A RESUMED agent holds no such handle, so its `send()` takes the follow-up path, which calls
+  // the busy check with `throwIfBusy: true` and refuses:
+  //
+  //   AgentBusyError: Agent agent-... already has active run run-...
+  //
+  // QiYan creates the agent at `create_session` and does NOT send a first turn -- it waits for
+  // the owner. So a worker created and not messaged before this process ends is wedged FOREVER:
+  // every later send resumes the agent and is refused, and the refusal arrives as "turn/start
+  // outcome is uncertain". Measured on a real worker, created 2026-12-04 21:41 and unusable
+  // from then on.
+  //
+  // A run that is `queued` with no `startedAt` is nobody's work: it carries no message, nothing
+  // has run, and no process can claim it across a restart. Cancelling it is the only way to make
+  // the agent usable again. A run that is actually `running` is left alone -- that is a real
+  // turn, possibly another instance's, and preempting it (`local: { force: true }`) would
+  // discard work this host cannot see.
+  //
+  // Best effort. Failing the open would make a transient store error look like a dead worker,
+  // and a send that still cannot run now reports the SDK's own reason rather than "uncertain".
+  async releaseCreateReservation(agentId, cwd) {
+    const open = this.options.openStore;
+    const cancel = this.sdk.Agent.cancelRun;
+    if (open === void 0 || cancel === void 0) return;
+    let store;
+    try {
+      store = await open(cwd);
+    } catch {
+      return;
+    }
+    try {
+      const page = await store.runs.list({ filter: { agentIds: [agentId] } });
+      for (const run of page.items) {
+        if (run.agentId !== void 0 && run.agentId !== agentId) continue;
+        if (!isUnclaimedReservation(run)) continue;
+        await cancel.call(this.sdk.Agent, run.runId, { apiKey: this.options.apiKey, local: { cwd } });
+      }
+    } catch {
+    } finally {
+      await store.dispose?.().catch(() => void 0);
+    }
   }
   async close(sessionId) {
     const session = this.sessions.get(sessionId);

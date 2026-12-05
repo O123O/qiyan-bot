@@ -87,6 +87,13 @@ export interface CursorModelView {
   readonly defaultOtherParams?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
 }
 
+// A turn that was allocated and never began. `queued` is the store's own lowercase spelling
+// (`LocalAgentRunStatus`), and `startedAt` is null until the run actually starts -- so the pair
+// says "allocated, nothing has happened" and nothing else does.
+function isUnclaimedReservation(run: { status: string; startedAt?: number | null }): boolean {
+  return run.status.toLowerCase() === "queued" && (run.startedAt === null || run.startedAt === undefined);
+}
+
 interface CursorCatalogueEntry {
   readonly id: string;
   readonly displayName?: string;
@@ -129,7 +136,52 @@ export class LocalCursorHost {
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
       for (const listener of this.listeners) listener(event);
     }));
+    // Only on a RESUME. A create makes its own reservation and holds the handle to it.
+    if (request.agentId !== undefined) await this.releaseCreateReservation(request.agentId, request.cwd);
     return await session.open();
+  }
+
+  // `Agent.create` does not make an empty agent: it allocates turn 1 as a `queued` run, pins it
+  // as the agent's `activeRunId`, and RETURNS it to the caller (`createAgent` in the installed
+  // build). The first `send()` on that same object fills the reservation -- measured on a fresh
+  // agent: `1:queued` -> `1:running` -> `1:finished`, `activeRunId` back to null.
+  //
+  // A RESUMED agent holds no such handle, so its `send()` takes the follow-up path, which calls
+  // the busy check with `throwIfBusy: true` and refuses:
+  //
+  //   AgentBusyError: Agent agent-... already has active run run-...
+  //
+  // QiYan creates the agent at `create_session` and does NOT send a first turn -- it waits for
+  // the owner. So a worker created and not messaged before this process ends is wedged FOREVER:
+  // every later send resumes the agent and is refused, and the refusal arrives as "turn/start
+  // outcome is uncertain". Measured on a real worker, created 2026-12-04 21:41 and unusable
+  // from then on.
+  //
+  // A run that is `queued` with no `startedAt` is nobody's work: it carries no message, nothing
+  // has run, and no process can claim it across a restart. Cancelling it is the only way to make
+  // the agent usable again. A run that is actually `running` is left alone -- that is a real
+  // turn, possibly another instance's, and preempting it (`local: { force: true }`) would
+  // discard work this host cannot see.
+  //
+  // Best effort. Failing the open would make a transient store error look like a dead worker,
+  // and a send that still cannot run now reports the SDK's own reason rather than "uncertain".
+  private async releaseCreateReservation(agentId: string, cwd: string): Promise<void> {
+    const open = this.options.openStore;
+    const cancel = this.sdk.Agent.cancelRun;
+    if (open === undefined || cancel === undefined) return;
+    let store: LocalAgentStoreLike;
+    try { store = await open(cwd); } catch { return; }
+    try {
+      const page = await store.runs.list({ filter: { agentIds: [agentId] } });
+      for (const run of page.items) {
+        // Scoped by the query already; this is the same backstop `listRuns` keeps, and for the
+        // same reason -- an unattributed row from a stand-in store is kept, another agent's is not.
+        if (run.agentId !== undefined && run.agentId !== agentId) continue;
+        if (!isUnclaimedReservation(run)) continue;
+        await cancel.call(this.sdk.Agent, run.runId, { apiKey: this.options.apiKey, local: { cwd } });
+      }
+    } catch { /* best effort: see above */ }
+    finally { await store.dispose?.().catch(() => undefined); }
   }
 
   async close(sessionId: string): Promise<void> {

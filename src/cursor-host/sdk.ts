@@ -141,6 +141,10 @@ export interface CursorAgentFactory {
   }): Promise<{ items?: ReadonlyArray<CursorAgentInfo>; nextCursor?: string }>;
   archive?(agentId: string, options?: { cwd?: string }): Promise<unknown>;
   unarchive?(agentId: string, options?: { cwd?: string }): Promise<unknown>;
+  // `Agent.cancelRun(runId, options?)` (stubs.d.ts:59), which marks the run terminal as
+  // CANCELLED and clears the agent's `activeRunId`. Optional for the same reason as the rest:
+  // this host pins no SDK version, so a build without it must refuse by name rather than crash.
+  cancelRun?(runId: string, options?: { apiKey?: string; local?: { cwd?: string } }): Promise<void>;
 }
 
 export interface CursorSdk {

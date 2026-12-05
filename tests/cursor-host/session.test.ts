@@ -688,3 +688,108 @@ test("when avoiding max mode moves the effort too, that dial says so itself", as
   assert.equal(row!.defaultEffort, "medium");
   assert.equal(row!.defaultEffortDowngradedFrom, "high");
 });
+
+// `Agent.create` allocates turn 1 as a `queued` run and pins it as the agent's `activeRunId`,
+// handing the run back to the creating object. QiYan creates the agent at `create_session` and
+// waits for the owner rather than sending a first turn -- so when this process ends, nobody
+// holds that reservation, and a resumed agent's send is refused by the SDK's busy check for the
+// life of the worker. One real worker sat unusable from the minute it was created.
+function reserved(): {
+  sdk: ReturnType<typeof sdk>;
+  cancelled: Array<{ runId: string; cwd: string | undefined }>;
+  runs: Array<{ runId: string; agentId: string; turnNumber: number; status: string; startedAt: number | null }>;
+} {
+  const fake = sdk();
+  const cancelled: Array<{ runId: string; cwd: string | undefined }> = [];
+  const runs = [{ runId: "run-reserved", agentId: "agent-kept", turnNumber: 1, status: "queued", startedAt: null }];
+  (fake.sdk.Agent as { cancelRun?: unknown }).cancelRun = async (runId: string, options?: { local?: { cwd?: string } }) => {
+    cancelled.push({ runId, cwd: options?.local?.cwd });
+    const row = runs.find((run) => run.runId === runId);
+    if (row) row.status = "cancelled";
+  };
+  return { sdk: fake, cancelled, runs };
+}
+
+function storeOf(runs: ReadonlyArray<Record<string, unknown>>): (cwd: string) => Promise<any> {
+  return async () => ({
+    runs: { async list(input?: any) {
+      const wanted: readonly string[] | undefined = input?.filter?.agentIds;
+      return { items: runs.filter((run) => wanted === undefined || wanted.includes(run.agentId as string)) };
+    } },
+    runEvents: { async list() { return { items: [] }; } },
+    async dispose() { /* nothing to release */ },
+  });
+}
+
+test("resuming a worker that was created and never messaged releases its reservation", async () => {
+  const { sdk: fake, cancelled, runs } = reserved();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", openStore: storeOf(runs) });
+
+  await cursor.open({ sessionId: "s-1", cwd: "/repo", model: "composer-2.5", agentId: "agent-kept" });
+
+  // The reservation is gone, so the resumed agent's first send is not refused by the busy check.
+  assert.deepEqual(cancelled, [{ runId: "run-reserved", cwd: "/repo" }]);
+  assert.equal(runs[0]!.status, "cancelled");
+});
+
+test("a turn that is actually running is never cancelled out from under whoever owns it", async () => {
+  const { sdk: fake, cancelled } = reserved();
+  // Started, so this is real work -- possibly another instance's. Preempting it would discard a
+  // turn this host cannot see, which is worse than reporting the worker busy.
+  const running = [{ runId: "run-live", agentId: "agent-kept", turnNumber: 4, status: "running", startedAt: 1700 }];
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", openStore: storeOf(running) });
+
+  await cursor.open({ sessionId: "s-1", cwd: "/repo", model: "composer-2.5", agentId: "agent-kept" });
+
+  assert.deepEqual(cancelled, []);
+});
+
+test("a worker being created keeps its own reservation, because it holds the handle", async () => {
+  const { sdk: fake, cancelled, runs } = reserved();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", openStore: storeOf(runs) });
+
+  // No agentId: this is a create, and the agent object it returns fills turn 1 itself.
+  await cursor.open({ sessionId: "s-1", cwd: "/repo", model: "composer-2.5" });
+
+  assert.deepEqual(cancelled, []);
+  assert.equal(runs[0]!.status, "queued");
+});
+
+test("another agent's reservation in the same workspace is left alone", async () => {
+  const { sdk: fake, cancelled } = reserved();
+  const neighbour = [{ runId: "run-neighbour", agentId: "agent-other", turnNumber: 1, status: "queued", startedAt: null }];
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", openStore: storeOf(neighbour) });
+
+  await cursor.open({ sessionId: "s-1", cwd: "/repo", model: "composer-2.5", agentId: "agent-kept" });
+
+  assert.deepEqual(cancelled, []);
+});
+
+test("an SDK with no cancelRun, or a host with no store, still opens the session", async () => {
+  const bare = sdk();
+  const noCancel = new LocalCursorHost(bare.sdk, { apiKey: "key-1", openStore: storeOf([
+    { runId: "run-reserved", agentId: "agent-kept", turnNumber: 1, status: "queued", startedAt: null },
+  ]) });
+  await noCancel.open({ sessionId: "s-1", cwd: "/repo", model: "composer-2.5", agentId: "agent-kept" });
+  assert.deepEqual(bare.resumed, ["agent-kept"], "the resume still happens");
+
+  const { sdk: fake } = reserved();
+  const noStore = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await noStore.open({ sessionId: "s-2", cwd: "/repo", model: "composer-2.5", agentId: "agent-kept" });
+  assert.deepEqual(fake.resumed, ["agent-kept"]);
+});
+
+test("a store that cannot be read does not stop a worker from being resumed", async () => {
+  const { sdk: fake, cancelled } = reserved();
+  const cursor = new LocalCursorHost(fake.sdk, {
+    apiKey: "key-1",
+    openStore: async () => { throw new Error("store is locked"); },
+  });
+
+  // Failing the open would turn a transient store error into a worker that looks dead. A send
+  // that still cannot run now reports the SDK's own reason instead.
+  await cursor.open({ sessionId: "s-1", cwd: "/repo", model: "composer-2.5", agentId: "agent-kept" });
+
+  assert.deepEqual(fake.resumed, ["agent-kept"]);
+  assert.deepEqual(cancelled, []);
+});
