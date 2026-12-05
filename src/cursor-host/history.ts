@@ -123,9 +123,20 @@ function turnStatus(status: string): CursorHistoryTurn["status"] {
   return "completed";
 }
 
+// A run that is over and did not finish cleanly: `error` and `expired`, and anything this host
+// does not recognise. It gates the generic failure sentence below, so it is what decides
+// whether a run that streamed NO text has anything to say at all.
+//
+// It enumerated two literals, which made it the one status predicate still defaulting toward
+// silence while `turnStatus` and the phase both default toward delivering. A run with a status
+// the SDK adds later and no streamed text came out as a `completed` turn with no final answer
+// and no warning -- the owner told nothing, which is the shape of the last two bugs here.
+// Asked of `terminal.ts` instead: not still running, and not a clean finish, and not the
+// owner's own cancel. `failureText` already has a sentence for a status it cannot name.
 function endedBadly(status: string): boolean {
-  const value = status.toLowerCase();
-  return value === "error" || value === "expired";
+  if (runInProgress(status)) return false;
+  const terminal = runTerminal(status);
+  return terminal !== "completed" && terminal !== "interrupted";
 }
 
 // A turn QiYan calls "completed" that carries no answer renders as the owner's question and
@@ -736,8 +747,11 @@ export async function readAgentHistory(
         // an `error` run -- see the note in terminal.ts for what that cost. A failed turn's
         // reason is still in the panel as a `response` item; it is the relay's warning, not a
         // final answer, that tells chat the turn failed.
-        // An unrecognised status defaults to `completed` here, matching `turnStatus` above: a
-        // turn this host cannot name must not swallow what the worker said.
+        // `runTerminal` returns undefined for a run that has not ENDED as well as for one whose
+        // status this host cannot name, and both default to `completed` here, matching
+        // `turnStatus` above: a turn this host cannot name must not swallow what the worker
+        // said. The in-progress half costs nothing -- the relay delivers only a turn that has
+        // reached a terminal, so a running turn's items are phased and then not acted on.
         phase: carriesFinalAnswer(runTerminal(run.status) ?? "completed") ? "final_answer" : "response",
       });
     });

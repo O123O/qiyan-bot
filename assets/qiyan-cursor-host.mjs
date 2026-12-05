@@ -202,8 +202,9 @@ function turnStatus(status) {
   return "completed";
 }
 function endedBadly(status) {
-  const value = status.toLowerCase();
-  return value === "error" || value === "expired";
+  if (runInProgress(status)) return false;
+  const terminal = runTerminal(status);
+  return terminal !== "completed" && terminal !== "interrupted";
 }
 function failureText(run) {
   const reason = typeof run.error === "string" && run.error.length > 0 ? run.error : void 0;
@@ -493,8 +494,11 @@ async function readAgentHistory(store, agentId, options = {}) {
         // an `error` run -- see the note in terminal.ts for what that cost. A failed turn's
         // reason is still in the panel as a `response` item; it is the relay's warning, not a
         // final answer, that tells chat the turn failed.
-        // An unrecognised status defaults to `completed` here, matching `turnStatus` above: a
-        // turn this host cannot name must not swallow what the worker said.
+        // `runTerminal` returns undefined for a run that has not ENDED as well as for one whose
+        // status this host cannot name, and both default to `completed` here, matching
+        // `turnStatus` above: a turn this host cannot name must not swallow what the worker
+        // said. The in-progress half costs nothing -- the relay delivers only a turn that has
+        // reached a terminal, so a running turn's items are phased and then not acted on.
         phase: carriesFinalAnswer(runTerminal(run.status) ?? "completed") ? "final_answer" : "response"
       });
     });

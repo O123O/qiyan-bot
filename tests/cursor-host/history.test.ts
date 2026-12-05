@@ -291,6 +291,33 @@ test("a failed turn says so instead of rendering as silence", async () => {
   ]);
 });
 
+// The corner `endedBadly` governs: a run that is OVER, said nothing, and carries a status this
+// host has never seen. It used to enumerate `error` and `expired`, so this came out as a
+// completed turn with no final answer -- and the relay posts its "no final response" warning
+// only for a turn that does NOT report completed, so the owner was told nothing at all. Every
+// other unrecognised-status default here resolves toward delivering; this one now does too.
+test("a run that ended in a word this host does not know still says it failed", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "timed_out", result: null, error: "upstream gave up" }], {},
+  ), "agent-1");
+
+  assert.equal(history[0]!.status, "completed");
+  assert.deepEqual(history[0]!.items.map((item) => `${item.phase}:${item.text}`), [
+    "final_answer:This turn failed: upstream gave up.",
+  ]);
+});
+
+// And a run still RUNNING is not that: it has said nothing yet because it is not done, and
+// annotating it would put a failure in the panel for a turn that is still working.
+test("a running turn with nothing said yet is left empty, not called a failure", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "running", result: null }], {},
+  ), "agent-1");
+
+  assert.equal(history[0]!.status, "inProgress");
+  assert.deepEqual(history[0]!.items, []);
+});
+
 test("a failure with no recorded reason still says that it failed", async () => {
   const history = await readAgentHistory(store(
     [{ runId: "e", turnNumber: 1, status: "expired", result: null }], {},

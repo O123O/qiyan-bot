@@ -235,6 +235,13 @@ for (const terminal of TERMINALS) {
     // short when it was not. What must NOT happen is a turn that is `completed` on one path
     // and carries no final answer on the other, which is silence; the phases above are what
     // rule that out. Pinned here so a change to either collapse is a decision, not a drift.
+    //
+    // One visible consequence, accepted: a failed turn's text delivered LIVE is labelled
+    // `[nickname · interrupted]` by the relay, which tells the owner their work was cut short
+    // when it actually failed. The same turn from the store arrives unlabelled. Closing that
+    // means giving the live side the failure REASON -- `turn/completed` carries the run's
+    // `result`, which `project()` drops today -- after which reporting it `completed` becomes
+    // safe and both views can collapse the same way. Follow-up, not this change.
     assert.equal(live.status, terminal.live);
     assert.equal(stored.status, terminal.storedTurn);
   });
