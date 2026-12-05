@@ -6,7 +6,7 @@ import {
   resolveSelection, resolveStoredEffort, type CursorSelectionChoice,
 } from "./effort.ts";
 import {
-  cursorTranscriptPath, listRuns, parseCursorTranscript, readAgentHistory,
+  cursorTranscriptPath, listRuns, parseCursorTranscript, readAgentHistory, readTurnTrace,
   type CursorHistoryTurn, type CursorTranscriptExchange, type LocalAgentStoreLike,
 } from "./history.ts";
 import { readFile } from "node:fs/promises";
@@ -279,6 +279,26 @@ export class LocalCursorHost {
     try {
       const transcript = await this.transcript(store, agentId, cwd);
       return await readAgentHistory(store, agentId, { transcript });
+    } finally {
+      await store.dispose?.().catch(() => undefined);
+    }
+  }
+
+  // One turn's reasoning trace, by the id Cursor's store files that turn under.
+  //
+  // Separate from `history` on purpose: see `readTurnTrace`. The caller passes the RUN id,
+  // which it holds because the stream reported it on `turn/completed`, AND the agent the run
+  // must belong to -- the store is per workspace, so two workers sharing a cwd share it, and
+  // `readTurnTrace` refuses a run that is not this agent's rather than serving a neighbour's
+  // reasoning. A run id that does not resolve is reported, not answered as an empty trace.
+  async trace(agentId: string, runId: string, cwd: string): Promise<Array<{ atMs?: number; text: string }>> {
+    const open = this.options.openStore;
+    if (!open) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
+    }
+    const store = await open(cwd);
+    try {
+      return await readTurnTrace(store, agentId, runId);
     } finally {
       await store.dispose?.().catch(() => undefined);
     }

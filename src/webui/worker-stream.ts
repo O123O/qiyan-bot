@@ -12,9 +12,20 @@ export type WorkerChatEvent =
   | { kind: "agent-message-delta"; turnId: string; itemId: string; delta: string }
   // Claude's own background work, shown as a live indicator beside the composer rather
   // than as conversation. Absent for providers that report no such work.
-  | { kind: "tasks-updated"; background: number; subagents: number; descriptions: string[] };
+  | { kind: "tasks-updated"; background: number; subagents: number; descriptions: string[] }
+  // What the worker says it is doing, right now. Replaces whatever stood there before: this is
+  // a status, not a message, and only the newest one means anything. It is never stored and
+  // never delivered to chat -- it exists so a turn spent in tool calls does not read as dead.
+  //
+  // It does travel the sequenced stream, so it takes a slot in the bus's replay buffer like any
+  // other event -- a long Cursor turn publishes dozens. A subscription that reconnects after
+  // one may therefore find its buffer evicted and reload history instead of replaying, which is
+  // the correct fallback rather than a loss. Keeping it sequenced is deliberate: an unsequenced
+  // side channel would need its own subscription and staleness checks, which is more to get
+  // wrong than a reload costs.
+  | { kind: "status-updated"; turnId: string; text: string; atMs?: number };
 
-const METHODS = new Set(["turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta", "thread/tasks/updated"]);
+const METHODS = new Set(["turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta", "thread/tasks/updated", "thread/status/updated"]);
 
 const record = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === "object" ? value as Record<string, unknown> : undefined;
 const string = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
@@ -59,6 +70,12 @@ function normalize(method: string, params: Record<string, unknown>): WorkerChatE
   const turn = record(params.turn);
   const turnId = method.startsWith("turn/") ? string(turn?.id) : string(params.turnId);
   if (!turnId) return undefined;
+  if (method === "thread/status/updated") {
+    const text = string(params.text)?.trim();
+    // An empty status would blank the line, which reads as the worker stopping.
+    if (!text) return undefined;
+    return { kind: "status-updated", turnId, text, ...(number(params.atMs) === undefined ? {} : { atMs: number(params.atMs)! }) };
+  }
   if (method === "turn/started" || method === "turn/completed") {
     const status = string(turn?.status);
     return { kind: method === "turn/started" ? "turn-started" : "turn-completed", turnId, ...(status ? { status } : {}) };

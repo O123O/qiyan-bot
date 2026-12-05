@@ -9,7 +9,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { OperationalEvent } from "../core/operational-log.ts";
 import type { WebBus } from "./web-bus.ts";
 import { assistantTranscript, sessionSnapshot, type WebReadsDeps } from "./web-reads.ts";
-import { WorkerHistoryError, createWorkerHistoryReader, type WorkerHistoryReader } from "./worker-history-reader.ts";
+import { WorkerHistoryError, createWorkerHistoryReader, type WorkerHistoryReader, mappingCurrent } from "./worker-history-reader.ts";
 import { browse, browseReadablePath, confine, createEntry, resolvePath, uploadConfinedFile, uploadReadableFile, type FileTarget, type WebFilesDeps } from "./web-files.ts";
 import { cleanupUploads, storeUpload, type WebUploadsConfig } from "./web-uploads.ts";
 import { runCommand } from "./web-exec.ts";
@@ -251,6 +251,8 @@ export function createWebServer(options: WebServerOptions): WebServer {
   let uploadSweep: ReturnType<typeof setInterval> | undefined;
   let lastSessions = "";
   let historyReader: WorkerHistoryReader | undefined;
+  // Subscriptions with a trace read in flight. See the route for why it is one at a time.
+  const traceReads = new Set<string>();
 
   const streamIdentity = (nickname: string) => {
     if (nickname === "assistant") {
@@ -375,12 +377,68 @@ export function createWebServer(options: WebServerOptions): WebServer {
       json(response, 200, assistantTranscript(options.reads, limit, before));
       return;
     }
+    // One turn's reasoning trace, on demand.
+    //
+    // The gate is the SUBSCRIPTION ITSELF, resolved out of the bus for this nickname, not the
+    // shape of the id in the query string. An earlier version only ran `UUID.test` on it and
+    // consulted `historyReader` for truthiness -- which is a global "has any panel ever
+    // subscribed" flag, nothing to do with this worker -- so any well-formed random UUID was
+    // accepted and the read ran against a worker nobody was watching.
+    //
+    // Reading the subscription also settles WHICH worker: the endpoint and thread come from it
+    // rather than from the nickname in the path, so a panel holding one worker's subscription
+    // cannot pull another's reasoning by changing the URL.
+    const trace = /^\/api\/sessions\/([a-z0-9][a-z0-9_-]{0,63})\/trace$/u.exec(url.pathname);
+    if (request.method === "GET" && trace) {
+      const nickname = trace[1]!;
+      const turnId = url.searchParams.get("turnId") ?? "";
+      const subscriptionId = url.searchParams.get("subscriptionId") ?? "";
+      const subscription = UUID.test(subscriptionId) ? options.bus.subscription(subscriptionId, nickname) : undefined;
+      if (!subscription || !mappingCurrent(streamIdentity, subscription)) {
+        json(response, 409, { error: "active worker subscription required" });
+        return;
+      }
+      if (!turnId || !options.reads.readWorkerTrace) { json(response, 200, { entries: [] }); return; }
+      // One trace read at a time, for the same reason the history reader has a busy guard: the
+      // read walks every event of a run through a synchronous SQLite driver on the cursor host's
+      // main thread -- the same process running turns -- so letting a handful of clicks fan out
+      // into parallel full-run walks would stall the worker, not just the panel.
+      if (traceReads.has(subscriptionId)) { json(response, 409, { error: "worker trace read already in progress" }); return; }
+      traceReads.add(subscriptionId);
+      const abort = new AbortController();
+      const cancel = () => { if (!response.writableEnded) abort.abort(); };
+      request.once("aborted", cancel);
+      response.once("close", cancel);
+      try {
+        const entries = await options.reads.readWorkerTrace(subscription.endpointId, subscription.threadId, turnId, abort.signal);
+        // Checked again on the way out, as the history reader does: the walk is long enough for
+        // the panel to have been torn down or the session re-mapped underneath it, and a result
+        // is only worth sending while the subscription that asked for it is still the one this
+        // worker has.
+        if (!options.bus.isSubscriptionCurrent(subscription) || !mappingCurrent(streamIdentity, subscription)) {
+          if (!response.writableEnded) json(response, 409, { error: "active worker subscription required" });
+        } else if (!response.writableEnded) json(response, 200, { entries });
+      } catch (error) {
+        if (!response.writableEnded && !abort.signal.aborted) {
+          json(response, 503, { error: error instanceof Error ? error.message : "worker trace unavailable" });
+        }
+      } finally {
+        traceReads.delete(subscriptionId);
+        request.off("aborted", cancel);
+        response.off("close", cancel);
+      }
+      return;
+    }
     const messages = /^\/api\/sessions\/([a-z0-9][a-z0-9_-]{0,63})\/messages$/u.exec(url.pathname);
     if (request.method === "GET" && messages) {
       const { limit } = pageParams(url);
       const before = url.searchParams.get("before") || undefined;
       const nickname = messages[1]!;
       const subscriptionId = url.searchParams.get("subscriptionId") ?? "";
+      // A pre-filter, NOT the gate: the real check is one layer down, where the reader resolves
+      // the subscription out of the bus, tests `mappingCurrent`, and tests both again after the
+      // read. Do not copy this line to a route that has no such reader behind it -- the trace
+      // route did, and accepted any well-formed id for months.
       if (!UUID.test(subscriptionId) || !historyReader) { json(response, 409, { error: "active worker subscription required" }); return; }
       const abort = new AbortController();
       const cancel = () => { if (!response.writableEnded) abort.abort(); };

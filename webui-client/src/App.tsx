@@ -7,7 +7,7 @@ import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
 import hljs from "highlight.js/lib/common";
 import "katex/dist/katex.min.css";
-import { describeWorkerTasks, formatGoalStatus, selectedWorkerGoal, type WorkerGoal } from "./goal-presentation";
+import { describeAge, describeWorkerTasks, formatGoalStatus, plainStatusText, selectedWorkerGoal, type WorkerGoal } from "./goal-presentation";
 import { createBrowserUuid } from "./browser-uuid";
 import { assistantMessagePresentation, workerMentionDraft } from "./chat-provenance";
 import { joinFilesystemPath, markdownBaseDir, parentFilesystemPath, resolveMarkdownRef } from "./filesystem-path";
@@ -149,7 +149,7 @@ function optionCells(session: Session): Array<{ name: string; label: string; val
     }];
   });
 }
-interface Msg { id?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; turnOrder?: number; itemOrder?: number; }
+interface Msg { id?: string; turnId?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; turnOrder?: number; itemOrder?: number; }
 type FileResult = { kind: "dir"; path: string; entries: Array<{ name: string; type: "dir" | "file" | "other" }> } | { kind: "file"; path: string; content: string; truncated: boolean; encoding: string } | { error: string };
 interface GitStatus { branch: string; ahead: number; behind: number; staged: string[]; changes: string[]; untracked: string[] }
 type Preview = { path?: string; session?: string | null } & (
@@ -178,6 +178,11 @@ async function readTextStream(url: string, cap = 5_000_000): Promise<{ text: str
   }
   return { text, truncated: false };
 }
+
+type TraceEntry = { atMs?: number; text: string };
+// A turn's reasoning as the panel holds it: `null` while it is being fetched, the entries once
+// they arrive, or the reason the read failed -- refused and empty must not look alike.
+type TraceView = TraceEntry[] | { error: string } | null;
 
 async function api<T>(path: string, opts?: RequestInit): Promise<T> {
   // Always carry the token (don't rely on the cookie, which can be stale) and tolerate non-JSON error
@@ -335,9 +340,59 @@ export function App() {
   const key = selected ?? ASSIST;
   composerTabRef.current = key;
   const goal = selectedWorkerGoal(sessions, selected);
+  // The live stream, but ONLY when it is the stream for the worker on screen. `subscribeWorker`
+  // returns early while the socket is down, so selecting another worker can leave `workerChat`
+  // pointing at the previous one indefinitely -- and these two rows sit under the conversation
+  // claiming to describe it. `shown` already guards the messages this way; these did not, so
+  // the panel could show one worker's activity under another's name.
+  const liveWorker = workerChat?.nickname === (selected ?? ASSIST_STREAM) ? workerChat : undefined;
   // Work Claude started for itself, shown beside the composer. Session-scoped, so it
   // persists across turns and is deliberately not part of the message list.
-  const workerTasks = workerChat?.tasks;
+  const workerTasks = liveWorker?.tasks;
+  // What the worker says it is doing right now. Named apart from the imported `workerStatus`
+  // helper, which is a different thing entirely -- the session's idle/working label.
+  const liveActivity = liveWorker?.status;
+  // Only where there is reasoning to read. Asking any other provider returns an empty list, so
+  // showing the toggle everywhere would offer a view that is always empty.
+  const tracesEnabled = liveWorker?.provider === "cursor";
+  const [statusNow, setStatusNow] = useState(() => Date.now());
+  // Reasoning traces the owner has opened, by turn id. Fetched on demand and kept only for the
+  // session: the provider's own store holds them permanently, so caching them here would be a
+  // second copy of something QiYan deliberately does not own. `null` means "fetching".
+  // `null` means "fetching"; `{ error }` means the read failed and says why -- a trace that is
+  // refused must not look like a trace that is empty.
+  const [traces, setTraces] = useState<Record<string, TraceView>>({});
+  const toggleTrace = useCallback((turnId: string) => {
+    setTraces((current) => {
+      // Open -> closed, and a fetch in flight is left alone rather than restarted.
+      if (turnId in current) {
+        if (current[turnId] === null) return current;
+        const { [turnId]: _closed, ...rest } = current;
+        return rest;
+      }
+      // The nickname and the subscription have to name the SAME worker, or the request pairs
+      // one worker's name with another's subscription -- which the server now refuses, and
+      // which would be a confusing refusal to debug from here.
+      const nickname = selectedRef.current;
+      const live = workerRef.current;
+      const subscriptionId = live?.nickname === nickname ? live.subscriptionId : undefined;
+      if (!nickname || !subscriptionId) return current;
+      void api<{ entries: TraceEntry[] }>(
+        `/api/sessions/${nickname}/trace?turnId=${encodeURIComponent(turnId)}&subscriptionId=${encodeURIComponent(subscriptionId)}`,
+      )
+        .then((result) => { setTraces((next) => (turnId in next ? { ...next, [turnId]: result.entries } : next)); })
+        // A failure says so, in the row, with the server's own reason. The host distinguishes a
+        // run that is not this agent's from one that has no reasoning, and that distinction is
+        // worth nothing if the panel renders both as a toggle that springs back.
+        .catch((error: unknown) => {
+          const reason = typeof error === "object" && error !== null && typeof (error as { error?: unknown }).error === "string"
+            ? (error as { error: string }).error
+            : "could not read this turn's reasoning";
+          setTraces((next) => (turnId in next ? { ...next, [turnId]: { error: reason } } : next));
+        });
+      return { ...current, [turnId]: null };
+    });
+  }, []);
   const selectedSession = selected === null ? assistantSession : sessions.find((session) => session.nickname === selected) ?? null;
   const slashSuggestions = slashSuggestionsOpen
     ? filterCommandSuggestions(text, selected === null ? ASSISTANT_COMMAND_SUGGESTIONS : WORKER_COMMAND_SUGGESTIONS)
@@ -433,6 +488,17 @@ export function App() {
   }, [replaceWorker]);
 
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem("qiyan-theme", theme); }, [theme]);
+  // A clock, only while a status line is on screen. The row reports how long ago the worker
+  // last spoke, which is the whole point of it on a quiet turn -- but a ticker running when
+  // nothing shows it would re-render the app forever for no one.
+  useEffect(() => {
+    if (liveActivity === undefined) return undefined;
+    setStatusNow(Date.now());
+    const timer = setInterval(() => { setStatusNow(Date.now()); }, 5000);
+    return () => { clearInterval(timer); };
+    // The MOMENT, not the object: a status update makes a new object every few seconds, and
+    // depending on it tore down and rebuilt the interval each time.
+  }, [liveActivity?.atMs]);
 
   const loadSessions = useCallback(async () => {
     try {
@@ -1334,6 +1400,8 @@ export function App() {
             {rendered.map((m, i) => {
               const presentation = selected === null ? assistantMessagePresentation(m) : null;
               const relayWorker = presentation?.className === "worker-relay" ? m.worker : undefined;
+              const open = m.turnId !== undefined && m.turnId in traces;
+              const trace = open ? traces[m.turnId!]! : undefined;
               return <div key={m.id ?? `${m.at ?? m.completedAt}-${i}`} className={`msg ${m.role === "you" ? "you" : presentation?.className ?? ""}`}
                 onDoubleClick={relayWorker ? () => targetWorkerFromRelay(relayWorker) : undefined}>
                 <div className="when">{m.role === "you" ? "you" : m.role === "assistant"
@@ -1349,9 +1417,43 @@ export function App() {
                 {m.role === "you"
                   ? <div className="verbatim">{m.body}</div>
                   : <div className="md"><MarkdownBody body={m.body} components={mdComponentsFor(selected ?? m.origin ?? null)} plugins={REMARK_CHAT_PLUGINS} /></div>}
+                {/* The turn's reasoning, on the LAST row of the turn -- where the answer ends
+                    is where you look back from. Collapsed by default and fetched only when
+                    opened: the provider's store holds it permanently, so nothing here is a
+                    second copy and a panel load pays nothing for a trace nobody opened. */}
+                {/* The last row OF THIS TURN, found by looking past rows that belong to no turn
+                    at all: ephemeral exec and error cards are merged into this list by
+                    timestamp and carry no `turnId`, so comparing against the immediate
+                    neighbour put a second toggle on a turn one of them landed inside. */}
+                {tracesEnabled && m.role !== "you" && m.turnId
+                  && m.turnId !== rendered.slice(i + 1).find((next) => next.turnId)?.turnId
+                  && <div className="trace">
+                    <button type="button" className="trace-toggle" onClick={() => toggleTrace(m.turnId!)}>
+                      {open ? "▼" : "▸"} Trace{Array.isArray(trace) ? ` (${trace.length})` : ""}
+                    </button>
+                    {open && trace !== undefined && (trace === null
+                      ? <div className="trace-empty">loading…</div>
+                      : !Array.isArray(trace)
+                        ? <div className="trace-empty">{trace.error}</div>
+                        : trace.length === 0
+                          ? <div className="trace-empty">this turn recorded no reasoning</div>
+                          : <div className="trace-entries">{trace.map((entry, at) => <div className="trace-entry" key={at}>
+                            <span className="trace-at">{entry.atMs ? new Date(entry.atMs).toLocaleTimeString() : ""}</span>
+                            <span className="trace-text">{plainStatusText(entry.text)}</span>
+                          </div>)}</div>)}
+                  </div>}
               </div>;
             })}
           </div>
+          {/* What the worker is doing right now, above the task counts and below the
+              conversation. One line that the next update overwrites: it is a status, not a
+              message, so it never joins the transcript and nothing stores it. */}
+          {liveActivity && <div className="status-row" aria-label={`${selected} current activity`} aria-live="polite"
+            title={liveActivity.text}>
+            <span className="tasks-spinner" aria-hidden="true" />
+            <span className="status-text">{plainStatusText(liveActivity.text)}</span>
+            <span className="status-age">{describeAge(liveActivity.atMs, statusNow)}</span>
+          </div>}
           {workerTasks && <div className="tasks-row" aria-label={`${selected} background work`} aria-live="polite"
             title={workerTasks.descriptions.join("\n")}>
             <span className="tasks-spinner" aria-hidden="true" />

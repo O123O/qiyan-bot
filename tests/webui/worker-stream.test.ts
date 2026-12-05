@@ -23,6 +23,20 @@ test("unviewed detailed notifications return before registry lookup or item insp
   assert.equal(registryReads, 0);
 });
 
+test("a status update reaches the panel as a status, with an empty one refused", () => {
+  const bus = new WebBus(); const events: unknown[] = []; const ws = fakeSocket(events);
+  bus.add(ws);
+  bus.subscribe(ws, { nickname: "worker", endpointId: "local", threadId: "thread", mappingId: "m1", requestId: crypto.randomUUID() });
+  const stream = createWorkerStream({ bus, resolveSession: resolveWorker() });
+
+  stream.handleNotification("local", "thread/status/updated", { threadId: "thread", turnId: "turn", text: "**Analyzing**", atMs: 7 });
+  // An empty status would blank the line, which reads as the worker stopping.
+  stream.handleNotification("local", "thread/status/updated", { threadId: "thread", turnId: "turn", text: "   " });
+
+  const published = events.map((event) => (event as { event?: unknown }).event).filter(Boolean);
+  assert.deepEqual(published, [{ kind: "status-updated", turnId: "turn", text: "**Analyzing**", atMs: 7 }]);
+});
+
 test("active worker notifications are normalized without retaining raw events", () => {
   const bus = new WebBus(); const events: unknown[] = []; const ws = fakeSocket(events);
   bus.add(ws);

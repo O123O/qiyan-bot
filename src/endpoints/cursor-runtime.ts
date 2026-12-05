@@ -205,6 +205,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       case "thread/compact/start": return await this.compactStart(args) as T;
       case "model/list": return await this.modelList() as T;
       case "thread/list": return await this.threadList(args) as T;
+      case "thread/turn/trace": return await this.turnTrace(args) as T;
       case "thread/archive": return await this.threadSetArchived(args, true) as T;
       case "thread/unarchive": return await this.threadSetArchived(args, false) as T;
       // NOT IMPLEMENTED, which is different from unsupported by Cursor — and several of these
@@ -528,6 +529,26 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     };
   }
 
+  // One turn's reasoning trace, fetched when someone opens it and not before.
+  //
+  // The id this takes is the TURN id as the panel knows it, which is one of two things: the id
+  // QiYan allocated, if this process ran the turn and re-keyed its history row, or the store's
+  // own run id, if it did not. The map is searched for the first and the id is used as-is for
+  // the second -- which is exactly the pair `rekeyTurn` swaps between, so the panel can ask
+  // about any turn it can see without knowing which of the two it is holding.
+  private async turnTrace(params: Record<string, unknown>): Promise<{ entries: Array<{ atMs?: number; text: string }> }> {
+    const threadId = requireString(params.threadId, "threadId");
+    const turnId = requireString(params.turnId, "turnId");
+    const state = this.requireThread(threadId);
+    let runId = turnId;
+    for (const [run, turn] of state.runTurnIds) if (turn === turnId) { runId = run; break; }
+    // The thread id IS the Cursor agent id, which is what makes this scoping free: the host
+    // refuses a run that does not belong to it, so a turn id from another worker's panel reads
+    // as a missing run rather than as that worker's reasoning.
+    const entries = await this.pluginRequest<Array<{ atMs?: number; text: string }>>("trace", [threadId, runId, state.cwd]);
+    return { entries: Array.isArray(entries) ? entries : [] };
+  }
+
   private threadUnsubscribe(params: Record<string, unknown>): Record<string, never> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.threads.get(threadId);
@@ -558,7 +579,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // meet, so a Cursor-shaped event never reaches anything above.
   private static readonly EVENT_TYPES = new Set([
     "session/init", "session/error", "session/closed", "turn/accepted", "turn/completed",
-    "content/assistant", "content/tool", "session/compacted", "task/set",
+    "content/assistant", "content/tool", "content/thinking", "session/compacted", "task/set",
   ]);
 
   private project(event: CursorSessionEvent): void {
@@ -567,6 +588,22 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (typeof event?.sessionId !== "string" || !CursorRuntime.EVENT_TYPES.has(event.type)) return;
     const threadId = this.threadOf(event.sessionId);
     if (!threadId) return;
+    // The live status line: what the worker is doing RIGHT NOW, replaced in place.
+    //
+    // Deliberately NOT an item. An item is history -- it is stored, it is re-read on reload, and
+    // a `final_answer` one is delivered to chat -- and this is none of those things. A long turn
+    // produces ~89 of these and only the newest is worth anything, so it goes out as a
+    // notification the panel overwrites and nothing else keeps. Nothing of it is ever written to
+    // QiYan's storage or sent to the owner's chat.
+    if (event.type === "content/thinking") {
+      const state = this.threads.get(threadId);
+      const turnId = state?.running[0];
+      // Scoped to the running turn. Without one there is nothing for the panel to hang it off,
+      // and a status line that outlives its turn is a worker that looks busy forever.
+      if (!state || !turnId) return;
+      this.emitter.emit("notification", "thread/status/updated", { threadId, turnId, text: event.text, atMs: event.at });
+      return;
+    }
     if (event.type === "content/assistant") {
       const text = assistantText(event.message);
       if (text.length === 0) return;

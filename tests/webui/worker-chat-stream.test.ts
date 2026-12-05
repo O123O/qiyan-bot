@@ -100,6 +100,31 @@ test("a native Claude user event replaces the oldest exact pending message witho
   ]);
 });
 
+// The status line is a status, not a message: it never joins `messages`, so nothing stores it,
+// reloads it or delivers it, and it is replaced rather than appended -- Cursor sends ~89 of
+// these over a long turn and only the newest means anything.
+test("a status update replaces the last one and never becomes a message", () => {
+  let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "cursor", ids.requestId), ids.subscriptionId);
+  state = receiveWorkerEvent(state, envelope({ kind: "status-updated", turnId: "turn", text: "**Gathering Information**", atMs: 1000 }));
+  state = receiveWorkerEvent(state, envelope({ kind: "status-updated", turnId: "turn", text: "**Analyzing Mismatch Script**", atMs: 5000 }));
+
+  assert.deepEqual(state.status, { turnId: "turn", text: "**Analyzing Mismatch Script**", atMs: 5000 });
+  assert.deepEqual(state.messages, []);
+});
+
+// It dies with its turn. Leaving it up would show a finished worker still "analyzing".
+test("the status line is cleared when its own turn ends", () => {
+  let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "cursor", ids.requestId), ids.subscriptionId);
+  state = receiveWorkerEvent(state, envelope({ kind: "status-updated", turnId: "turn", text: "working", atMs: 1000 }));
+
+  // Another turn finishing does not take it down.
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "other", status: "completed" }));
+  assert.equal(state.status?.text, "working");
+
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "turn", status: "completed" }));
+  assert.equal(state.status, undefined);
+});
+
 test("a new Claude snapshot row replaces its pending message but an older identical row does not", () => {
   let state = beginWorkerSubscription("worker", "claude", ids.requestId);
   state = addOptimisticWorkerMessage(state, "to:web:pending", "repeat", 10);
@@ -716,4 +741,23 @@ test("a stored turn keyed by the run id duplicates the answer, at the top", () =
   assert.equal(answers[0]!.completedAt, 0, "and the stored copy sorts above everything");
   assert.deepEqual(state.recoveredTurnIds, [], "recovery cannot confirm: the id it waits for is not in the snapshot");
   assert.deepEqual(state.pendingRecoveryTurnIds, ["ctx:call"], "so the finished turn stays pending and is re-fetched");
+});
+
+// Each snapshot is one page. Paging BACK -- by scrolling, or by the backfill loop that runs on
+// its own -- hands this function a page that cannot possibly mention the running turn, and a
+// clear keyed on "not in openTurnIds" would read that as the turn having ended and blank the
+// row mid-turn. Cursor's reasoning arrives every few seconds at the median but went 364s
+// between lines on a measured real turn, so the row would stay blank for minutes.
+test("an older history page does not retire the status line of a turn that is still running", () => {
+  let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "cursor", ids.requestId), ids.subscriptionId);
+  state = receiveWorkerEvent(state, envelope({ kind: "status-updated", turnId: "live", text: "**Reading The Store**", atMs: 1000 }));
+  assert.equal(state.status?.text, "**Reading The Store**");
+
+  state = applyWorkerSnapshot(state, { messages: [], hasOlder: true, terminalTurnIds: ["old-1", "old-2"], openTurnIds: [] }, undefined, true);
+  assert.deepEqual(state.status, { turnId: "live", text: "**Reading The Store**", atMs: 1000 }, "an older page says nothing about the live turn");
+
+  // A page that does say the turn ended retires it -- this is the replay-gap case, where the
+  // `turn-completed` event itself was dropped and the snapshot is the only witness.
+  state = applyWorkerSnapshot(state, { messages: [], hasOlder: true, terminalTurnIds: ["live"], openTurnIds: [] });
+  assert.equal(state.status, undefined);
 });

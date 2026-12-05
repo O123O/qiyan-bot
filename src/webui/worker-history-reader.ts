@@ -55,7 +55,10 @@ interface Consumer {
 
 const identityKey = (subscription: WorkerSubscription): string => `${subscription.endpointId}\0${subscription.threadId}\0${subscription.mappingId}`;
 
-function mappingCurrent(resolveSession: (nickname: string) => StreamSessionIdentity | undefined, subscription: WorkerSubscription): boolean {
+// Whether the worker a subscription names is still the worker it was subscribed to. Exported
+// because the trace route needs the same answer, and two copies of this question would be two
+// chances to answer it differently.
+export function mappingCurrent(resolveSession: (nickname: string) => StreamSessionIdentity | undefined, subscription: WorkerSubscription): boolean {
   const current = resolveSession(subscription.nickname);
   return current?.endpointId === subscription.endpointId
     && current.threadId === subscription.threadId

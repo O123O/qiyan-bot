@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { formatGoalStatus, selectedWorkerGoal } from "../../webui-client/src/goal-presentation.ts";
+import { describeAge, formatGoalStatus, plainStatusText, selectedWorkerGoal } from "../../webui-client/src/goal-presentation.ts";
 
 const sessions = [
   { nickname: "with-goal", goal: { objective: "Ship the migration", status: "active" } },
@@ -37,4 +37,25 @@ test("renders the selected worker goal above the composer and reflows pinned cha
 
   const shipped = await readFile(new URL("../../assets/webui/index.html", import.meta.url), "utf8");
   assert.match(shipped, /goal-row/u, "the shipped client contains the goal row");
+});
+
+// Cursor writes a status as markdown with a bold header and a paragraph under it. The row is one
+// clamped line beside a spinner, not a document, so the markers are stripped and the newlines
+// folded -- rendering them would put a heading element in the status bar.
+test("a status is folded into one readable line", () => {
+  assert.equal(
+    plainStatusText("**Analyzing Mismatch Script**\n\nI'm diving into `zero_train_gen_mismatch.py`,\nthe first 260 lines."),
+    "Analyzing Mismatch Script — I'm diving into `zero_train_gen_mismatch.py`, the first 260 lines.",
+  );
+});
+
+// Coarse on purpose: the question is "is it still alive", and the gaps that matter are minutes.
+// Measured, the longest between two updates on a real turn was 364 seconds.
+test("the age of a status is reported at the scale the gaps actually have", () => {
+  assert.equal(describeAge(1_000_000, 1_000_000), "just now");
+  assert.equal(describeAge(1_000_000, 1_009_000), "just now");
+  assert.equal(describeAge(1_000_000, 1_042_000), "42s ago");
+  assert.equal(describeAge(1_000_000, 1_364_000), "6m ago");
+  // A clock that went backwards reads as now, never as a negative age.
+  assert.equal(describeAge(1_000_000, 999_000), "just now");
 });

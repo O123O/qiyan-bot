@@ -169,6 +169,23 @@ code.code-lines {
 .tasks-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 @keyframes tasks-pulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
 
+/* What the worker says it is doing right now. One line, replaced in place -- Cursor sends one
+   of these every few seconds, so it must not grow the panel or push the conversation around. */
+.status-row { border-top:1px solid var(--line); padding:6px 14px; background:var(--panel); display:flex; align-items:flex-start; gap:8px; color:var(--muted); font-size:12px; }
+.status-text { min-width:0; flex:1; white-space:pre-wrap; word-break:break-word; max-height:3.2em; overflow:hidden; }
+.status-age { flex:0 0 auto; opacity:.65; font-variant-numeric:tabular-nums; }
+
+/* The turn's reasoning, collapsed. Quiet by default: it sits under every worker turn, so it
+   must not compete with the answer above it. */
+.trace { margin-top:6px; }
+.trace-toggle { background:none; border:0; padding:0; color:var(--muted); font:inherit; font-size:11px; cursor:pointer; opacity:.7; }
+.trace-toggle:hover { opacity:1; text-decoration:underline; }
+.trace-empty { color:var(--muted); font-size:11px; padding:4px 0 0 14px; }
+.trace-entries { margin-top:4px; border-left:2px solid var(--line); padding-left:10px; display:flex; flex-direction:column; gap:4px; max-height:22em; overflow:auto; }
+.trace-entry { display:flex; gap:8px; font-size:11px; color:var(--muted); }
+.trace-at { flex:0 0 auto; opacity:.6; font-variant-numeric:tabular-nums; }
+.trace-text { min-width:0; word-break:break-word; }
+
 .composer { position:relative; border-top:1px solid var(--line); padding:10px 14px; display:flex; gap:8px; background:var(--panel); }
 .composer textarea { flex:1; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; resize:none; font:inherit; }
 .composer button { background:var(--accent); color:var(--accent-fg); border:0; border-radius:8px; padding:0 18px; cursor:pointer; font-weight:600; }

@@ -415,6 +415,28 @@ async function listRunEvents(store, runId) {
     afterOffset = next;
   }
 }
+async function readTurnTrace(store, agentId, runId) {
+  const runs = await listRuns(store, agentId);
+  const own = runs.find((run) => run.runId === runId);
+  if (!own) {
+    throw new AppError("THREAD_NOT_FOUND", `no run ${runId} belongs to cursor agent ${agentId}`);
+  }
+  const events = await listRunEvents(store, runId);
+  const entries = [];
+  for (const event of events) {
+    const payload = event.payload;
+    if (typeof payload !== "object" || payload === null) continue;
+    const message = payload.message;
+    if (typeof message !== "object" || message === null) continue;
+    const typed = message;
+    if (typed.type !== "thinking" || typeof typed.text !== "string") continue;
+    const text = typed.text.trim();
+    if (text.length === 0) continue;
+    const at = eventMs(event);
+    entries.push({ text, ...at === void 0 ? {} : { atMs: at } });
+  }
+  return entries;
+}
 async function readAgentHistory(store, agentId, options = {}) {
   let runs;
   try {
@@ -720,11 +742,18 @@ var CursorSession = class {
       this.trackTask(event);
       return;
     }
+    if (event.type === "thinking") {
+      const text = typeof event.text === "string" ? event.text.trim() : "";
+      if (text.length === 0) return;
+      this.emit({ type: "content/thinking", sessionId: this.options.sessionId, at: this.now, text });
+      return;
+    }
     if (event.type === "assistant" && event.message) {
       this.emit({ type: "content/assistant", sessionId: this.options.sessionId, at: this.now, message: event.message });
       return;
     }
     if (event.type === "tool_call") {
+      if (event.name === "task") this.trackTaskCall(event);
       const callId = typeof event.call_id === "string" ? event.call_id : void 0;
       if (callId === void 0) return;
       this.emit({
@@ -744,15 +773,34 @@ var CursorSession = class {
   // A task message carries a status and text and no id. "completed"/"done"/"error" retire it;
   // anything else is a task that is still live. The whole set is republished on every change so
   // a consumer never keeps its own counters.
+  // A subagent, from either shape Cursor reports one in.
+  //
+  // `SDKTaskMessage` is declared (messages.d.ts:76-82) and this listened for it alone -- but
+  // measured over every run of a real worker, 1342 events, it NEVER arrives: 0 messages of type
+  // "task", while 18 `tool_call` frames named "task" do. So the subagent count this host
+  // published was always zero, and the panel's indicator was dead for Cursor from the start.
+  //
+  // Both are handled. The tool-call shape is keyed by `call_id` (its frames repeat -- measured,
+  // each call arrives at least twice "running" before "completed") and labelled from
+  // `args.description`, which the real frames carry: "Analyze Megatron parallelism and layout
+  // diffs". The message shape is kept because the SDK declares it and this host pins no version.
   trackTask(event) {
     const text = typeof event.text === "string" ? event.text : "";
-    const key = text || "task";
-    const status = typeof event.status === "string" ? event.status : "running";
+    this.setTask(text || "task", text, typeof event.status === "string" ? event.status : "running");
+  }
+  trackTaskCall(event) {
+    const callId = typeof event.call_id === "string" ? event.call_id : void 0;
+    if (callId === void 0) return;
+    const args = event.args;
+    const description = typeof args === "object" && args !== null && typeof args.description === "string" ? args.description : "";
+    this.setTask(callId, description, typeof event.status === "string" ? event.status : "running");
+  }
+  setTask(key, description, status) {
     if (status === "completed" || status === "done" || status === "error" || status === "cancelled") {
       if (!this.tasks.delete(key)) return;
     } else {
       if (this.tasks.has(key)) return;
-      this.tasks.set(key, { taskId: key, ...text ? { description: text } : {}, startedAt: this.now });
+      this.tasks.set(key, { taskId: key, ...description ? { description } : {}, startedAt: this.now });
     }
     this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [...this.tasks.values()] });
   }
@@ -894,6 +942,25 @@ var LocalCursorHost = class _LocalCursorHost {
     try {
       const transcript = await this.transcript(store, agentId, cwd);
       return await readAgentHistory(store, agentId, { transcript });
+    } finally {
+      await store.dispose?.().catch(() => void 0);
+    }
+  }
+  // One turn's reasoning trace, by the id Cursor's store files that turn under.
+  //
+  // Separate from `history` on purpose: see `readTurnTrace`. The caller passes the RUN id,
+  // which it holds because the stream reported it on `turn/completed`, AND the agent the run
+  // must belong to -- the store is per workspace, so two workers sharing a cwd share it, and
+  // `readTurnTrace` refuses a run that is not this agent's rather than serving a neighbour's
+  // reasoning. A run id that does not resolve is reported, not answered as an empty trace.
+  async trace(agentId, runId, cwd) {
+    const open = this.options.openStore;
+    if (!open) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
+    }
+    const store = await open(cwd);
+    try {
+      return await readTurnTrace(store, agentId, runId);
     } finally {
       await store.dispose?.().catch(() => void 0);
     }
@@ -1317,6 +1384,8 @@ async function invoke(host, method, params) {
       );
     case "history":
       return await host.history(params[0], params[1]);
+    case "trace":
+      return await host.trace(params[0], params[1], params[2]);
     case "models":
       return await host.models();
     case "agents":

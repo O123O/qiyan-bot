@@ -23,6 +23,7 @@ class FakePlugin implements CursorPluginClient {
   // flight -- which is the only way to reproduce a store read a compaction overtakes.
   onHistory: (() => void) | undefined;
   agentPage: { items: unknown[]; nextCursor?: string } = { items: [] };
+  traceEntries: Array<{ atMs?: number; text: string }> | undefined;
   private agents = 0;
 
   constructor(private readonly emit: (event: CursorSessionEvent) => void) {}
@@ -43,6 +44,7 @@ class FakePlugin implements CursorPluginClient {
         if (this.compactError) throw this.compactError;
         return undefined as T;
       }
+      case "trace": return (this.traceEntries ?? []) as unknown as T;
       case "history": {
         this.onHistory?.();
         if (this.historyError) throw this.historyError;
@@ -72,6 +74,9 @@ class FakePlugin implements CursorPluginClient {
   // "completed" -- and only the first frame is a message boundary.
   tool(sessionId: string, callId: string, status = "running", name = "read"): void {
     this.emit({ type: "content/tool", sessionId, at: 0, callId, name, status });
+  }
+  think(sessionId: string, text: string, at = 0): void {
+    this.emit({ type: "content/thinking", sessionId, at, text });
   }
   emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
 }
@@ -256,6 +261,80 @@ test("a repeated frame of one call is not a second boundary", async () => {
   const items = notes.find((note) => note.method === "turn/completed")!.params.turn.items;
   assert.deepEqual(items.map((item: any) => [item.id, item.text]),
     [["t1:0", "One sentence, still one sentence."]]);
+});
+
+// The status line. NOT an item: it is never stored, never re-read on reload and never
+// delivered to chat -- a long turn produces ~89 of these and only the newest means anything.
+test("what the worker is doing now is published as a status, not as a message", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "t1", input: [{ text: "go" }] });
+
+  plugin.think(session, "**Gathering Information**", 1000);
+  plugin.think(session, "**Analyzing Mismatch Script**", 5000);
+
+  assert.deepEqual(
+    notes.filter((note) => note.method === "thread/status/updated")
+      .map((note) => [note.params.turnId, note.params.text, note.params.atMs]),
+    [["t1", "**Gathering Information**", 1000], ["t1", "**Analyzing Mismatch Script**", 5000]],
+  );
+  // Nothing became an item, so nothing reaches history or the relay.
+  assert.equal(notes.some((note) => note.method === "item/completed"), false);
+
+  plugin.finish(session, "t1", "completed");
+  const turn = notes.find((note) => note.method === "turn/completed")!.params.turn;
+  assert.deepEqual(turn.items ?? [], [], "and the finished turn carries no trace of it");
+});
+
+// A status with no turn to hang it off would be a worker that looks busy forever.
+test("a status outside a running turn is dropped", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "go" }] });
+  plugin.finish(session, "t1", "completed");
+
+  plugin.think(session, "still thinking?", 9000);
+
+  assert.equal(notes.some((note) => note.method === "thread/status/updated"), false);
+});
+
+// The trace is asked for by the turn id the PANEL holds, which is the id QiYan allocated when
+// this process ran the turn -- and the store files that turn under its own run id. Asking the
+// store for the panel's id would read a run that does not exist, or worse, a neighbour's.
+test("a turn's reasoning is fetched by the id the store actually files it under", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "t1", input: [{ text: "go" }] });
+  plugin.say(session, "done");
+  plugin.finish(session, "t1", "completed", "run-7");
+  assert.ok(notes.some((note) => note.method === "turn/completed"));
+
+  plugin.traceEntries = [{ atMs: 4000, text: "**Gathering Information**" }];
+  const result = await endpoint.request<{ entries: unknown[] }>("thread/turn/trace", { threadId, turnId: "t1" });
+
+  assert.deepEqual(result.entries, [{ atMs: 4000, text: "**Gathering Information**" }]);
+  // Scoped to this worker's own agent: the thread id IS the Cursor agent id, and the host
+  // refuses a run that does not belong to it.
+  assert.deepEqual(plugin.calls.filter((call) => call.method === "trace").map((call) => [call.params[0], call.params[1]]),
+    [[threadId, "run-7"]]);
+});
+
+// A turn this process never ran carries the STORE's id already -- that is what the history read
+// served when there was nothing to re-key it to -- so it is used as-is.
+test("a turn this process never ran is asked for under the id it was served with", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+
+  plugin.traceEntries = [];
+  await endpoint.request("thread/turn/trace", { threadId: started.thread.id, turnId: "run-from-yesterday" });
+
+  assert.deepEqual(plugin.calls.filter((call) => call.method === "trace").map((call) => call.params[1]),
+    ["run-from-yesterday"]);
 });
 
 test("a message already published is not doubled by the turn ending", async () => {

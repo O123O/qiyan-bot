@@ -28,7 +28,8 @@ export type WorkerChatEvent =
   | { kind: "agent-message-delta"; turnId: string; itemId: string; delta: string }
   // Claude's own background work, shown as a live indicator beside the composer rather
   // than as conversation. Providers that report none simply never send this.
-  | { kind: "tasks-updated"; background: number; subagents: number; descriptions: string[] };
+  | { kind: "tasks-updated"; background: number; subagents: number; descriptions: string[] }
+  | { kind: "status-updated"; turnId: string; text: string; atMs?: number };
 
 export interface WorkerEventEnvelope {
   type: "worker/event";
@@ -77,6 +78,11 @@ export interface WorkerStreamState {
   // Live count of the work Claude started for itself. Session-scoped, not turn-scoped: it
   // outlives the turn that began it, so it is not part of the message list.
   tasks?: { background: number; subagents: number; descriptions: string[] };
+  // What the worker says it is doing right now, and which turn is saying it. ONE line, replaced
+  // each time -- Cursor sends ~89 of these over a long turn and only the newest means anything.
+  // Not in `messages`, because it is not one: nothing stores it, reloads it or delivers it, and
+  // it is dropped the moment its turn ends.
+  status?: { turnId: string; text: string; atMs: number };
   terminalTurns: Array<{ turnId: string; status: string }>;
   historyInFlight: boolean;
   historyLoaded: boolean;
@@ -349,13 +355,19 @@ function applyEvent(state: WorkerStreamState, envelope: WorkerEventEnvelope): Wo
     }
     return { ...state, tasks: { background: event.background, subagents: event.subagents, descriptions: event.descriptions } };
   }
+  if (event.kind === "status-updated") {
+    return { ...state, status: { turnId: event.turnId, text: event.text, atMs: event.atMs ?? Date.now() } };
+  }
   if (event.kind === "turn-started") return state.observedTurnIds.includes(event.turnId)
     ? state
     : { ...state, observedTurnIds: [...state.observedTurnIds, event.turnId].slice(-MAX_TRACKED_TURN_IDS) };
   if (event.kind === "turn-completed") {
     const terminalStatus = event.status ?? "completed";
+    // The status line dies with its turn. Leaving it up would show a finished worker still
+    // "analyzing the mismatch script", which is worse than showing nothing.
+    const { status: _ended, ...withoutStatus } = state;
     let next = rememberTerminalTurn({
-      ...state,
+      ...(state.status?.turnId === event.turnId ? withoutStatus : state),
       // Turn completion proves the turn status, not that every item draft was delivered. Keep
       // unfinished items streaming so the durable terminal snapshot replaces their partial body.
       messages: state.messages.map((message) => message.turnId === event.turnId ? { ...message, terminalStatus } : message),
@@ -418,15 +430,32 @@ export function receiveWorkerEvent(state: WorkerStreamState, envelope: WorkerEve
 }
 
 export function applyWorkerSnapshot(
-  state: WorkerStreamState,
+  initial: WorkerStreamState,
   snapshot: WorkerSnapshot,
   recoveredTurnId?: string,
   preserveOlderCursor = false,
 ): WorkerStreamState {
+  let state = initial;
   const open = new Set(snapshot.openTurnIds);
   const liveTerminalStatus = new Map(state.terminalTurns.map((turn) => [turn.turnId, turn.status]));
   const initialSnapshot = state.initialHistoryPending;
   const fullyObserved = new Set(state.observedTurnIds);
+  // A status line whose turn has ENDED is dead, whatever happened to the event that would have
+  // cleared it. `turn-completed` is the normal path, but a reconnect that comes back with a
+  // replay gap discards the missed events -- `acknowledgeWorkerSubscription` jumps `lastSeq` to
+  // the latest -- so a turn that finished during the outage would otherwise leave the row up
+  // forever, spinner and all, asserting activity that ended minutes ago.
+  //
+  // The test is `terminalTurnIds`, not absence from `openTurnIds`. Every snapshot is ONE PAGE:
+  // its open set lists only the turns that page happens to carry, so an older page -- scrolled
+  // back to, or fetched by the backfill loop without anyone asking -- names no running turn at
+  // all. Reading that as "the turn ended" blanks the liveness row for a turn that is still
+  // going, which is the symptom this row exists to prevent. Absence from a bounded page is not
+  // evidence; `terminalTurnIds` is a statement that the turn finished.
+  if (state.status && snapshot.terminalTurnIds.includes(state.status.turnId)) {
+    const { status: _ended, ...withoutStatus } = state;
+    state = withoutStatus;
+  }
   const snapshotMessages = snapshot.messages.map((message): WorkerChatMessage => ({
     ...message,
     role: message.role === "you" ? "you" : "worker",

@@ -12,6 +12,11 @@ export interface WebReadsDeps {
   // Bounded durable history for the active Web UI subscription. The mapping identity is validated
   // before and after the read; inactive workers are never scanned or tracked.
   readWorkerTurns(endpointId: string, threadId: string, mappingId: string, limit: number, cursor: string | undefined, signal: AbortSignal): Promise<WorkerNativeHistoryPage>;
+  // One turn's reasoning trace, fetched only when someone opens it. Separate from the history
+  // page on purpose: a long turn's trace is 18 KB and a page carries twelve turns, so riding
+  // along would make every panel load pay for a view most turns never have opened. Absent for a
+  // provider that reports no reasoning -- the caller answers "no trace", not an error.
+  readWorkerTrace?(endpointId: string, threadId: string, turnId: string, signal: AbortSignal): Promise<Array<{ atMs?: number; text: string }>>;
   // The owner↔QiYan conversation (your chat + everything the owner was sent — replies, [worker]
   // relays, notices), oldest → newest.
   listOwnerConversation(before: number | undefined, limit: number): OwnerConversationMessage[];
