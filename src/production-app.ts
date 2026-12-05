@@ -4626,6 +4626,21 @@ export async function buildProductionApp(
           };
         },
         readWorkerTurns,
+        // Reasoning, read on demand from whichever provider records it. Only Cursor answers
+        // `thread/turn/trace` today; anything else refuses the method and the panel is told
+        // there is no trace rather than shown an error, because for those providers that is
+        // the truth and not a failure.
+        readWorkerTrace: async (endpointId, threadId, turnId, signal) => {
+          try {
+            const result = await pool.request<{ entries?: Array<{ atMs?: number; text: string }> }>(
+              endpointId, "thread/turn/trace", { threadId, turnId }, signal,
+            );
+            return Array.isArray(result?.entries) ? result.entries : [];
+          } catch (error) {
+            if (error instanceof AppError && error.code === "UNSUPPORTED_CAPABILITY") return [];
+            throw error;
+          }
+        },
         listOwnerConversation: (before, limit) => conversations.listOwnerConversation(before, limit),
         provider: (id) => providerRegistry.providerId(id),
         // Codex history is read from a rollout whose location the provider has to tell us. A

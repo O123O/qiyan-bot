@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  cursorTranscriptPath, parseCursorTranscript, readAgentHistory, type LocalAgentStoreLike,
+  cursorTranscriptPath, parseCursorTranscript, readAgentHistory, readTurnTrace, type LocalAgentStoreLike,
 } from "../../src/cursor-host/history.ts";
 import type { AppError } from "../../src/core/errors.ts";
 
@@ -982,4 +982,41 @@ test("a cursor that cycles ends the walk instead of paging forever", async () =>
   await readAgentHistory(looping, "agent-1");
 
   assert.ok(calls <= 4, `the walk did not terminate: ${calls} pages read`);
+});
+
+// The reasoning trace, read back from the store on demand. Measured on a real 26-minute turn:
+// 89 thinking events, 57 of them non-empty and every one carrying its own distinct header --
+// "Gathering Information", "Locating SSH Access", "Submitting probe job". That is a navigable
+// record of what the turn did, and Cursor keeps it permanently, so QiYan stores nothing.
+test("a turn's reasoning is read back in order, with the moment of each entry", async () => {
+  const entries = await readTurnTrace(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: "done" }],
+    {
+      "run-1": [
+        sdkMessage({ type: "thinking", text: "**Gathering Information**\n\nreading the skill" }, 4_000),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "noise" }] } }, 5_000),
+        sdkMessage({ type: "tool_call", call_id: "c1", name: "read", status: "running" }, 6_000),
+        // An empty entry closes a thought rather than being one -- 32 of the 89 measured were
+        // empty. They are not rows in a trace.
+        sdkMessage({ type: "thinking", text: "   " }, 7_000),
+        sdkMessage({ type: "thinking", text: "**Submitting probe job**" }, 8_000),
+      ],
+    },
+  ), "run-1");
+
+  assert.deepEqual(entries, [
+    { text: "**Gathering Information**\n\nreading the skill", atMs: 4_000 },
+    { text: "**Submitting probe job**", atMs: 8_000 },
+  ]);
+});
+
+// A turn with no reasoning is an empty trace, not a failure. The panel says so rather than
+// showing an error for a model that simply does not emit any.
+test("a turn that recorded no reasoning reads as an empty trace", async () => {
+  const entries = await readTurnTrace(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: "done" }],
+    { "run-1": [sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "done" }] } }, 1)] },
+  ), "run-1");
+
+  assert.deepEqual(entries, []);
 });

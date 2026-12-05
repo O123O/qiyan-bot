@@ -415,6 +415,23 @@ async function listRunEvents(store, runId) {
     afterOffset = next;
   }
 }
+async function readTurnTrace(store, runId) {
+  const events = await listRunEvents(store, runId);
+  const entries = [];
+  for (const event of events) {
+    const payload = event.payload;
+    if (typeof payload !== "object" || payload === null) continue;
+    const message = payload.message;
+    if (typeof message !== "object" || message === null) continue;
+    const typed = message;
+    if (typed.type !== "thinking" || typeof typed.text !== "string") continue;
+    const text = typed.text.trim();
+    if (text.length === 0) continue;
+    const at = eventMs(event);
+    entries.push({ text, ...at === void 0 ? {} : { atMs: at } });
+  }
+  return entries;
+}
 async function readAgentHistory(store, agentId, options = {}) {
   let runs;
   try {
@@ -924,6 +941,23 @@ var LocalCursorHost = class _LocalCursorHost {
       await store.dispose?.().catch(() => void 0);
     }
   }
+  // One turn's reasoning trace, by the id Cursor's store files that turn under.
+  //
+  // Separate from `history` on purpose: see `readTurnTrace`. The caller passes the RUN id, which
+  // it holds because the stream reported it on `turn/completed` -- this host does not map a
+  // QiYan turn id to a run, and guessing one here would serve a neighbour's reasoning.
+  async trace(runId, cwd) {
+    const open = this.options.openStore;
+    if (!open) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
+    }
+    const store = await open(cwd);
+    try {
+      return await readTurnTrace(store, runId);
+    } finally {
+      await store.dispose?.().catch(() => void 0);
+    }
+  }
   // Cursor's own transcript for an agent, which is where the owner's prompts actually live:
   // the SDK's run event stream records the agent's side of the turn and the run's ids, and no
   // user message at all.
@@ -1343,6 +1377,8 @@ async function invoke(host, method, params) {
       );
     case "history":
       return await host.history(params[0], params[1]);
+    case "trace":
+      return await host.trace(params[0], params[1]);
     case "models":
       return await host.models();
     case "agents":

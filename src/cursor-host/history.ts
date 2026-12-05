@@ -616,6 +616,41 @@ async function listRunEvents(
   }
 }
 
+// One turn's reasoning trace: what the model said it was doing, in order, with the moment of
+// each entry.
+//
+// Read ON DEMAND and never in a history page. Measured on a real 26-minute turn, the trace is
+// 18 KB in 57 entries -- the panel walks twelve turns per page, so carrying traces along would
+// add a hundred kilobytes or more to every panel load and every reconnect, to serve a view most
+// turns never have opened. Cursor's own store keeps them permanently either way, so there is
+// nothing for QiYan to store: this reads them back when someone actually asks.
+//
+// Headers are not stripped. The model writes each entry as "**Gathering Information**\n\n..."
+// and the header is what makes the trace navigable -- measured, 57 of 57 non-empty entries on
+// that turn carried one, all distinct.
+export async function readTurnTrace(
+  store: LocalAgentStoreLike,
+  runId: string,
+): Promise<Array<{ atMs?: number; text: string }>> {
+  const events = await listRunEvents(store, runId);
+  const entries: Array<{ atMs?: number; text: string }> = [];
+  for (const event of events) {
+    const payload = event.payload;
+    if (typeof payload !== "object" || payload === null) continue;
+    const message = (payload as { message?: unknown }).message;
+    if (typeof message !== "object" || message === null) continue;
+    const typed = message as { type?: unknown; text?: unknown };
+    if (typed.type !== "thinking" || typeof typed.text !== "string") continue;
+    const text = typed.text.trim();
+    // An empty entry closes a thought rather than being one -- measured, 32 of the 89 on that
+    // turn were empty. They are not rows in a trace.
+    if (text.length === 0) continue;
+    const at = eventMs(event);
+    entries.push({ text, ...(at === undefined ? {} : { atMs: at }) });
+  }
+  return entries;
+}
+
 export async function readAgentHistory(
   store: LocalAgentStoreLike,
   agentId: string,

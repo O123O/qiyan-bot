@@ -205,6 +205,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       case "thread/compact/start": return await this.compactStart(args) as T;
       case "model/list": return await this.modelList() as T;
       case "thread/list": return await this.threadList(args) as T;
+      case "thread/turn/trace": return await this.turnTrace(args) as T;
       case "thread/archive": return await this.threadSetArchived(args, true) as T;
       case "thread/unarchive": return await this.threadSetArchived(args, false) as T;
       // NOT IMPLEMENTED, which is different from unsupported by Cursor — and several of these
@@ -526,6 +527,23 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       }),
       nextCursor: next < ordered.length ? (page.at(-1)?.id ?? null) : null,
     };
+  }
+
+  // One turn's reasoning trace, fetched when someone opens it and not before.
+  //
+  // The id this takes is the TURN id as the panel knows it, which is one of two things: the id
+  // QiYan allocated, if this process ran the turn and re-keyed its history row, or the store's
+  // own run id, if it did not. The map is searched for the first and the id is used as-is for
+  // the second -- which is exactly the pair `rekeyTurn` swaps between, so the panel can ask
+  // about any turn it can see without knowing which of the two it is holding.
+  private async turnTrace(params: Record<string, unknown>): Promise<{ entries: Array<{ atMs?: number; text: string }> }> {
+    const threadId = requireString(params.threadId, "threadId");
+    const turnId = requireString(params.turnId, "turnId");
+    const state = this.requireThread(threadId);
+    let runId = turnId;
+    for (const [run, turn] of state.runTurnIds) if (turn === turnId) { runId = run; break; }
+    const entries = await this.pluginRequest<Array<{ atMs?: number; text: string }>>("trace", [runId, state.cwd]);
+    return { entries: Array.isArray(entries) ? entries : [] };
   }
 
   private threadUnsubscribe(params: Record<string, unknown>): Record<string, never> {

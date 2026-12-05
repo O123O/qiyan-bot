@@ -375,6 +375,33 @@ export function createWebServer(options: WebServerOptions): WebServer {
       json(response, 200, assistantTranscript(options.reads, limit, before));
       return;
     }
+    // One turn's reasoning trace, on demand. Gated on the same live subscription the history
+    // page is, so a reader who cannot see the worker cannot pull its reasoning either.
+    const trace = /^\/api\/sessions\/([a-z0-9][a-z0-9_-]{0,63})\/trace$/u.exec(url.pathname);
+    if (request.method === "GET" && trace) {
+      const nickname = trace[1]!;
+      const turnId = url.searchParams.get("turnId") ?? "";
+      const subscriptionId = url.searchParams.get("subscriptionId") ?? "";
+      if (!UUID.test(subscriptionId) || !historyReader) { json(response, 409, { error: "active worker subscription required" }); return; }
+      const identity = streamIdentity(nickname);
+      if (!turnId || !identity || !options.reads.readWorkerTrace) { json(response, 200, { entries: [] }); return; }
+      const abort = new AbortController();
+      const cancel = () => { if (!response.writableEnded) abort.abort(); };
+      request.once("aborted", cancel);
+      response.once("close", cancel);
+      try {
+        const entries = await options.reads.readWorkerTrace(identity.endpointId, identity.threadId, turnId, abort.signal);
+        if (!response.writableEnded) json(response, 200, { entries });
+      } catch (error) {
+        if (!response.writableEnded && !abort.signal.aborted) {
+          json(response, 503, { error: error instanceof Error ? error.message : "worker trace unavailable" });
+        }
+      } finally {
+        request.off("aborted", cancel);
+        response.off("close", cancel);
+      }
+      return;
+    }
     const messages = /^\/api\/sessions\/([a-z0-9][a-z0-9_-]{0,63})\/messages$/u.exec(url.pathname);
     if (request.method === "GET" && messages) {
       const { limit } = pageParams(url);

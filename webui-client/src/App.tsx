@@ -149,7 +149,7 @@ function optionCells(session: Session): Array<{ name: string; label: string; val
     }];
   });
 }
-interface Msg { id?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; turnOrder?: number; itemOrder?: number; }
+interface Msg { id?: string; turnId?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; turnOrder?: number; itemOrder?: number; }
 type FileResult = { kind: "dir"; path: string; entries: Array<{ name: string; type: "dir" | "file" | "other" }> } | { kind: "file"; path: string; content: string; truncated: boolean; encoding: string } | { error: string };
 interface GitStatus { branch: string; ahead: number; behind: number; staged: string[]; changes: string[]; untracked: string[] }
 type Preview = { path?: string; session?: string | null } & (
@@ -341,7 +341,36 @@ export function App() {
   // What the worker says it is doing right now. Named apart from the imported `workerStatus`
   // helper, which is a different thing entirely -- the session's idle/working label.
   const liveActivity = workerChat?.status;
+  // Only where there is reasoning to read. Asking any other provider returns an empty list, so
+  // showing the toggle everywhere would offer a view that is always empty.
+  const tracesEnabled = workerChat?.provider === "cursor";
   const [statusNow, setStatusNow] = useState(() => Date.now());
+  // Reasoning traces the owner has opened, by turn id. Fetched on demand and kept only for the
+  // session: the provider's own store holds them permanently, so caching them here would be a
+  // second copy of something QiYan deliberately does not own. `null` means "fetching".
+  const [traces, setTraces] = useState<Record<string, Array<{ atMs?: number; text: string }> | null>>({});
+  const toggleTrace = useCallback((turnId: string) => {
+    setTraces((current) => {
+      // Open -> closed, and a fetch in flight is left alone rather than restarted.
+      if (turnId in current) {
+        if (current[turnId] === null) return current;
+        const { [turnId]: _closed, ...rest } = current;
+        return rest;
+      }
+      const nickname = selectedRef.current;
+      const subscriptionId = workerRef.current?.subscriptionId;
+      if (!nickname || !subscriptionId) return current;
+      void api<{ entries: Array<{ atMs?: number; text: string }> }>(
+        `/api/sessions/${nickname}/trace?turnId=${encodeURIComponent(turnId)}&subscriptionId=${encodeURIComponent(subscriptionId)}`,
+      )
+        .then((result) => { setTraces((next) => (turnId in next ? { ...next, [turnId]: result.entries } : next)); })
+        // A failure closes the row rather than leaving a spinner that never resolves. "Success
+        // or failure with a reason" -- the reason is in the console, and the owner sees the
+        // toggle spring back rather than a lie that it is still loading.
+        .catch(() => { setTraces((next) => { const { [turnId]: _failed, ...rest } = next; return rest; }); });
+      return { ...current, [turnId]: null };
+    });
+  }, []);
   const selectedSession = selected === null ? assistantSession : sessions.find((session) => session.nickname === selected) ?? null;
   const slashSuggestions = slashSuggestionsOpen
     ? filterCommandSuggestions(text, selected === null ? ASSISTANT_COMMAND_SUGGESTIONS : WORKER_COMMAND_SUGGESTIONS)
@@ -1362,6 +1391,24 @@ export function App() {
                 {m.role === "you"
                   ? <div className="verbatim">{m.body}</div>
                   : <div className="md"><MarkdownBody body={m.body} components={mdComponentsFor(selected ?? m.origin ?? null)} plugins={REMARK_CHAT_PLUGINS} /></div>}
+                {/* The turn's reasoning, on the LAST row of the turn -- where the answer ends
+                    is where you look back from. Collapsed by default and fetched only when
+                    opened: the provider's store holds it permanently, so nothing here is a
+                    second copy and a panel load pays nothing for a trace nobody opened. */}
+                {tracesEnabled && m.role !== "you" && m.turnId && m.turnId !== rendered[i + 1]?.turnId
+                  && <div className="trace">
+                    <button type="button" className="trace-toggle" onClick={() => toggleTrace(m.turnId!)}>
+                      {m.turnId in traces ? "▼" : "▸"} Trace{Array.isArray(traces[m.turnId]) ? ` (${traces[m.turnId]!.length})` : ""}
+                    </button>
+                    {m.turnId in traces && (traces[m.turnId] === null
+                      ? <div className="trace-empty">loading…</div>
+                      : traces[m.turnId]!.length === 0
+                        ? <div className="trace-empty">this turn recorded no reasoning</div>
+                        : <div className="trace-entries">{traces[m.turnId]!.map((entry, at) => <div className="trace-entry" key={at}>
+                          <span className="trace-at">{entry.atMs ? new Date(entry.atMs).toLocaleTimeString() : ""}</span>
+                          <span className="trace-text">{plainStatusText(entry.text)}</span>
+                        </div>)}</div>)}
+                  </div>}
               </div>;
             })}
           </div>
