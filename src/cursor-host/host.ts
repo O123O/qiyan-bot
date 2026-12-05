@@ -97,12 +97,17 @@ export interface CursorModelView {
 // orphan only for `running` (`local-run-owner.js`), which is why nothing ever cleared the
 // reservation by itself.
 //
-// `createdAt` is what tells them apart, and it is the store's own field rather than a guess. A
-// reservation this host may release was abandoned by a process that has already ended, so it is
-// older than this one; a row another instance inserted milliseconds ago is not, and is left
-// alone -- cancelling it would make that instance's `markRunStarting` throw "Cannot start
-// terminal run". That race is not hypothetical here: this home is NFS-shared across
-// omniml-a1..a8 and instances have run concurrently.
+// `createdAt` is what tells them apart, and it is the store's own field rather than a guess. The
+// caller passes the latest moment by which the handle to this agent is known to be gone, and a
+// row older than that cannot be anyone's to fill. A row another instance inserted milliseconds
+// ago is newer, and is left alone -- cancelling it would make that instance's `markRunStarting`
+// throw "Cannot start terminal run". That race is not hypothetical here: this home is NFS-shared
+// across omniml-a1..a8 and instances have run concurrently.
+//
+// `createdAt` was written by whichever node ran the insert and is compared against this node's
+// clock. The threshold is always this process's own start or later, so a peer's clock would have
+// to run behind by more than this process's uptime to matter -- the one assumption here that is
+// not a store fact, and the reason it is written down.
 //
 // `queued` is the store's own lowercase spelling (`LocalAgentRunStatus`); the SQLite table holds
 // `QUEUED`, which its mapper lowercases, so the comparison is case-insensitive on purpose.
@@ -147,6 +152,16 @@ export class LocalCursorHost {
   // When this process began, used to date a reservation against. Set in the constructor rather
   // than as a field initialiser, which would read `options` before it is assigned.
   private readonly startedAt: number;
+  // Agents whose handle THIS process dropped, and when. A reservation is unclaimable once the
+  // `Agent` object holding it is gone, and the process ending is not the only way that happens:
+  // `thread/unsubscribe` closes the session while this process keeps running, so create a worker,
+  // never message it, unadopt, re-adopt, and the reservation would outlive a start-time gate and
+  // wedge the worker again -- the same incident, one adopt cycle instead of one restart.
+  //
+  // The drop TIME, not a blanket exemption for the agent: this is certain knowledge that the
+  // handle died at that moment, so it widens the window only to rows created while this process
+  // held the agent. A row a peer instance inserts afterwards is still newer, and still safe.
+  private readonly handleDropped = new Map<string, number>();
 
   constructor(private readonly sdk: CursorSdk, private readonly options: CursorHostOptions) {
     this.startedAt = options.now?.() ?? Date.now();
@@ -185,9 +200,9 @@ export class LocalCursorHost {
   //
   // QiYan creates the agent at `create_session` and does NOT send a first turn -- it waits for
   // the owner. So a worker created and not messaged before this process ends is wedged FOREVER:
-  // every later send resumes the agent and is refused, and the refusal arrives as "turn/start
-  // outcome is uncertain". Measured on a real worker, created 2026-12-04 21:41 and unusable
-  // from then on.
+  // every later send resumes the agent and is refused, and the refusal reaches the owner through
+  // `turn/start`'s uncertain-outcome path. Measured on a real worker, created 2026-12-04 21:41
+  // and unusable from then on.
   //
   // What may be cancelled is narrowed by `isUnclaimedReservation`, which carries the reasoning
   // about what this predicate can and cannot tell apart. A run that is actually `running` is
@@ -203,6 +218,9 @@ export class LocalCursorHost {
     const open = this.options.openStore;
     const cancel = this.sdk.Agent.cancelRun;
     if (open === undefined || cancel === undefined) return;
+    // Whichever is later: this process never held a handle predating its own start, and if it
+    // held one for this agent and dropped it, nothing created before that drop can be filled.
+    const unclaimableBefore = Math.max(this.startedAt, this.handleDropped.get(agentId) ?? 0);
     try {
       const store = await open(cwd);
       try {
@@ -211,7 +229,7 @@ export class LocalCursorHost {
         // send -- the highest turn number -- sits on the LAST page. One page would have found it
         // only on a worker with fewer than 50 turns, and silently missed every busier one.
         for (const run of await listRuns(store, agentId)) {
-          if (!isUnclaimedReservation(run, this.startedAt)) continue;
+          if (!isUnclaimedReservation(run, unclaimableBefore)) continue;
           // `cwd` at the top level: that is `GetRunOptions`' local variant, and it is what scopes
           // the lookup to this workspace. See the declaration in sdk.ts.
           await cancel.call(this.sdk.Agent, run.runId, { cwd });
@@ -220,7 +238,7 @@ export class LocalCursorHost {
         await store.dispose?.().catch(() => undefined);
       }
     } catch (error) {
-      this.options.report?.(`could not release a stale reservation on ${agentId}: `
+      this.options.report?.(`stale-reservation release on ${agentId} did not complete: `
         + `${error instanceof Error ? error.message : String(error)}`);
     }
   }
@@ -229,6 +247,11 @@ export class LocalCursorHost {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     this.sessions.delete(sessionId);
+    // The `Agent` object goes with the session, and any reservation it still held goes with it.
+    // Recorded BEFORE the close, so a throw in teardown cannot lose the mark; a reservation
+    // marked a moment early is one this process can no longer fill anyway.
+    const dropped = session.agentId;
+    if (dropped !== undefined) this.handleDropped.set(dropped, this.options.now?.() ?? Date.now());
     // Closed and drained BEFORE the subscription is dropped: closing settles the in-flight turn
     // as interrupted, and that terminal event is the only one a waiting caller will ever get.
     await session.close();

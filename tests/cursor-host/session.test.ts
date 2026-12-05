@@ -860,6 +860,52 @@ test("another agent's reservation is left alone even by a store that ignores the
   assert.deepEqual(cancelled, []);
 });
 
+// `thread/unsubscribe` (sessions/lifecycle.ts) closes the session while the plugin keeps running,
+// and `close` discards the `Agent` object holding the reservation. So a worker created, never
+// messaged, unadopted and re-adopted would hit the same wedge inside one process lifetime -- the
+// start-time gate alone declines it, because the reservation is younger than the process.
+test("a reservation this process abandoned by closing the session is released on re-adopt", async () => {
+  let clock = NOW;
+  const runs = [reservation({ runId: "run-mine", agentId: "agent-1", createdAt: NOW + 10 })];
+  const { fake, cancelled } = reserved(runs);
+  const cursor = new LocalCursorHost(fake.sdk, {
+    apiKey: "key-1", now: () => clock, openStore: storeOf(runs),
+  });
+
+  // Created here and never messaged: this process holds the handle, so nothing is released.
+  await cursor.open({ sessionId: "s-1", cwd: "/repo", model: "composer-2.5" });
+  assert.equal(cancelled.length, 0, "the creating object still holds the reservation");
+
+  // Unadopted. The handle is gone, and this process is the only one that could have filled it.
+  clock = NOW + 50;
+  await cursor.close("s-1");
+
+  clock = NOW + 60;
+  await cursor.open({ sessionId: "s-2", cwd: "/repo", model: "composer-2.5", agentId: "agent-1" });
+
+  assert.deepEqual(cancelled.map((entry) => entry.runId), ["run-mine"]);
+  assert.equal(await cursor.send("s-2", "turn-1", "hello"), true);
+});
+
+// The DROP TIME, not an exemption for the agent: a peer instance's follow-up, inserted after this
+// process let the agent go, is still newer than the threshold and still untouched.
+test("a row created after this process let the agent go is still another instance's", async () => {
+  let clock = NOW;
+  const runs = [reservation({ agentId: "agent-1", createdAt: NOW + 100 })];
+  const { fake, cancelled } = reserved(runs);
+  const cursor = new LocalCursorHost(fake.sdk, {
+    apiKey: "key-1", now: () => clock, openStore: storeOf(runs),
+  });
+
+  await cursor.open({ sessionId: "s-1", cwd: "/repo", model: "composer-2.5" });
+  clock = NOW + 50;
+  await cursor.close("s-1");
+  clock = NOW + 160;
+  await cursor.open({ sessionId: "s-2", cwd: "/repo", model: "composer-2.5", agentId: "agent-1" });
+
+  assert.deepEqual(cancelled, []);
+});
+
 test("an SDK with no cancelRun, or a host with no store, still opens the session", async () => {
   const runs = [reservation()];
   const bare = sdk();

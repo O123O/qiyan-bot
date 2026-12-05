@@ -727,6 +727,16 @@ var LocalCursorHost = class _LocalCursorHost {
   // When this process began, used to date a reservation against. Set in the constructor rather
   // than as a field initialiser, which would read `options` before it is assigned.
   startedAt;
+  // Agents whose handle THIS process dropped, and when. A reservation is unclaimable once the
+  // `Agent` object holding it is gone, and the process ending is not the only way that happens:
+  // `thread/unsubscribe` closes the session while this process keeps running, so create a worker,
+  // never message it, unadopt, re-adopt, and the reservation would outlive a start-time gate and
+  // wedge the worker again -- the same incident, one adopt cycle instead of one restart.
+  //
+  // The drop TIME, not a blanket exemption for the agent: this is certain knowledge that the
+  // handle died at that moment, so it widens the window only to rows created while this process
+  // held the agent. A row a peer instance inserts afterwards is still newer, and still safe.
+  handleDropped = /* @__PURE__ */ new Map();
   async open(request) {
     const existing = this.sessions.get(request.sessionId);
     if (existing) return existing.status();
@@ -758,9 +768,9 @@ var LocalCursorHost = class _LocalCursorHost {
   //
   // QiYan creates the agent at `create_session` and does NOT send a first turn -- it waits for
   // the owner. So a worker created and not messaged before this process ends is wedged FOREVER:
-  // every later send resumes the agent and is refused, and the refusal arrives as "turn/start
-  // outcome is uncertain". Measured on a real worker, created 2026-12-04 21:41 and unusable
-  // from then on.
+  // every later send resumes the agent and is refused, and the refusal reaches the owner through
+  // `turn/start`'s uncertain-outcome path. Measured on a real worker, created 2026-12-04 21:41
+  // and unusable from then on.
   //
   // What may be cancelled is narrowed by `isUnclaimedReservation`, which carries the reasoning
   // about what this predicate can and cannot tell apart. A run that is actually `running` is
@@ -776,24 +786,27 @@ var LocalCursorHost = class _LocalCursorHost {
     const open = this.options.openStore;
     const cancel = this.sdk.Agent.cancelRun;
     if (open === void 0 || cancel === void 0) return;
+    const unclaimableBefore = Math.max(this.startedAt, this.handleDropped.get(agentId) ?? 0);
     try {
       const store = await open(cwd);
       try {
         for (const run of await listRuns(store, agentId)) {
-          if (!isUnclaimedReservation(run, this.startedAt)) continue;
+          if (!isUnclaimedReservation(run, unclaimableBefore)) continue;
           await cancel.call(this.sdk.Agent, run.runId, { cwd });
         }
       } finally {
         await store.dispose?.().catch(() => void 0);
       }
     } catch (error) {
-      this.options.report?.(`could not release a stale reservation on ${agentId}: ${error instanceof Error ? error.message : String(error)}`);
+      this.options.report?.(`stale-reservation release on ${agentId} did not complete: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   async close(sessionId) {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     this.sessions.delete(sessionId);
+    const dropped = session.agentId;
+    if (dropped !== void 0) this.handleDropped.set(dropped, this.options.now?.() ?? Date.now());
     await session.close();
     this.unsubscribes.get(sessionId)?.();
     this.unsubscribes.delete(sessionId);
