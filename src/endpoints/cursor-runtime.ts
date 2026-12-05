@@ -822,9 +822,11 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // failure with no effect on the goal. It is not "nothing happened": the model may have acted on
   // the text as an ordinary task, and the message says so, so a resend is a decision.
   //
-  // The SDK's last checkpoint write and the turn's end reach QiYan by separate paths, and their
-  // order is not measured, so a turn seen ended is read again after GOAL_ENDED_GRACE_MS before
-  // its answer is final. A thread REPLACED since delivery (the host died and it was reopened) is
+  // The SDK's last checkpoint write and the turn's end reach QiYan by separate paths. Measured
+  // over three goal-command runs, every checkpoint write landed BEFORE the run's stream ended (the
+  // last 30-162ms before) and none after. The host still has to relay the end, and three runs are
+  // not a guarantee, so a turn seen ended is read again after GOAL_ENDED_GRACE_MS -- a margin over
+  // a measured order -- before its answer is final. A thread REPLACED since delivery (the host died and it was reopened) is
   // not a turn that ended: the command was cut off, and a resumed worker may still act on it --
   // uncertain, not no effect.
   private async confirmGoal(
