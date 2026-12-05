@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { READ_ONLY_TOOLS } from "../src/assistant/tools.ts";
-import {
+import { hasUnresolvedGoalCancel,
   assistantEventIsActionable,
   createOperationReconciliationLoop,
   createAttachmentCleanupOwner,
@@ -4181,4 +4181,13 @@ test("a delegated set_option settles as the kind that performed the write", () =
   const { kind, args } = delegatedSettingOperation("set_option", { option: "effort", value: "medium" });
   assert.equal(provenPendingSetting(kind, { effort: "low" }, args, { resolved: "low" }), true,
     "a delegated effort that resolved and committed must not be reported as having had no effect");
+});
+
+// A cancel whose `/goal clear` died with the host leaves the goal reading active; the restart
+// resume must not start that goal's loop again while the cancel is unresolved.
+test("an unresolved cancel for the session holds back the restart resume", () => {
+  assert.equal(hasUnresolvedGoalCancel([{ kind: "cancel_goal", args: { nickname: "w1" } }], "w1"), true);
+  assert.equal(hasUnresolvedGoalCancel([{ kind: "cancel_goal", args: { nickname: "w2" } }], "w1"), false, "another session's cancel");
+  assert.equal(hasUnresolvedGoalCancel([{ kind: "set_goal", args: { nickname: "w1" } }], "w1"), false);
+  assert.equal(hasUnresolvedGoalCancel([], "w1"), false);
 });

@@ -2350,6 +2350,18 @@ export function restatedGoalOperationVerdict(
   return goal.status === "active" || count > prior.continuationCount ? "proven" : "unproven";
 }
 
+// A cancel the owner asked for that is not yet resolved. Its `/goal clear` may have died with the
+// host before the model acted on it -- which is exactly why the goal can still read active after a
+// restart -- so the restart resume must not start the loop again: that would revive a goal the
+// owner stopped.
+export function hasUnresolvedGoalCancel(
+  recoverable: ReadonlyArray<{ kind: string; args?: unknown }>,
+  nickname: string,
+): boolean {
+  return recoverable.some((operation) => operation.kind === "cancel_goal"
+    && (operation.args as { nickname?: unknown } | undefined)?.nickname === nickname);
+}
+
 export async function recoverCancelGoalInterrupt(options: {
   requested: boolean;
   checkpoint?: { turnId?: string | null };
@@ -6957,6 +6969,7 @@ export async function buildProductionApp(
     // even after the read itself was fixed. Every live read is a chance to correct that.
     observeGoal(nickname, goal);
     if (goal?.goal?.status !== "active") return;
+    if (hasUnresolvedGoalCancel(operations.listRecoverable(), nickname)) return;
     scheduling?.enqueueRuntimeRecovery({
       nickname,
       endpointId: session.endpoint,
