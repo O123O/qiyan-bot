@@ -90,7 +90,7 @@ class FakePlugin implements CursorPluginClient {
   emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
 }
 
-async function runtime(options: { goalConfirmMs?: number; now?: () => number } = {}): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
+async function runtime(options: { goalConfirmMs?: number; goalEndedGraceMs?: number; now?: () => number } = {}): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
   const notes: Array<{ method: string; params: any }> = [];
   let plugin!: FakePlugin;
   const endpoint = new CursorRuntime({
@@ -99,6 +99,7 @@ async function runtime(options: { goalConfirmMs?: number; now?: () => number } =
     goalConfirmMs: options.goalConfirmMs ?? 200,
     goalConfirmPollMs: 5,
     goalSettleLookMs: 5,
+    goalEndedGraceMs: options.goalEndedGraceMs ?? 5,
     ...(options.now ? { now: options.now } : {}),
     createPlugin: (handlers) => { plugin = new FakePlugin(handlers.onEvent); return plugin; },
   });
@@ -1307,7 +1308,7 @@ test("a goal command whose turn ends without acting on it fails with the reason"
   const started = Date.now();
   await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, objective: "ship it" }), (error: AppError) => {
     assert.equal(error.code, "OPERATION_FAILED");
-    assert.match(error.message, /without acting on it, so it did not set the goal/u);
+    assert.match(error.message, /did not set the goal; it may have acted on the text as an ordinary task/u);
     assert.equal(observedOutcome(error), "no_effect", "the goal was looked at and is unchanged");
     return true;
   });
@@ -1315,7 +1316,39 @@ test("a goal command whose turn ends without acting on it fails with the reason"
 
   plugin.goalAnswer = { goal: GOAL_A, known: true };
   await assert.rejects(() => endpoint.request("thread/goal/clear", { threadId: thread.id }),
-    (error: AppError) => /so it did not end the goal/u.test(error.message) && observedOutcome(error) === "no_effect");
+    (error: AppError) => /did not end the goal/u.test(error.message) && observedOutcome(error) === "no_effect");
+});
+
+// The checkpoint and the turn's end reach QiYan separately. A goal the model set in its last step
+// can land just after the turn is seen to end: the grace read sees it, and the command succeeded.
+test("a goal that lands just after its turn is seen to end still confirms the command", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 5_000, goalEndedGraceMs: 60 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: null, known: true };
+  // Ended at once; the checkpoint with the goal lands 20ms later -- after any immediate read.
+  plugin.onGoalCommand = () => setImmediate(() => {
+    plugin.finish(sessionIdOf(plugin), plugin.calls.findLast((call) => call.method === "send")!.params[1] as string);
+    setTimeout(() => { plugin.goalAnswer = { goal: GOAL_B, known: true }; }, 20);
+  });
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, objective: "ship it" });
+  assert.deepEqual(result.goal, GOAL_B);
+});
+
+// A host that died and was reopened did not END the command's turn; it cut it off, and a resumed
+// worker may still act on the command. That is uncertain, never "no effect".
+test("a goal command whose session is replaced before confirming is uncertain, not no effect", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 5_000 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: null, known: true };
+  plugin.onGoalCommand = () => setImmediate(() => {
+    void endpoint.request("thread/unsubscribe", { threadId: thread.id })
+      .then(() => endpoint.request("thread/resume", { threadId: thread.id, cwd: "/w" }));
+  });
+  await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, objective: "ship it" }), (error: AppError) => {
+    assert.equal(error.code, "OPERATION_UNCERTAIN");
+    assert.equal(observedOutcome(error), undefined);
+    return true;
+  });
 });
 
 // `/goal` is text, not a command Cursor parses; one model took `/goal <objective>` as a task. The

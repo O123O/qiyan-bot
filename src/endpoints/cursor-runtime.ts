@@ -121,6 +121,7 @@ export interface CursorRuntimeOptions {
   readonly goalConfirmMs?: number;
   readonly goalConfirmPollMs?: number;
   readonly goalSettleLookMs?: number;
+  readonly goalEndedGraceMs?: number;
 }
 
 // A goal command is an ordinary prompt the MODEL acts on, so its effect lands when the model gets
@@ -134,6 +135,16 @@ const GOAL_CONFIRM_POLL_MS = 1_000;
 // How long after a goal command on an IDLE worker its own follow-up look waits. See
 // `afterGoalCommand`.
 const GOAL_SETTLE_LOOK_MS = 2_000;
+// How long after a goal command's turn is seen to end its checkpoint is given before the read that
+// decides. See `confirmGoal`.
+const GOAL_ENDED_GRACE_MS = 2_000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
 // How often a RUNNING turn's goal is re-read. The model can create, finish or re-scope a goal at
 // any step, and nothing tells the panel: the SDK publishes no goal event. Each read is one agent
 // row and one blob, against a run that is itself making model calls, so this is a cost bounded
@@ -143,7 +154,7 @@ const GOAL_WATCH_MS = 20_000;
 // the verbs a model may plausibly read the same way. Not "set" or "complete": "set up CI" and
 // "complete the migration" are objectives, and refusing them would cost more than it saves.
 // The turn a goal command rode on, when its end can be observed. See `deliverGoalCommand`.
-interface GoalDelivery { turnId?: string }
+interface GoalDelivery { turnId?: string; state?: ThreadState }
 
 // The prompt for one goal command. The `/goal` line is what the owner typed and recognises in the
 // transcript; the sentence after it is what makes the command model-independent -- see `goalSet`.
@@ -808,8 +819,14 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // disagrees. The model had the command and its whole turn to act on it, and did something else
   // -- measured: a model that read `/goal <objective>` as a task did the task and created no
   // goal. That is a failure with its reason, and the goal is observed unchanged, so it is a
-  // failure with no effect on it. Whether the turn ended is taken BEFORE the read, so the read
-  // that decides is one the finished turn's checkpoint was already in.
+  // failure with no effect on the goal. It is not "nothing happened": the model may have acted on
+  // the text as an ordinary task, and the message says so, so a resend is a decision.
+  //
+  // The SDK's last checkpoint write and the turn's end reach QiYan by separate paths, and their
+  // order is not measured, so a turn seen ended is read again after GOAL_ENDED_GRACE_MS before
+  // its answer is final. A thread REPLACED since delivery (the host died and it was reopened) is
+  // not a turn that ended: the command was cut off, and a resumed worker may still act on it --
+  // uncertain, not no effect.
   private async confirmGoal(
     threadId: string,
     delivery: GoalDelivery,
@@ -820,20 +837,22 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const poll = this.options.goalConfirmPollMs ?? GOAL_CONFIRM_POLL_MS;
     const deadline = Date.now() + budget;
     for (;;) {
-      const ended = delivery.turnId !== undefined
-        && !(this.threads.get(threadId)?.running.includes(delivery.turnId) ?? false);
+      const current = this.threads.get(threadId);
+      if (delivery.state !== undefined && current !== delivery.state) {
+        throw new AppError("OPERATION_UNCERTAIN", "the worker's session was replaced before the goal command could be confirmed");
+      }
+      const ended = delivery.turnId !== undefined && !(current?.running.includes(delivery.turnId) ?? false);
+      if (ended) await sleep(this.options.goalEndedGraceMs ?? GOAL_ENDED_GRACE_MS);
       const goal = await this.readGoal(threadId);
       if (matches(goal)) return goal;
-      if (ended) {
+      if (ended && this.threads.get(threadId) === delivery.state) {
         throw tagObservedOutcome(new AppError("OPERATION_FAILED",
-          `the worker finished the turn carrying the goal command without acting on it, so it did not ${what}`), "no_effect");
+          `the worker ended the turn carrying the goal command and did not ${what}; it may have acted on the text `
+          + "as an ordinary task, so check its output before sending the command again"), "no_effect");
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) return undefined;
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, Math.min(poll, remaining));
-        timer.unref?.();
-      });
+      await sleep(Math.min(poll, remaining));
     }
   }
 
@@ -877,7 +896,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const input = [{ type: "text", text: command }];
     if (state.running.length > 0) {
       const steered = await this.turnSteer({ threadId, input });
-      return steered.queued === true ? {} : { turnId: steered.turnId as string };
+      return steered.queued === true ? {} : { turnId: steered.turnId as string, state };
     }
     const turnId = randomUUID();
     await this.turnStart({
@@ -888,7 +907,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       ...(typeof settings.effort === "string" ? { effort: settings.effort } : {}),
       ...(typeof settings.context_len === "string" ? { context_len: settings.context_len } : {}),
     });
-    return { turnId };
+    return { turnId, state };
   }
 
   private threadUnsubscribe(params: Record<string, unknown>): Record<string, never> {
