@@ -208,17 +208,19 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       case "thread/turn/trace": return await this.turnTrace(args) as T;
       case "thread/archive": return await this.threadSetArchived(args, true) as T;
       case "thread/unarchive": return await this.threadSetArchived(args, false) as T;
-      // NOT IMPLEMENTED, which is different from unsupported by Cursor — and several of these
-      // ARE supported by the SDK, so the refusal is QiYan's gap, not Cursor's limit:
-      //   thread/goal/*      — goals exist; the SDK exposes CONTINUING one but no way to read
-      //                        or set one, so QiYan has nothing to answer a get with
+      // A goal is read from the agent's checkpointed conversation state; see `cursor-host/goal.ts`.
+      case "thread/goal/get": return await this.goalGet(args) as T;
+      // NOT IMPLEMENTED, which is different from unsupported by Cursor:
+      //   thread/goal/set,   — Cursor has no client call for either. Its goal tools are the
+      //   thread/goal/clear    MODEL's, used when a prompt explicitly asks; a set or clear from
+      //                        QiYan would mean sending the worker a turn and reading the goal
+      //                        back, which is a different operation from this one.
       //   thread/tasks/stop  — tasks are reported, but the SDK offers no stop for an individual
       //                        one; `turn/interrupt` ends the run they live in
       // Each refuses by name rather than answering emptily, so nothing reads a gap as a fact
       // about the session.
       case "thread/turns/list": return await this.turnsList(args) as T;
       case "thread/name/set":
-      case "thread/goal/get":
       case "thread/goal/set":
       case "thread/goal/clear":
       case "thread/tasks/stop":
@@ -547,6 +549,22 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // as a missing run rather than as that worker's reasoning.
     const entries = await this.pluginRequest<Array<{ atMs?: number; text: string }>>("trace", [threadId, runId, state.cwd]);
     return { entries: Array.isArray(entries) ? entries : [] };
+  }
+
+  // The thread id IS the Cursor agent id, so the host reads exactly this agent's state.
+  private async goalGet(params: Record<string, unknown>): Promise<{ goal: { objective: string; status: string } | null; known: true }> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    const answer = await this.pluginRequest<{ goal?: { objective?: unknown; status?: unknown } | null; known?: unknown }>("goal", [threadId, state.cwd]);
+    const goal = answer?.goal;
+    if (answer?.known !== true || goal === undefined) {
+      throw new AppError("OPERATION_FAILED", "cursor host returned no goal reading");
+    }
+    if (goal === null) return { goal: null, known: true };
+    if (typeof goal.objective !== "string" || typeof goal.status !== "string") {
+      throw new AppError("OPERATION_FAILED", "cursor host returned a malformed goal");
+    }
+    return { goal: { objective: goal.objective, status: goal.status }, known: true };
   }
 
   private threadUnsubscribe(params: Record<string, unknown>): Record<string, never> {

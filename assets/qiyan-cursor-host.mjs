@@ -48,6 +48,110 @@ async function digestFile(path) {
 // src/plugins/manifest.ts
 var PLUGIN_PROTOCOL_VERSION = 1;
 
+// src/cursor-host/goal.ts
+var GOAL_STATUS = ["UNSPECIFIED", "ACTIVE", "PAUSED", "COMPLETE", "CLEARED"];
+var CONVERSATION_GOAL_STATE_FIELD = 32;
+var GOAL_FIELD = {
+  conversationId: 1,
+  goalId: 2,
+  objective: 3,
+  status: 4,
+  continuationCount: 8,
+  agentSessionId: 9
+};
+var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+function readVarint(bytes, at) {
+  let value = 0n;
+  let shift = 0n;
+  for (let i = at; i < bytes.length; i += 1) {
+    const byte = bytes[i];
+    value |= BigInt(byte & 127) << shift;
+    if ((byte & 128) === 0) return [value, i + 1];
+    shift += 7n;
+    if (shift > 63n) break;
+  }
+  throw new AppError("OPERATION_FAILED", "cursor checkpoint: malformed varint");
+}
+function readFields(bytes) {
+  const fields = [];
+  let at = 0;
+  while (at < bytes.length) {
+    const [key, next] = readVarint(bytes, at);
+    at = next;
+    const no = Number(key >> 3n);
+    const wireType = Number(key & 7n);
+    if (wireType === 0) {
+      const [value, after] = readVarint(bytes, at);
+      fields.push({ no, value });
+      at = after;
+    } else if (wireType === 2) {
+      const [length, after] = readVarint(bytes, at);
+      const end = after + Number(length);
+      if (end > bytes.length) throw new AppError("OPERATION_FAILED", "cursor checkpoint: field overruns its message");
+      fields.push({ no, value: bytes.subarray(after, end) });
+      at = end;
+    } else if (wireType === 1) {
+      at += 8;
+    } else if (wireType === 5) {
+      at += 4;
+    } else {
+      throw new AppError("OPERATION_FAILED", `cursor checkpoint: unsupported wire type ${wireType}`);
+    }
+    if (at > bytes.length) throw new AppError("OPERATION_FAILED", "cursor checkpoint: truncated field");
+  }
+  return fields;
+}
+var text = new TextDecoder("utf-8", { fatal: true });
+function stringField(fields, no) {
+  const value = fields.findLast((field) => field.no === no)?.value;
+  return value instanceof Uint8Array ? text.decode(value) : void 0;
+}
+function numberField(fields, no) {
+  const value = fields.findLast((field) => field.no === no)?.value;
+  return typeof value === "bigint" ? Number(value) : 0;
+}
+function decodeCheckpointGoal(checkpoint, agentId) {
+  const state = readFields(checkpoint).findLast((field) => field.no === CONVERSATION_GOAL_STATE_FIELD)?.value;
+  if (state === void 0) return null;
+  if (!(state instanceof Uint8Array)) {
+    throw new AppError("OPERATION_FAILED", "cursor checkpoint: goal_state is not a message");
+  }
+  const fields = readFields(state);
+  const rawStatus = numberField(fields, GOAL_FIELD.status);
+  const status = GOAL_STATUS[rawStatus];
+  if (status === void 0 || status === "UNSPECIFIED") {
+    throw new AppError("OPERATION_FAILED", `cursor checkpoint: goal has unrecognised status ${rawStatus}`);
+  }
+  if (status === "CLEARED") return null;
+  const sessionId = stringField(fields, GOAL_FIELD.agentSessionId);
+  const conversationId = stringField(fields, GOAL_FIELD.conversationId);
+  if (sessionId === void 0 && conversationId !== agentId) {
+    throw new AppError("OPERATION_FAILED", `cursor checkpoint: goal belongs to ${conversationId ?? "no conversation"}, not ${agentId}`);
+  }
+  const goalId = stringField(fields, GOAL_FIELD.goalId) ?? "";
+  if (!UUID.test(goalId)) throw new AppError("OPERATION_FAILED", "cursor checkpoint: goal id is not a UUID");
+  const objective = stringField(fields, GOAL_FIELD.objective)?.trim() ?? "";
+  if (objective.length === 0) throw new AppError("OPERATION_FAILED", "cursor checkpoint: goal has no objective");
+  return {
+    objective,
+    status: status === "ACTIVE" ? "active" : status === "PAUSED" ? "paused" : "complete",
+    goalId,
+    continuationCount: numberField(fields, GOAL_FIELD.continuationCount)
+  };
+}
+async function readAgentGoal(store, agentId) {
+  const agent = await store.agents.get({ agentId });
+  if (agent === null) throw new AppError("THREAD_NOT_FOUND", `cursor agent ${agentId} is not in this workspace's store`);
+  const blobId = agent.latestCheckpoint?.rootBlobId;
+  if (blobId === void 0 || blobId === null) return { goal: null, known: true };
+  if (typeof blobId !== "string" || blobId.length === 0) {
+    throw new AppError("OPERATION_FAILED", "cursor agent record carries a malformed checkpoint reference");
+  }
+  const checkpoint = await store.checkpoints.get({ agentId, blobId });
+  if (checkpoint === null) throw new AppError("OPERATION_FAILED", `cursor checkpoint ${blobId} is missing from the store`);
+  return { goal: decodeCheckpointGoal(checkpoint, agentId), known: true };
+}
+
 // src/cursor-host/effort.ts
 var CANONICAL_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 var EFFORT_PARAMETER_IDS = /* @__PURE__ */ new Set(["effort", "reasoning", "reasoning_effort"]);
@@ -213,11 +317,11 @@ function failureText(run) {
   }
   return `This turn failed${reason === void 0 ? " without a reported reason" : `: ${reason}`}.`;
 }
-function unwrapRequest(text, requireQuery) {
-  const queries = [...text.matchAll(/<user_query>([\s\S]*?)<\/user_query>/giu)].map((match) => (match[1] ?? "").trim()).filter((part) => part.length > 0);
+function unwrapRequest(text2, requireQuery) {
+  const queries = [...text2.matchAll(/<user_query>([\s\S]*?)<\/user_query>/giu)].map((match) => (match[1] ?? "").trim()).filter((part) => part.length > 0);
   if (queries.length > 0) return queries.join("\n\n");
   if (requireQuery) return "";
-  return text.replace(/<timestamp>[\s\S]*?<\/timestamp>/giu, "").replace(/<user_info>[\s\S]*?<\/user_info>/giu, "").trim();
+  return text2.replace(/<timestamp>[\s\S]*?<\/timestamp>/giu, "").replace(/<user_info>[\s\S]*?<\/user_info>/giu, "").trim();
 }
 function entryText(message) {
   if (typeof message !== "object" || message === null) return "";
@@ -226,8 +330,8 @@ function entryText(message) {
   if (!Array.isArray(content)) return "";
   return content.map((part) => typeof part === "object" && part !== null && typeof part.text === "string" ? part.text : "").join("");
 }
-function parseCursorTranscript(text) {
-  const lines = text.split("\n").flatMap((line) => {
+function parseCursorTranscript(text2) {
+  const lines = text2.split("\n").flatMap((line) => {
     const trimmed = line.trim();
     if (trimmed.length === 0) return [];
     try {
@@ -319,8 +423,8 @@ function requestText(events) {
     const content = typed.message?.content;
     if (typeof content === "string") return { text: content, ...at === void 0 ? {} : { atMs: at } };
     if (!Array.isArray(content)) continue;
-    const text = content.map((part) => typeof part === "object" && part !== null && typeof part.text === "string" ? part.text : "").join("");
-    if (text.length > 0) return { text, ...at === void 0 ? {} : { atMs: at } };
+    const text2 = content.map((part) => typeof part === "object" && part !== null && typeof part.text === "string" ? part.text : "").join("");
+    if (text2.length > 0) return { text: text2, ...at === void 0 ? {} : { atMs: at } };
   }
   return { text: "" };
 }
@@ -430,10 +534,10 @@ async function readTurnTrace(store, agentId, runId) {
     if (typeof message !== "object" || message === null) continue;
     const typed = message;
     if (typed.type !== "thinking" || typeof typed.text !== "string") continue;
-    const text = typed.text.trim();
-    if (text.length === 0) continue;
+    const text2 = typed.text.trim();
+    if (text2.length === 0) continue;
     const at = eventMs(event);
-    entries.push({ text, ...at === void 0 ? {} : { atMs: at } });
+    entries.push({ text: text2, ...at === void 0 ? {} : { atMs: at } });
   }
   return entries;
 }
@@ -603,7 +707,7 @@ var CursorSession = class {
   // `options` carries what the SDK's own send takes beyond the text: images, which is how an
   // attachment reaches the agent, and a model, which `send({ model })` applies to THIS turn and
   // the agent keeps afterwards.
-  async send(uuid, text, options = {}) {
+  async send(uuid, text2, options = {}) {
     if (this.closed) throw new AppError("SESSION_DETACHED", `cursor session is closed: ${this.options.sessionId}`);
     if (this.accepted.has(uuid)) return false;
     const agent = this.agent;
@@ -611,7 +715,7 @@ var CursorSession = class {
     if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
     this.accepted.add(uuid);
     const images = options.images ?? [];
-    const message = images.length > 0 ? { text, images } : text;
+    const message = images.length > 0 ? { text: text2, images } : text2;
     const run = options.model === void 0 ? await agent.send(message) : await agent.send(message, { model: options.model });
     this.run = run;
     this.activeUuid = uuid;
@@ -630,7 +734,7 @@ var CursorSession = class {
   // "`run` is the run that follow-up starts, absent when the server does not name it"
   // (`@cursor/sdk/dist/esm/run.d.ts:9-28`). Carrying it up is what lets a caller attribute the
   // owner's text to the turn that will actually contain it instead of to the one in flight.
-  async steer(text) {
+  async steer(text2) {
     const run = this.run;
     if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
     if (typeof run.steer !== "function") {
@@ -639,7 +743,7 @@ var CursorSession = class {
         `this cursor run cannot be steered: ${this.options.sessionId}`
       );
     }
-    const outcome = await run.steer(text);
+    const outcome = await run.steer(text2);
     if (outcome === "complete_delivered") return { outcome: "delivered" };
     if (outcome === "revert_to_followup") return { outcome: "resend" };
     if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") {
@@ -743,9 +847,9 @@ var CursorSession = class {
       return;
     }
     if (event.type === "thinking") {
-      const text = typeof event.text === "string" ? event.text.trim() : "";
-      if (text.length === 0) return;
-      this.emit({ type: "content/thinking", sessionId: this.options.sessionId, at: this.now, text });
+      const text2 = typeof event.text === "string" ? event.text.trim() : "";
+      if (text2.length === 0) return;
+      this.emit({ type: "content/thinking", sessionId: this.options.sessionId, at: this.now, text: text2 });
       return;
     }
     if (event.type === "assistant" && event.message) {
@@ -785,8 +889,8 @@ var CursorSession = class {
   // `args.description`, which the real frames carry: "Analyze Megatron parallelism and layout
   // diffs". The message shape is kept because the SDK declares it and this host pins no version.
   trackTask(event) {
-    const text = typeof event.text === "string" ? event.text : "";
-    this.setTask(text || "task", text, typeof event.status === "string" ? event.status : "running");
+    const text2 = typeof event.text === "string" ? event.text : "";
+    this.setTask(text2 || "task", text2, typeof event.status === "string" ? event.status : "running");
   }
   trackTaskCall(event) {
     const callId = typeof event.call_id === "string" ? event.call_id : void 0;
@@ -961,6 +1065,24 @@ var LocalCursorHost = class _LocalCursorHost {
     const store = await open(cwd);
     try {
       return await readTurnTrace(store, agentId, runId);
+    } finally {
+      await store.dispose?.().catch(() => void 0);
+    }
+  }
+  // The agent's goal, from its latest checkpoint. Cursor publishes no goal events and no goal
+  // API; the conversation state it checkpoints is the one place a goal is written down.
+  async goal(agentId, cwd) {
+    const open = this.options.openStore;
+    if (!open) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
+    }
+    const store = await open(cwd);
+    try {
+      const { agents, checkpoints } = store;
+      if (!agents || !checkpoints) {
+        throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor store exposes no checkpoints, so a goal cannot be read");
+      }
+      return await readAgentGoal({ agents, checkpoints }, agentId);
     } finally {
       await store.dispose?.().catch(() => void 0);
     }
@@ -1168,16 +1290,16 @@ var LocalCursorHost = class _LocalCursorHost {
     }
     await call.call(this.sdk.Agent, agentId, ...cwd === void 0 ? [] : [{ cwd }]);
   }
-  async send(sessionId, uuid, text, options) {
+  async send(sessionId, uuid, text2, options) {
     const session = this.require(sessionId);
     const model = await this.selection(options?.model, options?.effort, session.model, options?.contextLen);
-    return await session.send(uuid, text, {
+    return await session.send(uuid, text2, {
       ...options?.images ? { images: options.images } : {},
       ...model === void 0 ? {} : { model }
     });
   }
-  async steer(sessionId, text) {
-    return await this.require(sessionId).steer(text);
+  async steer(sessionId, text2) {
+    return await this.require(sessionId).steer(text2);
   }
   async interrupt(sessionId) {
     await this.require(sessionId).interrupt();
@@ -1386,6 +1508,8 @@ async function invoke(host, method, params) {
       return await host.history(params[0], params[1]);
     case "trace":
       return await host.trace(params[0], params[1], params[2]);
+    case "goal":
+      return await host.goal(params[0], params[1]);
     case "models":
       return await host.models();
     case "agents":

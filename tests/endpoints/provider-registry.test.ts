@@ -47,8 +47,8 @@ test("the built-in providers answer every capability question", () => {
   });
   assert.deepEqual(CURSOR_PROVIDER.capabilities, {
     historySource: "plugin",
-    // Cursor has no goal surface on any transport; underneath, goals are tools the MODEL calls.
-    supportsGoals: false,
+    // Readable, from the checkpointed conversation state; set and clear have no client call.
+    supportsGoals: true,
     settingsPersistNatively: false,
     // True: `send({ model })` applies a model to the next turn and the agent keeps it.
     settingsSettablePerSession: true,
@@ -64,7 +64,8 @@ test("the built-in providers answer every capability question", () => {
     resumeNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,
-    goalNeedsRestartResume: false,
+    // The SDK continues a goal inside the host process, which dies with QiYan.
+    goalNeedsRestartResume: true,
   });
   assert.deepEqual(BUILT_IN_PROVIDERS.map((provider) => provider.id), ["codex", "claude", "cursor"]);
 });

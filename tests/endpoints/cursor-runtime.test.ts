@@ -24,6 +24,7 @@ class FakePlugin implements CursorPluginClient {
   onHistory: (() => void) | undefined;
   agentPage: { items: unknown[]; nextCursor?: string } = { items: [] };
   traceEntries: Array<{ atMs?: number; text: string }> | undefined;
+  goalAnswer: unknown;
   private agents = 0;
 
   constructor(private readonly emit: (event: CursorSessionEvent) => void) {}
@@ -45,6 +46,7 @@ class FakePlugin implements CursorPluginClient {
         return undefined as T;
       }
       case "trace": return (this.traceEntries ?? []) as unknown as T;
+      case "goal": return this.goalAnswer as unknown as T;
       case "history": {
         this.onHistory?.();
         if (this.historyError) throw this.historyError;
@@ -324,6 +326,30 @@ test("a turn's reasoning is fetched by the id the store actually files it under"
     [[threadId, "run-7"]]);
 });
 
+// The goal is the host's reading of the agent's own checkpoint, asked for under the agent id the
+// thread IS, from the cwd the thread was opened in.
+test("a goal is read from the host for exactly this agent", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+
+  plugin.goalAnswer = { goal: { objective: "ship it", status: "active", goalId: "g", continuationCount: 2 }, known: true };
+  assert.deepEqual(await endpoint.request("thread/goal/get", { threadId }), { goal: { objective: "ship it", status: "active" }, known: true });
+  assert.deepEqual(plugin.calls.filter((call) => call.method === "goal").map((call) => call.params), [[threadId, "/w"]]);
+
+  plugin.goalAnswer = { goal: null, known: true };
+  assert.deepEqual(await endpoint.request("thread/goal/get", { threadId }), { goal: null, known: true });
+
+  // An answer that is not a reading is a failure with a reason, never "no goal".
+  plugin.goalAnswer = undefined;
+  await assert.rejects(() => endpoint.request("thread/goal/get", { threadId }), (error: AppError) => {
+    assert.equal(error.code, "OPERATION_FAILED");
+    return true;
+  });
+  plugin.goalAnswer = { goal: { objective: 7 }, known: true };
+  await assert.rejects(() => endpoint.request("thread/goal/get", { threadId }), /malformed goal/u);
+});
+
 // A turn this process never ran carries the STORE's id already -- that is what the history read
 // served when there was nothing to re-key it to -- so it is used as-is.
 test("a turn this process never ran is asked for under the id it was served with", async () => {
@@ -535,7 +561,7 @@ test("the capabilities this provider lacks are refused by name", async () => {
   // `thread/archive` used to be here. It is implemented now, so listing it would assert the
   // opposite of the truth; what still refuses are the capabilities Cursor genuinely lacks a
   // client entry point for.
-  for (const method of ["thread/goal/get", "thread/goal/set", "thread/tasks/stop", "thread/name/set"]) {
+  for (const method of ["thread/goal/set", "thread/goal/clear", "thread/tasks/stop", "thread/name/set"]) {
     await assert.rejects(() => endpoint.request(method, { threadId: "agent-1" }), (error: AppError) => {
       assert.equal(error.code, "UNSUPPORTED_CAPABILITY");
       assert.match(error.message, new RegExp(method.replace("/", "\\/"), "u"));

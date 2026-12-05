@@ -1,4 +1,5 @@
 import { AppError } from "../core/errors.ts";
+import { readAgentGoal, type CursorGoal } from "./goal.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorModelSelection, CursorSdk } from "./sdk.ts";
 import {
@@ -299,6 +300,25 @@ export class LocalCursorHost {
     const store = await open(cwd);
     try {
       return await readTurnTrace(store, agentId, runId);
+    } finally {
+      await store.dispose?.().catch(() => undefined);
+    }
+  }
+
+  // The agent's goal, from its latest checkpoint. Cursor publishes no goal events and no goal
+  // API; the conversation state it checkpoints is the one place a goal is written down.
+  async goal(agentId: string, cwd: string): Promise<{ goal: CursorGoal | null; known: true }> {
+    const open = this.options.openStore;
+    if (!open) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor host was built without a history store");
+    }
+    const store = await open(cwd);
+    try {
+      const { agents, checkpoints } = store;
+      if (!agents || !checkpoints) {
+        throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor store exposes no checkpoints, so a goal cannot be read");
+      }
+      return await readAgentGoal({ agents, checkpoints }, agentId);
     } finally {
       await store.dispose?.().catch(() => undefined);
     }

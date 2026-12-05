@@ -932,9 +932,8 @@ export class SessionService {
   getGoal(nickname: string, lease?: EndpointWorkLease): Promise<unknown> {
     const session = this.required(nickname);
     // `known: false` rather than a null goal. For a provider with no goal surface QiYan does not
-    // know that there is no goal -- a Cursor session can carry one its own model set through a
-    // tool, which no client can read. Reporting "no goal" would be inventing an answer; this
-    // says there is none to be had, which the status path already understands.
+    // know that there is no goal, and reporting "no goal" would be inventing an answer; this says
+    // there is none to be had, which the status path already understands.
     if (!this.supportsGoals(session.endpoint)) return Promise.resolve({ goal: null, known: false });
     return this.pool.request(session.endpoint, "thread/goal/get", { threadId: session.thread_id }, undefined, lease);
   }

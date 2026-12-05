@@ -128,11 +128,12 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // `runEvents`) rather than holding a conversation in memory -- so a worker's past survives
     // QiYan restarting.
     historySource: "plugin",
-    // Goals are created and cleared by TOOLS THE MODEL CALLS, with no client entry point on any
-    // transport (SDK, ACP, or the Cloud Agents REST API). QiYan can neither read nor set one, so
-    // it must not ask -- and must not report "no goal", which would be a claim it cannot make:
-    // a Cursor session may well carry a goal the model set and QiYan cannot see.
-    supportsGoals: false,
+    // Goals are created and updated by tools THE MODEL calls (`CreateGoal`, `UpdateGoal`) when a
+    // prompt explicitly asks for one; there is no client call to set or clear one. They ARE
+    // readable: the SDK hides both tool calls from its event stream, but the goal is written into
+    // the agent's checkpointed conversation state, which the cursor host decodes. So a goal read
+    // answers with what is there, and set/clear refuse by name.
+    supportsGoals: true,
     // Nothing on the far side remembers a setting QiYan asked for and has not yet applied; the
     // runtime applies it on the next send or reports that it could not.
     settingsPersistNatively: false,
@@ -171,10 +172,13 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // answerable. Recovery therefore still refuses rather than reading an unfiltered list as
     // proof that its thread is or is not among them.
     threadsDiscoverableBySource: false,
-    // Moot: `supportsGoals` is false, so no goal of Cursor's ever needs resuming. The goal
-    // machinery exists inside Cursor — `CreateGoalToolCall` / `UpdateGoalToolCall` are tools the
-    // MODEL calls — but no client, over any transport QiYan uses, can set, read or clear one.
-    goalNeedsRestartResume: false,
+    // A local run owns its own turn loop, so an ACTIVE goal is continued by the SDK inside the
+    // cursor host process -- at the end of each lap it sends the backend a continuation action
+    // (wired whenever the host has an API key, which it always does). That process dies with
+    // QiYan, and the run it was driving is closed as orphaned, so after a restart the goal is
+    // still ACTIVE with nothing pursuing it: the same position as a Claude goal, and the same
+    // remedy -- one message starts a lap, and the SDK continues from there.
+    goalNeedsRestartResume: true,
   },
 };
 
