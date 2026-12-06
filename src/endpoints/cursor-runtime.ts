@@ -1046,21 +1046,27 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       this.emitter.emit("notification", "item/completed", { threadId, turnId, item });
       return;
     }
+    // The store files a run the moment it starts, so a history read DURING the turn returns it --
+    // and returned it under the store's run id, because the tie to QiYan's turn id was only made
+    // at completion. The panel then kept that read's half-written answer as a row of its own,
+    // above the finished one that arrived later under the live id. Measured on a real worker: a
+    // 23-second turn with no tool calls, its answer shown once cut off at "### 1. Why MoE
+    // weight `w_gs` is" and once in full. Tied here instead, so both views share one id from
+    // the start and the panel's merge-by-id folds the partial read into the live message.
+    if (event.type === "turn/accepted" && event.runId) {
+      const state = this.threads.get(threadId);
+      if (state?.running.includes(event.uuid)) rememberRun(state, event.runId, event.uuid);
+      return;
+    }
     if (event.type === "turn/completed" && event.uuid) {
       // An unrecognised status is DROPPED, not collapsed into "interrupted". Collapsing would
       // report a turn that succeeded as one the owner's work was cut short in — the one terminal
       // they act on — from a frame we simply failed to understand.
       if (event.status !== "completed" && event.status !== "failed" && event.status !== "interrupted") return;
-      // Recorded before the settle, so the history a recovery reads straight after the terminal
-      // is already re-keyed. Bounded: a thread that ran thousands of turns in one process keeps
-      // only the recent ones, and an entry that falls off simply stops being re-keyed.
+      // Recorded again before the settle, for a turn whose accept carried no run id, so the
+      // history a recovery reads straight after the terminal is already re-keyed.
       const state = this.threads.get(threadId);
-      if (state && event.runId) {
-        state.runTurnIds.set(event.runId, event.uuid);
-        if (state.runTurnIds.size > MAX_REKEYED_TURNS) {
-          state.runTurnIds.delete(state.runTurnIds.keys().next().value!);
-        }
-      }
+      if (state && event.runId) rememberRun(state, event.runId, event.uuid);
       this.settleTurn(threadId, event.uuid, event.status);
       return;
     }
@@ -1191,6 +1197,13 @@ function finalAnswer(
 
 // Insertion-ordered, so the oldest entry is the one dropped.
 const MAX_REKEYED_TURNS = 500;
+
+// Bounded: a thread that ran thousands of turns in one process keeps only the recent ones, and
+// an entry that falls off simply stops being re-keyed.
+function rememberRun(state: { runTurnIds: Map<string, string> }, runId: string, turnId: string): void {
+  state.runTurnIds.set(runId, turnId);
+  if (state.runTurnIds.size > MAX_REKEYED_TURNS) state.runTurnIds.delete(state.runTurnIds.keys().next().value!);
+}
 
 // One stored turn under the id its live twin used, items included: the panel's row id is
 // `a:<turnId>:<itemId>` and the item ids are themselves prefixed with the turn's id, so
