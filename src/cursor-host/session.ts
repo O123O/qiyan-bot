@@ -17,11 +17,14 @@ export type CursorSessionEvent =
   | { type: "task/set"; sessionId: string; at: number; tasks: Array<{ taskId: string; description?: string; startedAt: number }> }
   | { type: "session/error"; sessionId: string; at: number; message: string }
   | { type: "session/closed"; sessionId: string; at: number }
-  | { type: "turn/accepted"; sessionId: string; at: number; uuid: string }
-  // `runId` is Cursor's own id for the run that served this turn. It is reported so the runtime
-  // can tie the turn id QiYan allocated to the id the STORE will file the same turn under --
+  // `runId` is Cursor's own id for the run that serves this turn. It is reported so the runtime
+  // can tie the turn id QiYan allocated to the id the STORE files the same turn under --
   // without it the two views of one turn are two turns, and the owner's panel shows every
-  // answer twice.
+  // answer twice. It is on the ACCEPT as well as the completion because the store files the
+  // run as soon as it starts: a history read while the turn is still running returns it, and
+  // knowing the id only at completion left that read's half-written answer under the run id,
+  // where nothing ever replaced it.
+  | { type: "turn/accepted"; sessionId: string; at: number; uuid: string; runId?: string }
   | { type: "turn/completed"; sessionId: string; at: number; uuid?: string; runId?: string; status: "completed" | "failed" | "interrupted"; result?: Record<string, unknown> }
   | { type: "content/assistant"; sessionId: string; at: number; message: Record<string, unknown> }
   // A tool the model ran. Forwarded because it is the ONLY message boundary Cursor gives:
@@ -188,7 +191,7 @@ export class CursorSession {
       : await agent.send(message, { model: options.model });
     this.run = run;
     this.activeUuid = uuid;
-    this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid });
+    this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...(run.id ? { runId: run.id } : {}) });
     this.settling = this.consume(run, uuid);
     return true;
   }

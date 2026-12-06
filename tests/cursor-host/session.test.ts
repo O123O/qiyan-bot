@@ -182,7 +182,9 @@ test("a send is accepted once, and a retry of the same uuid is reported as alrea
   assert.equal(await cursor.send("s1", "turn-1", "hello"), false, "no second turn is queued");
 
   assert.deepEqual(fake.agents[0]?.sent, ["hello"]);
-  assert.equal(events.some((event) => event.type === "turn/accepted" && event.uuid === "turn-1"), true);
+  // The run id rides on the accept, because the store files the run from its start and a history
+  // read mid-turn has to come back under the live turn's id.
+  assert.equal(events.some((event) => event.type === "turn/accepted" && event.uuid === "turn-1" && event.runId === "run-1"), true);
 });
 
 // Normalised to what the CALLER must do, which is what the SDK's own outcome documents.

@@ -862,6 +862,40 @@ test("a stored turn this process ran is served under the turn id its live twin u
   assert.equal(page.data[0]!.completedAt, 1796338622663);
 });
 
+// The store files the run as soon as it starts, so a panel that reads history mid-turn gets it.
+// Re-keyed only at completion, that read came back under the run id, and the panel kept its
+// half-written answer as a row of its own above the finished one -- until a page refresh.
+test("a turn still running is served under its live id, from the moment it is accepted", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "ctx:live", input: [{ text: "hi" }] });
+  plugin.emitRaw({ type: "turn/accepted", sessionId: session, at: 0, uuid: "ctx:live", runId: "run-live" });
+  plugin.say(session, "Two separate points here: 1. Why");
+
+  plugin.historyTurns = [{
+    id: "run-live", status: "inProgress",
+    items: [{ type: "agentMessage", id: "run-live:0", text: "Two separate points here: 1. Why", phase: "response" }],
+  }];
+  const page = await endpoint.request<{ data: Array<{ id: string; items: Array<{ id: string }> }> }>("thread/turns/list", { threadId });
+
+  assert.deepEqual(page.data.map((turn) => turn.id), ["ctx:live"]);
+  assert.deepEqual(page.data[0]!.items.map((item) => item.id), ["ctx:live:0"]);
+});
+
+// The accept names a turn by the id the caller allocated; one this thread is not running is not
+// a turn it can vouch for, so it is not tied to anything.
+test("an accept for a turn the thread is not running ties nothing", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  plugin.emitRaw({ type: "turn/accepted", sessionId: sessionIdOf(plugin), at: 0, uuid: "ctx:stranger", runId: "run-x" });
+  plugin.historyTurns = [{ id: "run-x", status: "inProgress", items: [] }];
+  const page = await endpoint.request<{ data: Array<{ id: string }> }>("thread/turns/list", { threadId });
+  assert.deepEqual(page.data.map((turn) => turn.id), ["run-x"]);
+});
+
 // Only this process can know the mapping. A run from an earlier one keeps the store's id, which
 // is correct rather than a shortfall: it has no live twin to collide with.
 test("a stored turn this process never ran keeps the store's own id", async () => {

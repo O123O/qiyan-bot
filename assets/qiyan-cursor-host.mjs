@@ -724,7 +724,7 @@ var CursorSession = class {
     const run = options.model === void 0 ? await agent.send(message) : await agent.send(message, { model: options.model });
     this.run = run;
     this.activeUuid = uuid;
-    this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid });
+    this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...run.id ? { runId: run.id } : {} });
     this.settling = this.consume(run, uuid);
     return true;
   }
