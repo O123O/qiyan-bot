@@ -371,7 +371,7 @@ function cursorTranscriptPath(input) {
   const slug = input.workspaceRef.replace(/[^a-zA-Z0-9]/gu, "-").replace(/-+/gu, "-").replace(/^-+|-+$/gu, "");
   return join(homedir(), ".cursor", "projects", slug, file);
 }
-function matchRequests(runs, exchanges, ownRequest) {
+function matchRequests(runs, exchanges, ownRequest, ownLater = () => []) {
   const requests = /* @__PURE__ */ new Map();
   const claimed = /* @__PURE__ */ new Set();
   for (const run of runs) {
@@ -382,13 +382,34 @@ function matchRequests(runs, exchanges, ownRequest) {
     claimed.add(index);
     requests.set(run.runId, own);
   }
+  const midTurn = /* @__PURE__ */ new Set();
+  for (const run of runs) {
+    let first;
+    let from = 0;
+    for (const text2 of ownLater(run.runId)) {
+      const own = text2.trim();
+      const index = exchanges.findIndex((exchange, at) => at >= from && !claimed.has(at) && exchange.request === own);
+      if (index === -1) continue;
+      claimed.add(index);
+      first ??= index;
+      from = index + 1;
+    }
+    if (first === void 0) continue;
+    midTurn.add(run.runId);
+    if (requests.has(run.runId)) continue;
+    const start = first - 1;
+    const prompt = exchanges[start]?.request ?? "";
+    if (start < 0 || claimed.has(start) || prompt.length === 0) continue;
+    claimed.add(start);
+    requests.set(run.runId, prompt);
+  }
   let next = 0;
   for (const run of runs) {
-    if (requests.has(run.runId)) continue;
+    if (requests.has(run.runId) || midTurn.has(run.runId)) continue;
     const target = String(run.result ?? "").trim();
     if (target.length === 0) continue;
-    const exact = findExchange(exchanges, next, (answer) => answer === target);
-    const index = exact ?? findExchange(exchanges, next, (answer) => (
+    const exact = findExchange(exchanges, next, claimed, (answer) => answer === target);
+    const index = exact ?? findExchange(exchanges, next, claimed, (answer) => (
       // The prefix arms cover a stored `result` that is a trimmed or extended copy of the
       // transcript's text; the length floor keeps a short, common reply ("Yes.") from matching
       // the wrong exchange by prefix.
@@ -400,15 +421,16 @@ function matchRequests(runs, exchanges, ownRequest) {
     requests.set(run.runId, exchanges[index]?.request ?? "");
   }
   const abandoned = exchanges.map((exchange, index) => ({ exchange, index })).filter(({ exchange, index }) => exchange.answer.length === 0 && exchange.request.length > 0 && !claimed.has(index));
-  const unanswered = runs.filter((run) => !requests.has(run.runId) && String(run.result ?? "").trim().length === 0);
+  const unanswered = runs.filter((run) => !requests.has(run.runId) && !midTurn.has(run.runId) && String(run.result ?? "").trim().length === 0);
   const settled = unanswered.every((run) => turnStatus(run.status) !== "inProgress");
   if (settled && unanswered.length === 1 && abandoned.length === 1) {
     requests.set(unanswered[0].runId, abandoned[0].exchange.request);
   }
   return requests;
 }
-function findExchange(exchanges, from, matches) {
+function findExchange(exchanges, from, claimed, matches) {
   for (let index = from; index < exchanges.length; index += 1) {
+    if (claimed.has(index)) continue;
     if (matches(exchanges[index]?.answer ?? "")) return index;
   }
   return void 0;
@@ -416,21 +438,34 @@ function findExchange(exchanges, from, matches) {
 function eventMs(event) {
   return typeof event.createdAt === "number" ? epochMs(event.createdAt) : void 0;
 }
-function requestTexts(events) {
-  const requests = [];
+var WORK_EVENTS = /* @__PURE__ */ new Set(["assistant", "thinking", "tool_call", "summary"]);
+var GOAL_NOTIFICATION = /^\s*<system_notification\s+source="goal"/u;
+function ownMessages(events) {
+  let request;
+  const later = [];
+  let worked = false;
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null) continue;
     const message = payload.message;
     if (typeof message !== "object" || message === null) continue;
     const typed = message;
+    if (typeof typed.type === "string" && WORK_EVENTS.has(typed.type)) {
+      worked = true;
+      continue;
+    }
     if (typed.type !== "user") continue;
     const at = eventMs(event);
     const content = typed.message?.content;
     const text2 = typeof content === "string" ? content : Array.isArray(content) ? content.map((part) => typeof part === "object" && part !== null && typeof part.text === "string" ? part.text : "").join("") : "";
-    if (text2.length > 0) requests.push({ text: text2, ...at === void 0 ? {} : { atMs: at } });
+    const entry = { text: text2, ...at === void 0 ? {} : { atMs: at } };
+    if (!worked && request === void 0) {
+      request = entry;
+      continue;
+    }
+    if (text2.length > 0 && !GOAL_NOTIFICATION.test(text2)) later.push(entry);
   }
-  return requests;
+  return { request: request ?? { text: "" }, later };
 }
 function answerTexts(result, events) {
   const texts = [];
@@ -560,10 +595,10 @@ async function readAgentHistory(store, agentId, options = {}) {
   for (const run of ordered) {
     const events = await listRunEvents(store, run.runId);
     const outcome = summaryOutcome(events);
-    const [first, ...later] = outcome.summarized ? [] : requestTexts(events);
+    const own = outcome.summarized ? { request: { text: "" }, later: [] } : ownMessages(events);
     read.set(run.runId, {
-      request: first ?? { text: "" },
-      later,
+      request: own.request,
+      later: own.later,
       answers: outcome.summarized ? [] : answerTexts(run.result, events),
       ...outcome
     });
@@ -571,7 +606,8 @@ async function readAgentHistory(store, agentId, options = {}) {
   const requests = matchRequests(
     ordered.filter((run) => !read.get(run.runId)?.summarized),
     options.transcript ?? [],
-    (runId) => read.get(runId)?.request.text ?? ""
+    (runId) => read.get(runId)?.request.text ?? "",
+    (runId) => (read.get(runId)?.later ?? []).map((message) => message.text)
   );
   for (const run of ordered) {
     const own = read.get(run.runId);
@@ -629,8 +665,11 @@ async function readAgentHistory(store, agentId, options = {}) {
       });
     };
     const placeLaterBefore = (answerAt) => {
-      while (later.length > 0 && answerAt !== void 0 && later[0].atMs !== void 0 && later[0].atMs <= answerAt) {
-        pushLater(later.shift());
+      if (answerAt === void 0) return;
+      for (let at = 0; at < later.length; ) {
+        const sentAt = later[at].atMs;
+        if (sentAt !== void 0 && sentAt <= answerAt) pushLater(later.splice(at, 1)[0]);
+        else at += 1;
       }
     };
     answers.forEach((answer, index) => {

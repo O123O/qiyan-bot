@@ -236,7 +236,8 @@ test("every message the owner sent into a running turn is read, in the place it 
         user("any progress now?", 4000),
         say("Here is where everything stands.", 5000),
         sdkMessage({ type: "tool_call", call_id: "call-2", name: "shell", status: "running" }, 6000),
-        user("continue toward the goal", 7000),
+        user("<system_notification source=\"goal\">\nContinue working toward the active thread goal.", 7000),
+        user("and print the numbers", 8000),
       ],
     },
   ), "agent-1");
@@ -248,13 +249,101 @@ test("every message the owner sent into a running turn is read, in the place it 
     // The answer ids are unchanged by the message between them: the live stream numbers them
     // the same way, so a reload must not renumber what is already on screen.
     ["agentMessage", "run-1:1", "Here is where everything stands.", 5000],
-    ["userMessage", "run-1:request:2", "continue toward the goal", 7000],
+    // The goal's own "continue" notification is not something the owner said, and is left out.
+    ["userMessage", "run-1:request:2", "and print the numbers", 8000],
   ]);
   assert.deepEqual(history[0]!.items.filter((item) => item.type === "userMessage").map((item) => item.content), [
     [{ type: "text", text: "continue toward the goal" }],
     [{ type: "text", text: "any progress now?" }],
-    [{ type: "text", text: "continue toward the goal" }],
+    [{ type: "text", text: "and print the numbers" }],
   ]);
+});
+
+const exchange = (role: "user" | "assistant", text: string) =>
+  JSON.stringify({ role, message: { content: [{ type: "text", text: role === "user" ? `<user_query>${text}</user_query>` : text }] } });
+
+// Measured on real workers: in every run holding more than one `user` event, the prompt that
+// started the run was not stored at all, and the first `user` event came after work had begun.
+// The transcript has the prompt, just before the first message sent mid-turn.
+test("a run whose stream starts with work takes its prompt from the transcript, before its first steer", async () => {
+  const transcript = parseCursorTranscript([
+    exchange("user", "earlier question"), exchange("assistant", "earlier answer"),
+    exchange("user", "start the training"), exchange("assistant", "On it."),
+    exchange("user", "optimize it with any method"),
+    exchange("user", "I will let you lead"), exchange("assistant", "Done: both arms launched."),
+  ].join("\n"));
+  const history = await readAgentHistory(store(
+    [
+      { runId: "run-0", turnNumber: 1, status: "finished", result: "earlier answer" },
+      { runId: "run-1", turnNumber: 2, status: "finished", result: "Done: both arms launched." },
+    ],
+    {
+      "run-1": [
+        sdkMessage({ type: "status", status: "RUNNING" }, 1000),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "On it." }] } }, 2000),
+        sdkMessage({ type: "tool_call", call_id: "c1", name: "shell", status: "running" }, 2500),
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "optimize it with any method" }] } }, 3000),
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "I will let you lead" }] } }, 4000),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Done: both arms launched." }] } }, 5000),
+      ],
+    },
+  ), "agent-1", { transcript });
+
+  assert.deepEqual(history[1]!.items.map((item) => [item.id, item.text]), [
+    // Not the steer, which is what the run's answer would have paired it with: the reply
+    // follows the LAST mid-turn message in the transcript.
+    ["run-1:request", "start the training"],
+    ["run-1:0", "On it."],
+    ["run-1:request:1", "optimize it with any method"],
+    ["run-1:request:2", "I will let you lead"],
+    ["run-1:1", "Done: both arms launched."],
+  ]);
+  assert.deepEqual(history[0]!.items.map((item) => item.text), ["earlier question", "earlier answer"]);
+});
+
+// A mid-turn message often has no answer of its own in the transcript, which is the shape the
+// positional pass hands to an unanswered run. Claimed by the run that shows it, it cannot be.
+test("a message sent mid-turn is not also handed to an unanswered run as its prompt", async () => {
+  const transcript = parseCursorTranscript([
+    exchange("user", "start"), exchange("assistant", "Working."),
+    exchange("user", "a steer with no reply of its own"),
+    exchange("user", "and another"), exchange("assistant", "All done."),
+  ].join("\n"));
+  const history = await readAgentHistory(store(
+    [
+      { runId: "run-1", turnNumber: 1, status: "finished", result: "All done." },
+      { runId: "run-2", turnNumber: 2, status: "cancelled", result: null },
+    ],
+    {
+      "run-1": [
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Working." }] } }, 1000),
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "a steer with no reply of its own" }] } }, 2000),
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "and another" }] } }, 3000),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "All done." }] } }, 4000),
+      ],
+    },
+  ), "agent-1", { transcript });
+
+  assert.deepEqual(history[1]!.items.filter((item) => item.type === "userMessage"), []);
+  assert.deepEqual(history[0]!.items.filter((item) => item.type === "userMessage").map((item) => item.text),
+    ["start", "a steer with no reply of its own", "and another"]);
+});
+
+test("a message with no moment does not hold back the placement of the ones after it", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "running" }],
+    {
+      "run-1": [
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "go" }] } }, 1000),
+        sdkMessage({ type: "tool_call", call_id: "c1", name: "shell", status: "running" }, 1500),
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "untimed" }] } }),
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "timed" }] } }, 2000),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "reply" }] } }, 3000),
+      ],
+    },
+  ), "agent-1");
+
+  assert.deepEqual(history[0]!.items.map((item) => item.text), ["go", "timed", "reply", "untimed"]);
 });
 
 // A request taken from Cursor's transcript rather than the run's own stream has no moment of
