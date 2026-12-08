@@ -18,11 +18,11 @@ function store(stateRoot: string): Record<string, unknown> {
   };
 }
 
-async function workspace(): Promise<{ root: string; transcript: string; host: LocalCursorHost }> {
+async function workspace(reports: string[] = []): Promise<{ root: string; transcript: string; host: LocalCursorHost }> {
   const root = await mkdtemp(join(tmpdir(), "cursor-history-"));
   const stateRoot = join(root, "sdk-agent-store", "hash");
   const transcript = join(root, "agent-transcripts", AGENT, `${AGENT}.jsonl`);
-  const host = new LocalCursorHost({} as CursorSdk, { apiKey: "key", openStore: async () => store(stateRoot) as never });
+  const host = new LocalCursorHost({} as CursorSdk, { apiKey: "key", openStore: async () => store(stateRoot) as never, report: (line) => reports.push(line) });
   return { root, transcript, host };
 }
 
@@ -45,12 +45,16 @@ test("the owner's prompt is read from the transcript beside the store", async ()
 
 // No transcript at all is a real state -- pruned, or never written -- and the replies are still
 // worth serving.
-test("a transcript that does not exist yields the replies without prompts", async () => {
-  const { root, host } = await workspace();
+test("a transcript that does not exist yields the replies without prompts, said once", async () => {
+  const reports: string[] = [];
+  const { root, host } = await workspace(reports);
   try {
     const turns = await host.history(AGENT, "/w");
     assert.equal(turns.length, 1);
     assert.deepEqual(prompts(turns), []);
+    await host.history(AGENT, "/w");
+    assert.equal(reports.length, 1, "a missing transcript is reported once, not on every read");
+    assert.match(reports[0]!, /no transcript for agent-1 at .*agent-transcripts/u);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

@@ -943,6 +943,9 @@ var LocalCursorHost = class _LocalCursorHost {
   sessions = /* @__PURE__ */ new Map();
   unsubscribes = /* @__PURE__ */ new Map();
   listeners = /* @__PURE__ */ new Set();
+  // Transcript paths already reported missing, so a worker without one is said once per process
+  // rather than on every history read -- which, uncached, is every page the panel asks for.
+  missingTranscripts = /* @__PURE__ */ new Set();
   models_;
   // When this process began, used to date a reservation against. Set in the constructor rather
   // than as a field initialiser, which would read `options` before it is assigned.
@@ -1123,7 +1126,10 @@ var LocalCursorHost = class _LocalCursorHost {
       text2 = await readFile(path, "utf8");
     } catch (error) {
       if (error.code === "ENOENT") {
-        this.options.report?.(`no transcript for ${agentId} at ${path}; serving its history without the owner's messages`);
+        if (!this.missingTranscripts.has(path)) {
+          this.missingTranscripts.add(path);
+          this.options.report?.(`no transcript for ${agentId} at ${path}; serving its history without the owner's messages`);
+        }
         return [];
       }
       throw new AppError("OPERATION_FAILED", `cursor transcript is unreadable for ${agentId}`, {

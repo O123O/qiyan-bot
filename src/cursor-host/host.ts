@@ -149,6 +149,9 @@ export class LocalCursorHost {
   private readonly sessions = new Map<string, CursorSession>();
   private readonly unsubscribes = new Map<string, () => void>();
   private readonly listeners = new Set<(event: CursorSessionEvent) => void>();
+  // Transcript paths already reported missing, so a worker without one is said once per process
+  // rather than on every history read -- which, uncached, is every page the panel asks for.
+  private readonly missingTranscripts = new Set<string>();
   private models_: CursorCatalogueEntry[] | undefined;
   // When this process began, used to date a reservation against. Set in the constructor rather
   // than as a field initialiser, which would read `options` before it is assigned.
@@ -361,7 +364,10 @@ export class LocalCursorHost {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         // Said, with the path, because "no transcript" and "looked in the wrong place" read the
         // same from outside -- and the owner's messages are missing from the panel either way.
-        this.options.report?.(`no transcript for ${agentId} at ${path}; serving its history without the owner's messages`);
+        if (!this.missingTranscripts.has(path)) {
+          this.missingTranscripts.add(path);
+          this.options.report?.(`no transcript for ${agentId} at ${path}; serving its history without the owner's messages`);
+        }
         return [];
       }
       throw new AppError("OPERATION_FAILED", `cursor transcript is unreadable for ${agentId}`, {
