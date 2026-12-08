@@ -1468,6 +1468,52 @@ test("a goal command on an idle worker is followed by one look of its own", asyn
 // The owner's messages come from a separate transcript file, and a read of it that succeeds with
 // too little gives finished replies and no prompts at all. Cached, that served a panel missing
 // the owner's half of the conversation for the rest of an hour-long turn.
+// The generation moves only when a turn starts or settles. A goal turn runs for hours while its
+// replies, and the owner's messages sent into it, land in the store -- and the cache served the
+// read from the turn's first minutes all day: each page refresh lost everything said since.
+test("while a turn runs, a refresh reads the store again instead of serving the turn's first read", async () => {
+  let clock = 1_000_000;
+  const { endpoint, plugin } = await runtime({ now: () => clock });
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const reads = () => plugin.calls.filter((call) => call.method === "history").length;
+  const ask = { type: "userMessage", id: "run-1:request", text: "go", phase: "request", content: [{ type: "text", text: "go" }] };
+  plugin.historyTurns = [{ id: "run-1", status: "inProgress", items: [ask] }];
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "t1", input: [{ text: "go" }] });
+
+  // One panel load walks its pages from one read.
+  await endpoint.request("thread/turns/list", { threadId, limit: 1 });
+  clock += 1_000;
+  await endpoint.request("thread/turns/list", { threadId, limit: 1 });
+  assert.equal(reads(), 1);
+
+  // An hour on, the worker has replied -- and the refresh shows it.
+  plugin.historyTurns = [{ id: "run-1", status: "inProgress", items: [
+    ask, { type: "agentMessage", id: "run-1:0", text: "an hour of work", phase: "final_answer" },
+  ] }];
+  clock += 3_600_000;
+  const page = await endpoint.request<{ data: Array<{ items: Array<{ text: string }> }> }>("thread/turns/list", { threadId });
+  assert.equal(reads(), 2);
+  assert.ok(page.data[0]!.items.some((item) => item.text === "an hour of work"));
+});
+
+// With nothing running nothing new can land, so the read stands until a turn starts.
+test("an idle worker's history is still read once until a turn starts", async () => {
+  let clock = 1_000_000;
+  const { endpoint, plugin } = await runtime({ now: () => clock });
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const reads = () => plugin.calls.filter((call) => call.method === "history").length;
+  plugin.historyTurns = [{ id: "run-1", status: "completed", items: [
+    { type: "userMessage", id: "run-1:request", text: "hi", phase: "request", content: [{ type: "text", text: "hi" }] },
+    { type: "agentMessage", id: "run-1:0", text: "hello", phase: "final_answer" },
+  ] }];
+  await endpoint.request("thread/turns/list", { threadId });
+  clock += 3_600_000;
+  await endpoint.request("thread/turns/list", { threadId });
+  assert.equal(reads(), 1);
+});
+
 test("a history with replies but no owner message is read again, not cached", async () => {
   const { endpoint, plugin } = await runtime();
   const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });

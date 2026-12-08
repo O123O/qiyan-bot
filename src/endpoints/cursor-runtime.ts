@@ -96,7 +96,9 @@ interface ThreadState {
   // `node:sqlite` is synchronous on the main thread and this project has already had the web UI
   // stalled by lock latency on NFS-backed storage, so a hundred-turn worker opening its
   // transcript is a shape worth not repeating.
-  historyCache?: { generation: number; turns: HistoryTurn[] };
+  // `at` is when the read was made: while a turn runs, the cache is good for moments, not for
+  // the generation -- see `RUNNING_HISTORY_REUSE_MS`.
+  historyCache?: { generation: number; at: number; turns: HistoryTurn[] };
   // What this process last told the panel about the goal: `undefined` until the first read, then
   // the goal's identity-and-status key, or null for none. See `watchGoal`.
   goalSeen?: string | null | undefined;
@@ -177,6 +179,10 @@ function goalPrompt(command: "set" | "resume" | "continue" | "clear", objective?
   return "/goal clear\n\nThis is a goal command. Use your goal tool to mark your current goal complete now, "
     + "then stop working on it. Do not start any other work.";
 }
+
+// How long a history read is reused while a turn is running: long enough for one panel load to
+// walk its pages from one read, short enough that a refresh shows what was said since.
+const RUNNING_HISTORY_REUSE_MS = 5_000;
 
 const GOAL_COMMAND_WORDS = new Set(["clear", "resume", "pause", "cancel", "stop", "reset"]);
 
@@ -587,7 +593,16 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // poll that stale page and report the compaction as not yet visible. On this project's
     // NFS-backed sqlite that RPC window is exactly the latency it has been bitten by before.
     const generation = state.generation;
-    const history = cached !== undefined && cached.generation === generation
+    const now = (this.options.now ?? Date.now)();
+    // The generation moves when a turn starts or settles, never DURING one -- and the store does:
+    // every reply, and every message the owner sends into the running turn, lands in it while
+    // the generation stands still. A goal turn runs for hours, so the cache served one read from
+    // the morning for the whole day, and each page refresh lost everything said since. While a
+    // turn runs, a read is reused only for the moments a single panel load takes to walk its
+    // pages, which is what the cache is for.
+    const fresh = cached !== undefined && cached.generation === generation
+      && (state.running.length === 0 || now - cached.at < RUNNING_HISTORY_REUSE_MS);
+    const history = fresh
       ? cached.turns
       : await this.pluginRequest<HistoryTurn[]>("history", [threadId, state.cwd]);
     // Not cached when it has the shape of a transcript read that came back short: finished turns
@@ -595,7 +610,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // and a read of it that succeeds with too little -- empty, truncated, a stale NFS view --
     // yields exactly this, which the cache then served for the rest of a turn. A worker whose
     // transcript genuinely holds nothing only costs a re-read; a short read is no longer kept.
-    if (state.generation === generation && !promptsMissing(history)) state.historyCache = { generation, turns: history };
+    if (!fresh && state.generation === generation && !promptsMissing(history)) state.historyCache = { generation, at: now, turns: history };
     const ordered = params.sortDirection === "desc" ? [...history].reverse() : [...history];
     const limit = typeof params.limit === "number" && params.limit > 0 ? Math.trunc(params.limit) : ordered.length;
     const offset = decodeHistoryCursor(params.cursor, ordered);
