@@ -1008,11 +1008,24 @@ export class SessionService {
     lease?: EndpointWorkLease,
     onAuthoritativeMismatch?: () => void | Promise<void>,
   ): Promise<unknown> {
+    // What the goal read BEFORE the command, for the fallback below. A status that already matched
+    // proves nothing about the command: a Cursor resume of an ACTIVE goal that nothing is running
+    // starts a turn, and if that start fails the goal still reads active -- the fallback would
+    // report a resume that did nothing as done. Only a resume can be in that position, and only
+    // where a goal command runs as a turn; a goal API (Codex) is left as it was, and so is a read
+    // that fails.
+    const before = status === "active" && this.goalCommandsAreTurns(session.endpoint)
+      ? await this.pool.request(session.endpoint, "thread/goal/get", { threadId: session.thread_id }, undefined, lease).catch(() => undefined) as any
+      : undefined;
     try { return await this.pool.request(session.endpoint, "thread/goal/set", { threadId: session.thread_id, status, ...this.goalCommandSettings(session) }, undefined, lease); }
     catch (error) {
       const current = await this.pool.request(session.endpoint, "thread/goal/get", { threadId: session.thread_id }, undefined, lease).catch(() => undefined) as any;
-      if (current?.goal?.status === status) return current;
-      if (isAuthoritativeGoalResponse(current)) {
+      if (current?.goal?.status === status && before?.goal?.status !== status) return current;
+      // The goal exactly as it was before the command is not a mismatch: the command did not land,
+      // and the goal it found -- still active, still under control -- is no reason to disarm it.
+      const unchanged = before?.goal != null && current?.goal?.status === before.goal.status
+        && current?.goal?.goalId === before.goal.goalId;
+      if (isAuthoritativeGoalResponse(current) && !unchanged) {
         await onAuthoritativeMismatch?.();
       }
       throw error;

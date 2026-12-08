@@ -508,10 +508,49 @@ test("what Cursor cannot do is refused with the reason, before anything is sent"
     await assert.rejects(() => endpoint.request("thread/goal/set", { threadId: thread.id, objective }),
       (error: AppError) => error.code === "CONFIGURATION_ERROR" && /reads as a command/u.test(error.message));
   }
-  // An active goal needs no resume.
+  assert.deepEqual(goalTexts(plugin), []);
+});
+
+// An active goal that a turn is working on needs no resume.
+test("a resume of an active goal that a turn is working on sends nothing", async () => {
+  const { endpoint, plugin } = await runtime();
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", { threadId: thread.id, clientUserMessageId: "t1", input: [{ text: "work" }] });
   plugin.goalAnswer = { goal: GOAL_A, known: true };
   assert.deepEqual(await endpoint.request("thread/goal/set", { threadId: thread.id, status: "active" }), { goal: GOAL_A });
   assert.deepEqual(goalTexts(plugin), []);
+});
+
+// What a restart leaves: the goal still `active`, and no turn for the backend to continue it in.
+test("a resume of an active goal with no turn running starts one, proven by a new continuation", async () => {
+  const { endpoint, plugin } = await runtime();
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  plugin.onGoalCommand = () => { plugin.goalAnswer = { goal: { ...GOAL_A, continuationCount: 3 }, known: true }; };
+
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, status: "active" });
+
+  assert.deepEqual(plugin.calls.filter((call) => call.method === "send").map((call) => (call.params[2] as string).split("\n")[0]), ["/goal resume"]);
+  assert.match(plugin.calls.find((call) => call.method === "send")!.params[2] as string, /still active, but no turn was working on it/u);
+  assert.deepEqual(result.goal, { ...GOAL_A, continuationCount: 3 });
+});
+
+// A turn that finishes the goal before its lap ends sends no continuation; the resume still worked.
+test("an idle active goal that the started turn completes is a resume that worked", async () => {
+  const { endpoint, plugin } = await runtime();
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  plugin.onGoalCommand = () => { plugin.goalAnswer = { goal: { ...GOAL_A, status: "complete" }, known: true }; };
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, status: "active" });
+  assert.deepEqual(result.goal, { ...GOAL_A, status: "complete" });
+});
+
+test("an idle active goal the backend has not continued yet is reported pending", async () => {
+  const { endpoint, plugin } = await runtime({ goalConfirmMs: 30 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, status: "active" });
+  assert.deepEqual(result.goal, { ...GOAL_A, status: "pending" });
 });
 
 // A turn this process never ran carries the STORE's id already -- that is what the history read
