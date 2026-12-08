@@ -158,10 +158,17 @@ interface GoalDelivery { turnId?: string; state?: ThreadState }
 
 // The prompt for one goal command. The `/goal` line is what the owner typed and recognises in the
 // transcript; the sentence after it is what makes the command model-independent -- see `goalSet`.
-function goalPrompt(command: "set" | "resume" | "clear", objective?: string): string {
+function goalPrompt(command: "set" | "resume" | "continue" | "clear", objective?: string): string {
   if (command === "set") {
     return `/goal ${objective}\n\nThis is a goal command. Use your goal tool to make the objective above your goal now, `
       + "replacing any goal you already have, then work toward it.";
+  }
+  // An ACTIVE goal with no turn to run in. Its status needs no change, so the model is not asked
+  // to touch the goal tool -- a turn is what it lacks, and the backend continues the goal inside
+  // any turn it gets (measured: one ordinary message to such a worker, and continuation resumed).
+  if (command === "continue") {
+    return "/goal resume\n\nThis is a goal command. Your goal is still active, but no turn was working on it. "
+      + "Continue working toward it now.";
   }
   if (command === "resume") {
     return "/goal resume\n\nThis is a goal command. Use your goal tool to set your paused goal active again, "
@@ -782,7 +789,17 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // Refusals before anything is sent carry a no-effect code, so the operation ends failed with
     // the reason instead of waiting on a recovery that has nothing to find.
     if (before === null) throw new AppError("CONFIGURATION_ERROR", "this cursor worker has no goal to resume");
-    if (before.status === "active") return { goal: before };
+    // Active and being worked on: nothing to do. Active and IDLE is the state a restart leaves
+    // behind -- measured: cancelling a goal's run and reopening the agent left the goal `active`
+    // with nothing running, and it stayed that way until a message gave it a turn. Answering
+    // "already active" there was a resume that did nothing.
+    if (before.status === "active") {
+      if (this.requireThread(threadId).running.length > 0) return { goal: before };
+      const delivery = await this.deliverGoalCommand(threadId, goalPrompt("continue"), params);
+      const applied = await this.confirmAfterDelivery(threadId, delivery, "resume the goal",
+        (goal) => goal?.goalId === before.goalId && goal.continuationCount > before.continuationCount);
+      return { goal: applied ?? { ...before, status: "pending" } };
+    }
     // Only a PAUSED goal was ever resumed by prompt. A complete one is finished work: whether the
     // model would reopen it or start another is unmeasured, so it is not asked.
     if (before.status === "complete") {
