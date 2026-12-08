@@ -130,6 +130,12 @@ export function createWorkerStream(deps: { bus: WebBus; resolveSession(nickname:
         const tasks = normalize(method, params);
         if (tasks) deps.bus.recordWorkerTasks(endpointId, threadId, tasks);
       }
+      // The status line, likewise: kept while its turn runs, dropped when that turn ends.
+      if (method === "thread/status/updated" || method === "turn/completed") {
+        const event = normalize(method, params);
+        if (event?.kind === "status-updated") deps.bus.recordWorkerStatus(endpointId, threadId, event);
+        if (event?.kind === "turn-completed") deps.bus.clearWorkerStatus(endpointId, threadId, event.turnId);
+      }
       if (!deps.bus.hasWorkerSubscriber(endpointId, threadId)) return;
 
       deps.bus.pruneWorkerSubscriptions(endpointId, threadId, (subscription) => {

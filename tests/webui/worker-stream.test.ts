@@ -197,3 +197,31 @@ test("task activity reaches the Web UI without a turn id", () => {
     kind: "tasks-updated", background: 2, subagents: 1, descriptions: ["npm test", "survey"],
   }]);
 });
+
+// The status line used to be sent only as it changed, so a panel switched away and back had no
+// line until the worker's next update. It is state while its turn runs: a panel that subscribes
+// mid-turn is handed the latest one, and once that turn ends nobody is told it is still going.
+test("a panel opened mid-turn is handed the current status line, and not after the turn ends", () => {
+  const bus = new WebBus();
+  const stream = createWorkerStream({ bus, resolveSession: () => ({ endpointId: "cursor-local", threadId: "t1", mappingId: "m1" }) });
+  const open = () => {
+    const socket = { readyState: 1, bufferedAmount: 0, sent: [] as string[], send(payload: string) { this.sent.push(payload); }, close() {} };
+    bus.add(socket as unknown as WebSocket);
+    bus.subscribe(socket as unknown as WebSocket, { nickname: "w", endpointId: "cursor-local", threadId: "t1", mappingId: "m1", requestId: crypto.randomUUID() });
+    const events = socket.sent.map((payload) => JSON.parse(payload).event);
+    bus.remove(socket as unknown as WebSocket);
+    return events;
+  };
+
+  // Nobody watching: the update is not delivered, but it is remembered.
+  stream.handleNotification("cursor-local", "thread/status/updated", { threadId: "t1", turnId: "turn-1", text: "Reading the trace", atMs: 5 });
+  stream.handleNotification("cursor-local", "thread/status/updated", { threadId: "t1", turnId: "turn-1", text: "Comparing scales", atMs: 9 });
+  assert.deepEqual(open(), [{ kind: "status-updated", turnId: "turn-1", text: "Comparing scales", atMs: 9 }]);
+
+  // Another turn ending says nothing about this one.
+  stream.handleNotification("cursor-local", "turn/completed", { threadId: "t1", turn: { id: "turn-0", status: "completed" } });
+  assert.equal(open().length, 1);
+
+  stream.handleNotification("cursor-local", "turn/completed", { threadId: "t1", turn: { id: "turn-1", status: "completed" } });
+  assert.deepEqual(open(), []);
+});
