@@ -217,6 +217,46 @@ test("a steered request carries the moment it was sent, not the turn's start", a
   ]);
 });
 
+// The shape measured on a real goal worker: the owner's message, sent nine hours into a goal
+// turn, was stored as a second `user` event inside that same run, and the goal's next
+// "continue" prompt a minute later as a third. Only the first was read, so on reload the
+// owner's message vanished while the worker's reply to it stayed.
+test("every message the owner sent into a running turn is read, in the place it was sent", async () => {
+  const say = (text: string, at: number) =>
+    sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } }, at);
+  const user = (text: string, at: number) =>
+    sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text }] } }, at);
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "running" }],
+    {
+      "run-1": [
+        user("continue toward the goal", 1000),
+        say("Executive summary so far.", 2000),
+        sdkMessage({ type: "tool_call", call_id: "call-1", name: "shell", status: "running" }, 3000),
+        user("any progress now?", 4000),
+        say("Here is where everything stands.", 5000),
+        sdkMessage({ type: "tool_call", call_id: "call-2", name: "shell", status: "running" }, 6000),
+        user("continue toward the goal", 7000),
+      ],
+    },
+  ), "agent-1");
+
+  assert.deepEqual(history[0]!.items.map((item) => [item.type, item.id, item.text, item.atMs]), [
+    ["userMessage", "run-1:request", "continue toward the goal", 1000],
+    ["agentMessage", "run-1:0", "Executive summary so far.", 2000],
+    ["userMessage", "run-1:request:1", "any progress now?", 4000],
+    // The answer ids are unchanged by the message between them: the live stream numbers them
+    // the same way, so a reload must not renumber what is already on screen.
+    ["agentMessage", "run-1:1", "Here is where everything stands.", 5000],
+    ["userMessage", "run-1:request:2", "continue toward the goal", 7000],
+  ]);
+  assert.deepEqual(history[0]!.items.filter((item) => item.type === "userMessage").map((item) => item.content), [
+    [{ type: "text", text: "continue toward the goal" }],
+    [{ type: "text", text: "any progress now?" }],
+    [{ type: "text", text: "continue toward the goal" }],
+  ]);
+});
+
 // A request taken from Cursor's transcript rather than the run's own stream has no moment of
 // its own, and must not be given one it did not have. It is also the request that STARTED the
 // turn, so the turn's start -- which the panel falls back to -- is the right time for it.

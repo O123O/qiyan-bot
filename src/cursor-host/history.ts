@@ -398,7 +398,15 @@ function eventMs(event: StoredEvent): number | undefined {
   return typeof event.createdAt === "number" ? epochMs(event.createdAt) : undefined;
 }
 
-function requestText(events: ReadonlyArray<StoredEvent>): { text: string; atMs?: number } {
+// Every message the owner put into this run, in the order the store recorded them.
+//
+// The FIRST is the prompt that started the run. The rest are messages sent while it was running:
+// Cursor does not always give a steer a run of its own -- measured on a real worker, a message
+// sent 9 hours into a goal turn was recorded as a second `user` event inside that same run, and
+// so was the goal's next "continue" prompt a minute later. Reading only the first made the
+// owner's message vanish from the panel on reload while the worker's reply to it stayed.
+function requestTexts(events: ReadonlyArray<StoredEvent>): Array<{ text: string; atMs?: number }> {
+  const requests: Array<{ text: string; atMs?: number }> = [];
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null) continue;
@@ -408,16 +416,18 @@ function requestText(events: ReadonlyArray<StoredEvent>): { text: string; atMs?:
     if (typed.type !== "user") continue;
     const at = eventMs(event);
     const content = typed.message?.content;
-    if (typeof content === "string") return { text: content, ...(at === undefined ? {} : { atMs: at }) };
-    if (!Array.isArray(content)) continue;
-    const text = content
-      .map((part) => (typeof part === "object" && part !== null && typeof (part as { text?: unknown }).text === "string"
-        ? (part as { text: string }).text
-        : ""))
-      .join("");
-    if (text.length > 0) return { text, ...(at === undefined ? {} : { atMs: at }) };
+    const text = typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content
+          .map((part) => (typeof part === "object" && part !== null && typeof (part as { text?: unknown }).text === "string"
+            ? (part as { text: string }).text
+            : ""))
+          .join("")
+        : "";
+    if (text.length > 0) requests.push({ text, ...(at === undefined ? {} : { atMs: at }) });
   }
-  return { text: "" };
+  return requests;
 }
 
 // What the worker said. The run's own `result` is preferred: the SDK declares it on both
@@ -721,6 +731,8 @@ export async function readAgentHistory(
   // can see them.
   const read = new Map<string, {
     request: { text: string; atMs?: number };
+    // Messages the owner sent into the run after the one that started it.
+    later: Array<{ text: string; atMs?: number }>;
     answers: Array<{ text: string; atMs?: number }>;
     summarized: boolean;
     completed: boolean;
@@ -728,8 +740,10 @@ export async function readAgentHistory(
   for (const run of ordered) {
     const events = await listRunEvents(store, run.runId);
     const outcome = summaryOutcome(events);
+    const [first, ...later] = outcome.summarized ? [] : requestTexts(events);
     read.set(run.runId, {
-      request: outcome.summarized ? { text: "" } : requestText(events),
+      request: first ?? { text: "" },
+      later,
       answers: outcome.summarized ? [] : answerTexts(run.result, events),
       ...outcome,
     });
@@ -804,7 +818,29 @@ export async function readAgentHistory(
     // turn was one joined message. Marking only the last would have turned splitting into a
     // silent loss: Slack would get "Step three: here are both files" and never the two
     // sentences before it.
+    // Each later message goes in front of the first reply that was still being written when
+    // it arrived, which is where the owner sent it. A reply's moment is its LAST event, so a
+    // reply finished before the message stays above it. Without a moment on either side the
+    // message cannot be placed, and it goes after everything rather than nowhere.
+    const later = [...(own?.later ?? [])];
+    let laterIndex = 0;
+    const pushLater = (message: { text: string; atMs?: number }): void => {
+      laterIndex += 1;
+      // Its own id, and the same shape as the first: the panel reunites the bubble it showed at
+      // send with this row by text and moment, so nothing else needs to know it is a steer.
+      items.push({
+        type: "userMessage", id: `${run.runId}:request:${laterIndex}`, text: message.text, phase: "request",
+        content: [{ type: "text", text: message.text }],
+        ...(message.atMs === undefined ? {} : { atMs: message.atMs }),
+      });
+    };
+    const placeLaterBefore = (answerAt: number | undefined): void => {
+      while (later.length > 0 && answerAt !== undefined && later[0]!.atMs !== undefined && later[0]!.atMs <= answerAt) {
+        pushLater(later.shift()!);
+      }
+    };
     answers.forEach((answer, index) => {
+      placeLaterBefore(answer.atMs);
       items.push({
         type: "agentMessage", id: `${run.runId}:${index}`, text: answer.text,
         ...(answer.atMs === undefined ? {} : { atMs: answer.atMs }),
@@ -821,6 +857,7 @@ export async function readAgentHistory(
         phase: carriesFinalAnswer(runTerminal(run.status) ?? "completed") ? "final_answer" : "response",
       });
     });
+    for (const message of later) pushLater(message);
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
     const completedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? startedAt;
     turns.push({

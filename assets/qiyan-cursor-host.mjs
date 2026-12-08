@@ -416,7 +416,8 @@ function findExchange(exchanges, from, matches) {
 function eventMs(event) {
   return typeof event.createdAt === "number" ? epochMs(event.createdAt) : void 0;
 }
-function requestText(events) {
+function requestTexts(events) {
+  const requests = [];
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null) continue;
@@ -426,12 +427,10 @@ function requestText(events) {
     if (typed.type !== "user") continue;
     const at = eventMs(event);
     const content = typed.message?.content;
-    if (typeof content === "string") return { text: content, ...at === void 0 ? {} : { atMs: at } };
-    if (!Array.isArray(content)) continue;
-    const text2 = content.map((part) => typeof part === "object" && part !== null && typeof part.text === "string" ? part.text : "").join("");
-    if (text2.length > 0) return { text: text2, ...at === void 0 ? {} : { atMs: at } };
+    const text2 = typeof content === "string" ? content : Array.isArray(content) ? content.map((part) => typeof part === "object" && part !== null && typeof part.text === "string" ? part.text : "").join("") : "";
+    if (text2.length > 0) requests.push({ text: text2, ...at === void 0 ? {} : { atMs: at } });
   }
-  return { text: "" };
+  return requests;
 }
 function answerTexts(result, events) {
   const texts = [];
@@ -561,8 +560,10 @@ async function readAgentHistory(store, agentId, options = {}) {
   for (const run of ordered) {
     const events = await listRunEvents(store, run.runId);
     const outcome = summaryOutcome(events);
+    const [first, ...later] = outcome.summarized ? [] : requestTexts(events);
     read.set(run.runId, {
-      request: outcome.summarized ? { text: "" } : requestText(events),
+      request: first ?? { text: "" },
+      later,
       answers: outcome.summarized ? [] : answerTexts(run.result, events),
       ...outcome
     });
@@ -614,7 +615,26 @@ async function readAgentHistory(store, agentId, options = {}) {
     }
     const answers = [...own?.answers ?? []];
     if (answers.length === 0 && endedBadly(run.status)) answers.push({ text: failureText(run) });
+    const later = [...own?.later ?? []];
+    let laterIndex = 0;
+    const pushLater = (message) => {
+      laterIndex += 1;
+      items.push({
+        type: "userMessage",
+        id: `${run.runId}:request:${laterIndex}`,
+        text: message.text,
+        phase: "request",
+        content: [{ type: "text", text: message.text }],
+        ...message.atMs === void 0 ? {} : { atMs: message.atMs }
+      });
+    };
+    const placeLaterBefore = (answerAt) => {
+      while (later.length > 0 && answerAt !== void 0 && later[0].atMs !== void 0 && later[0].atMs <= answerAt) {
+        pushLater(later.shift());
+      }
+    };
     answers.forEach((answer, index) => {
+      placeLaterBefore(answer.atMs);
       items.push({
         type: "agentMessage",
         id: `${run.runId}:${index}`,
@@ -633,6 +653,7 @@ async function readAgentHistory(store, agentId, options = {}) {
         phase: carriesFinalAnswer(runTerminal(run.status) ?? "completed") ? "final_answer" : "response"
       });
     });
+    for (const message of later) pushLater(message);
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
     const completedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? startedAt;
     turns.push({
