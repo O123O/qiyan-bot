@@ -535,6 +535,16 @@ test("a resume of an active goal with no turn running starts one, proven by a ne
   assert.deepEqual(result.goal, { ...GOAL_A, continuationCount: 3 });
 });
 
+// A turn that finishes the goal before its lap ends sends no continuation; the resume still worked.
+test("an idle active goal that the started turn completes is a resume that worked", async () => {
+  const { endpoint, plugin } = await runtime();
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  plugin.onGoalCommand = () => { plugin.goalAnswer = { goal: { ...GOAL_A, status: "complete" }, known: true }; };
+  const result = await endpoint.request<{ goal: unknown }>("thread/goal/set", { threadId: thread.id, status: "active" });
+  assert.deepEqual(result.goal, { ...GOAL_A, status: "complete" });
+});
+
 test("an idle active goal the backend has not continued yet is reported pending", async () => {
   const { endpoint, plugin } = await runtime({ goalConfirmMs: 30 });
   const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });

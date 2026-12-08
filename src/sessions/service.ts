@@ -1008,10 +1008,18 @@ export class SessionService {
     lease?: EndpointWorkLease,
     onAuthoritativeMismatch?: () => void | Promise<void>,
   ): Promise<unknown> {
+    // What the goal read BEFORE the command, for the fallback below. A status that already matched
+    // proves nothing about the command: a Cursor resume of an ACTIVE goal that nothing is running
+    // starts a turn, and if that start fails the goal still reads active -- the fallback would
+    // report a resume that did nothing as done. Only a resume can be in that position; a read that
+    // fails leaves the fallback as it was.
+    const before = status === "active"
+      ? await this.pool.request(session.endpoint, "thread/goal/get", { threadId: session.thread_id }, undefined, lease).catch(() => undefined) as any
+      : undefined;
     try { return await this.pool.request(session.endpoint, "thread/goal/set", { threadId: session.thread_id, status, ...this.goalCommandSettings(session) }, undefined, lease); }
     catch (error) {
       const current = await this.pool.request(session.endpoint, "thread/goal/get", { threadId: session.thread_id }, undefined, lease).catch(() => undefined) as any;
-      if (current?.goal?.status === status) return current;
+      if (current?.goal?.status === status && before?.goal?.status !== status) return current;
       if (isAuthoritativeGoalResponse(current)) {
         await onAuthoritativeMismatch?.();
       }

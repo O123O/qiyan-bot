@@ -797,7 +797,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       if (this.requireThread(threadId).running.length > 0) return { goal: before };
       const delivery = await this.deliverGoalCommand(threadId, goalPrompt("continue"), params);
       const applied = await this.confirmAfterDelivery(threadId, delivery, "resume the goal",
-        (goal) => goal?.goalId === before.goalId && goal.continuationCount > before.continuationCount);
+        // Continued again, or finished: a turn that completes the goal before its lap ends sends
+        // no continuation, and nothing about the goal's status was asked to change.
+        (goal) => goal?.goalId === before.goalId
+          && (goal.continuationCount > before.continuationCount || goal.status === "complete"));
       return { goal: applied ?? { ...before, status: "pending" } };
     }
     // Only a PAUSED goal was ever resumed by prompt. A complete one is finished work: whether the

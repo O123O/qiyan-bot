@@ -991,7 +991,8 @@ test("goal operations replace, pause, resume and cancel without exposing complet
   await service.resumeGoal("payments");
   await service.cancelGoal("payments");
   assert.deepEqual(endpoint.calls.filter((call) => call.method.startsWith("thread/goal")).map((call) => [call.method, call.params.status]), [
-    ["thread/goal/set", "active"], ["thread/goal/set", "paused"], ["thread/goal/set", "active"], ["thread/goal/clear", undefined],
+    // A resume reads the goal first: a status that already matched cannot prove the command.
+    ["thread/goal/set", "active"], ["thread/goal/set", "paused"], ["thread/goal/get", undefined], ["thread/goal/set", "active"], ["thread/goal/clear", undefined],
   ]);
   assert.equal("completeGoal" in service, false);
 });
@@ -1087,6 +1088,25 @@ test("a proven goal resume mismatch disarms goal control", async () => {
   ), /goal set failed/u);
 
   assert.equal(controlled, false);
+});
+
+// A Cursor resume of an active goal that nothing is running starts a turn. When that start fails
+// the goal still reads active, as it did before the command -- which proves nothing.
+test("a failed resume of a goal that was already active is not reported as done", async () => {
+  const value = await fixture();
+  value.endpoint.goal = { objective: "ship it", status: "active" };
+  value.endpoint.rejectNextGoalSetBeforeEffect = true;
+
+  await assert.rejects(value.service.resumeGoal("payments"), /goal set failed/u);
+});
+
+test("a resume whose answer was lost is still proven by the goal turning active", async () => {
+  const value = await fixture();
+  value.endpoint.goal = { objective: "ship it", status: "paused" };
+  value.endpoint.loseNextGoalResponse = true;
+
+  const result = await value.service.resumeGoal("payments") as any;
+  assert.equal(result.goal.status, "active");
 });
 
 test("goal mismatch callback runs inside the existing execution gate", async () => {
