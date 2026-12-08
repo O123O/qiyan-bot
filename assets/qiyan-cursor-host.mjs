@@ -382,21 +382,25 @@ function matchRequests(runs, exchanges, ownRequest, ownLater = () => []) {
     claimed.add(index);
     requests.set(run.runId, own);
   }
+  const occurrences = /* @__PURE__ */ new Map();
+  for (const exchange of exchanges) occurrences.set(exchange.request, (occurrences.get(exchange.request) ?? 0) + 1);
   const midTurn = /* @__PURE__ */ new Set();
   for (const run of runs) {
     let first;
+    let firstCertain = false;
     let from = 0;
-    for (const text2 of ownLater(run.runId)) {
+    ownLater(run.runId).forEach((text2, position) => {
       const own = text2.trim();
       const index = exchanges.findIndex((exchange, at) => at >= from && !claimed.has(at) && exchange.request === own);
-      if (index === -1) continue;
+      if (index === -1) return;
       claimed.add(index);
+      if (position === 0) firstCertain = occurrences.get(own) === 1;
       first ??= index;
       from = index + 1;
-    }
+    });
     if (first === void 0) continue;
     midTurn.add(run.runId);
-    if (requests.has(run.runId)) continue;
+    if (requests.has(run.runId) || !firstCertain) continue;
     const start = first - 1;
     const prompt = exchanges[start]?.request ?? "";
     if (start < 0 || claimed.has(start) || prompt.length === 0) continue;

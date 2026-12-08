@@ -329,6 +329,55 @@ test("a message sent mid-turn is not also handed to an unanswered run as its pro
     ["start", "a steer with no reply of its own", "and another"]);
 });
 
+// The prompt is inferred from a position, so only where the position is certain. Both of these
+// once captioned a turn with a real owner message that belonged elsewhere.
+const wrote = (text: string, at: number) =>
+  sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } }, at);
+const sentAt = (text: string, at: number) =>
+  sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text }] } }, at);
+
+test("a repeated message does not let a mid-turn run take another turn's prompt", async () => {
+  // M got "check" mid-turn; S is a steer run of its own that ALSO said "check". The steer run
+  // claims the first "check", which leaves M the second -- whose neighbour is N's prompt.
+  const transcript = parseCursorTranscript([
+    exchange("user", "run the job"),
+    exchange("user", "check"), exchange("assistant", "RM"),
+    exchange("user", "do B"), exchange("assistant", "RN"),
+    exchange("user", "check"), exchange("assistant", "RS"),
+  ].join("\n"));
+  const history = await readAgentHistory(store(
+    [
+      { runId: "M", turnNumber: 1, status: "finished", result: "RM" },
+      { runId: "N", turnNumber: 2, status: "finished", result: "RN" },
+      { runId: "S", turnNumber: 3, status: "finished", result: "RS" },
+    ],
+    {
+      M: [wrote("working", 1000), sentAt("check", 2000), wrote("RM", 3000)],
+      N: [wrote("RN", 4000)],
+      S: [sentAt("check", 5000), wrote("RS", 6000)],
+    },
+  ), "agent-1", { transcript });
+
+  const owner = history.map((turn) => [turn.id, turn.items.filter((item) => item.type === "userMessage").map((item) => item.text)]);
+  // M goes without a prompt rather than with N's, and N keeps its own.
+  assert.deepEqual(owner, [["M", ["check"]], ["N", ["do B"]], ["S", ["check"]]]);
+});
+
+test("a first mid-turn message missing from the transcript leaves the prompt unknown, not a steer", async () => {
+  const transcript = parseCursorTranscript([
+    exchange("user", "start"),
+    exchange("user", "look at this file"),
+    exchange("user", "and then stop"), exchange("assistant", "RM"),
+  ].join("\n"));
+  const history = await readAgentHistory(store(
+    [{ runId: "M", turnNumber: 1, status: "finished", result: "RM" }],
+    { M: [wrote("working", 1000), sentAt("look at this file: /x", 2000), sentAt("and then stop", 3000), wrote("RM", 4000)] },
+  ), "agent-1", { transcript });
+
+  assert.deepEqual(history[0]!.items.filter((item) => item.type === "userMessage").map((item) => item.text),
+    ["look at this file: /x", "and then stop"]);
+});
+
 test("a message with no moment does not hold back the placement of the ones after it", async () => {
   const history = await readAgentHistory(store(
     [{ runId: "run-1", turnNumber: 1, status: "running" }],

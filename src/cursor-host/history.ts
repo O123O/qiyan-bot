@@ -313,21 +313,33 @@ function matchRequests(
   // what the positional pass below hands to an unanswered run, and the owner sees it twice. And
   // matching the run on its answer instead lands on the LAST mid-turn message's exchange, which
   // the reply follows -- captioning the turn with a steer and losing the prompt that started it.
+  //
+  // The prompt is inferred from a POSITION, so it is inferred only where the position is certain:
+  // the run's FIRST mid-turn message was found, and its text occurs once in the whole transcript.
+  // An owner repeats short messages ("check" was sent twice on one real worker), and a repeated
+  // text may have been claimed above by another run's steer, leaving this run the other copy --
+  // whose neighbour is some other turn's prompt. A first message that was not found at all would
+  // make the second one's neighbour the first one itself. Both are a real owner message captioning
+  // the wrong turn, which is worse than the missing prompt they would replace.
+  const occurrences = new Map<string, number>();
+  for (const exchange of exchanges) occurrences.set(exchange.request, (occurrences.get(exchange.request) ?? 0) + 1);
   const midTurn = new Set<string>();
   for (const run of runs) {
     let first: number | undefined;
+    let firstCertain = false;
     let from = 0;
-    for (const text of ownLater(run.runId)) {
+    ownLater(run.runId).forEach((text, position) => {
       const own = text.trim();
       const index = exchanges.findIndex((exchange, at) => at >= from && !claimed.has(at) && exchange.request === own);
-      if (index === -1) continue;
+      if (index === -1) return;
       claimed.add(index);
+      if (position === 0) firstCertain = occurrences.get(own) === 1;
       first ??= index;
       from = index + 1;
-    }
+    });
     if (first === undefined) continue;
     midTurn.add(run.runId);
-    if (requests.has(run.runId)) continue;
+    if (requests.has(run.runId) || !firstCertain) continue;
     const start = first - 1;
     const prompt = exchanges[start]?.request ?? "";
     if (start < 0 || claimed.has(start) || prompt.length === 0) continue;
