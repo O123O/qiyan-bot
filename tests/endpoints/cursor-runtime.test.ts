@@ -1465,9 +1465,6 @@ test("a goal command on an idle worker is followed by one look of its own", asyn
   assert.deepEqual(goalNotes(notes).slice(atReturn), ["cleared"], "the reading after the command reaches the panel");
 });
 
-// The owner's messages come from a separate transcript file, and a read of it that succeeds with
-// too little gives finished replies and no prompts at all. Cached, that served a panel missing
-// the owner's half of the conversation for the rest of an hour-long turn.
 // The generation moves only when a turn starts or settles. A goal turn runs for hours while its
 // replies, and the owner's messages sent into it, land in the store -- and the cache served the
 // read from the turn's first minutes all day: each page refresh lost everything said since.
@@ -1514,6 +1511,9 @@ test("an idle worker's history is still read once until a turn starts", async ()
   assert.equal(reads(), 1);
 });
 
+// The owner's messages come from a separate transcript file, and a read of it that succeeds with
+// too little gives finished replies and no prompts at all. Cached, that served a panel missing
+// the owner's half of the conversation for the rest of an hour-long turn.
 test("a history with replies but no owner message is read again, not cached", async () => {
   const { endpoint, plugin } = await runtime();
   const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });

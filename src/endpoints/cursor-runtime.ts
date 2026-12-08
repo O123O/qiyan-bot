@@ -610,7 +610,11 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // and a read of it that succeeds with too little -- empty, truncated, a stale NFS view --
     // yields exactly this, which the cache then served for the rest of a turn. A worker whose
     // transcript genuinely holds nothing only costs a re-read; a short read is no longer kept.
-    if (!fresh && state.generation === generation && !promptsMissing(history)) state.historyCache = { generation, at: now, turns: history };
+    // Stamped when the read FINISHED: a read that took longer than the window would otherwise be
+    // filed already expired, and every page of the same walk would read the whole store again.
+    if (!fresh && state.generation === generation && !promptsMissing(history)) {
+      state.historyCache = { generation, at: (this.options.now ?? Date.now)(), turns: history };
+    }
     const ordered = params.sortDirection === "desc" ? [...history].reverse() : [...history];
     const limit = typeof params.limit === "number" && params.limit > 0 ? Math.trunc(params.limit) : ordered.length;
     const offset = decodeHistoryCursor(params.cursor, ordered);

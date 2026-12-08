@@ -46,9 +46,18 @@ function encodeReadyCursor(cursor: ReadyHistoryCursor): string {
   return value;
 }
 
+// What a message cursor depends on: which turns the window holds, and what each of them holds.
+//
+// Except what a RUNNING turn adds. The message cursor is a position, every row older than it, so a
+// turn still being written only adds rows after any cursor already handed out -- the rows it
+// pages through do not move. Fingerprinting those additions made "load older" fail as stale for
+// the whole of a long turn, on a reader that re-reads the store while a turn runs: every scroll
+// up met a worker that had said something since. The running turn's id and status stay in the
+// key, so its ending, or a turn appearing, still retires the cursor.
 function readyPageKey(turns: readonly unknown[]): string {
   const structural = turns.map((raw) => {
     const turn = raw && typeof raw === "object" ? raw as { id?: unknown; status?: unknown; items?: unknown } : {};
+    if (turn.status === "inProgress") return [turn.id, turn.status];
     const items = Array.isArray(turn.items) ? turn.items.map((rawItem) => {
       const item = rawItem && typeof rawItem === "object" ? rawItem as { id?: unknown; type?: unknown } : {};
       return [item.id, item.type];

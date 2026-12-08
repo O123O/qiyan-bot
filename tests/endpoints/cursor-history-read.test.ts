@@ -176,3 +176,32 @@ test("a failed turn reaches the reader with a reason, not with nothing", async (
     "worker:This turn failed: model overloaded.",
   ]);
 });
+
+// A reader that re-reads the store while a turn runs sees the running turn grow between one page
+// and the next. The message cursor is a position, so what the turn adds lands after it and the
+// older rows it pages through do not move -- "load older" must keep working for the whole turn.
+test("a running turn growing between pages does not make loading older messages stale", async () => {
+  const say = (index: number) => ({ type: "agentMessage", id: `run-1:${index}`, text: `update ${index}`, phase: "final_answer", atMs: 1_000 + index });
+  let items: Record<string, unknown>[] = [
+    { type: "userMessage", id: "run-1:request", text: "go", phase: "request", content: [{ type: "text", text: "go" }], atMs: 1_000 },
+    ...Array.from({ length: 6 }, (_value, index) => say(index + 1)),
+  ];
+  let status = "inProgress";
+  const deps = {
+    withReadyWorkLease: async <T,>(_id: string, run: (lease: never) => Promise<T>) => await run(undefined as never),
+    request: async () => ({ data: [{ id: "run-1", status, itemsView: "full", startedAt: 1_000, items }], nextCursor: null }),
+  };
+  const newest = await readReadyWorkerTurns(deps, "cursor-local", "t", 3, undefined, new AbortController().signal);
+  assert.deepEqual(newest.messages.map((message) => message.body), ["update 4", "update 5", "update 6"]);
+
+  items = [...items, say(7)];
+  const older = await readReadyWorkerTurns(deps, "cursor-local", "t", 3, newest.nextCursor, new AbortController().signal);
+  assert.deepEqual(older.messages.map((message) => message.body), ["update 1", "update 2", "update 3"]);
+
+  // The turn ENDING still retires the cursor: what a finished turn holds is no longer appended to.
+  status = "completed";
+  await assert.rejects(
+    () => readReadyWorkerTurns(deps, "cursor-local", "t", 3, newest.nextCursor, new AbortController().signal),
+    /cursor is stale/u,
+  );
+});
