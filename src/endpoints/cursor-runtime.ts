@@ -583,7 +583,12 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const history = cached !== undefined && cached.generation === generation
       ? cached.turns
       : await this.pluginRequest<HistoryTurn[]>("history", [threadId, state.cwd]);
-    if (state.generation === generation) state.historyCache = { generation, turns: history };
+    // Not cached when it has the shape of a transcript read that came back short: finished turns
+    // with replies and not ONE owner message among them. The prompts come from a separate file,
+    // and a read of it that succeeds with too little -- empty, truncated, a stale NFS view --
+    // yields exactly this, which the cache then served for the rest of a turn. A worker whose
+    // transcript genuinely holds nothing only costs a re-read; a short read is no longer kept.
+    if (state.generation === generation && !promptsMissing(history)) state.historyCache = { generation, turns: history };
     const ordered = params.sortDirection === "desc" ? [...history].reverse() : [...history];
     const limit = typeof params.limit === "number" && params.limit > 0 ? Math.trunc(params.limit) : ordered.length;
     const offset = decodeHistoryCursor(params.cursor, ordered);
@@ -1193,6 +1198,11 @@ function finalAnswer(
 ): Array<{ type: string; id: string; text: string; phase: string }> {
   if (!carriesFinalAnswer(terminal)) return [...items];
   return items.map((item) => (item.type === "agentMessage" ? { ...item, phase: "final_answer" } : item));
+}
+
+function promptsMissing(history: readonly HistoryTurn[]): boolean {
+  const answered = history.some((turn) => turn.status === "completed" && turn.items.some((item) => item.type === "agentMessage"));
+  return answered && !history.some((turn) => turn.items.some((item) => item.type === "userMessage"));
 }
 
 // Insertion-ordered, so the oldest entry is the one dropped.

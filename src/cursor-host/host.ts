@@ -338,6 +338,11 @@ export class LocalCursorHost {
   // caches it until the turn ends. Seen on a real worker an hour into one turn: the panel showed
   // only the worker's replies, while the same store read again returned all 53 prompts. Failing
   // leaves nothing cached, so the next read tries again.
+  //
+  // The cost is that an error that PERSISTS -- a permission change, a file grown past what one
+  // string can hold -- now blocks the history until someone fixes the file, where it used to
+  // drop only the prompts. That is the honest outcome: the alternative is a confident page that
+  // is missing the owner's half of the conversation.
   private async transcript(
     store: LocalAgentStoreLike,
     agentId: string,
@@ -353,7 +358,12 @@ export class LocalCursorHost {
     try {
       text = await readFile(path, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        // Said, with the path, because "no transcript" and "looked in the wrong place" read the
+        // same from outside -- and the owner's messages are missing from the panel either way.
+        this.options.report?.(`no transcript for ${agentId} at ${path}; serving its history without the owner's messages`);
+        return [];
+      }
       throw new AppError("OPERATION_FAILED", `cursor transcript is unreadable for ${agentId}`, {
         reason: error instanceof Error ? error.message : String(error),
       });
