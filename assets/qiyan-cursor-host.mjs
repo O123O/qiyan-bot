@@ -400,7 +400,7 @@ function matchRequests(runs, exchanges, ownRequest, ownLater = () => []) {
     });
     if (first === void 0) continue;
     midTurn.add(run.runId);
-    if (requests.has(run.runId) || !firstCertain) continue;
+    if (requests.has(run.runId) || ownRequest(run.runId).trim().length > 0 || !firstCertain) continue;
     const start = first - 1;
     const prompt = exchanges[start]?.request ?? "";
     if (start < 0 || claimed.has(start) || prompt.length === 0) continue;

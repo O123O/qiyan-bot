@@ -378,6 +378,29 @@ test("a first mid-turn message missing from the transcript leaves the prompt unk
     ["look at this file: /x", "and then stop"]);
 });
 
+test("a run with its own prompt does not take the turn before's prompt by position", async () => {
+  // G's stream holds its prompt -- the goal's notification -- which the transcript does not.
+  const transcript = parseCursorTranscript([
+    exchange("user", "Q"), exchange("assistant", "A"),
+    exchange("user", "X"), exchange("assistant", "RG"),
+  ].join("\n"));
+  const history = await readAgentHistory(store(
+    [
+      { runId: "P", turnNumber: 1, status: "finished", result: "A" },
+      { runId: "G", turnNumber: 2, status: "finished", result: "RG" },
+    ],
+    {
+      P: [wrote("A", 1000)],
+      G: [sentAt("<system_notification source=\"goal\">continue", 2000), wrote("working", 3000), sentAt("X", 4000), wrote("RG", 5000)],
+    },
+  ), "agent-1", { transcript });
+
+  assert.deepEqual(history.map((turn) => [turn.id, turn.items.filter((item) => item.type === "userMessage").map((item) => item.text)]), [
+    ["P", ["Q"]],
+    ["G", ["<system_notification source=\"goal\">continue", "X"]],
+  ]);
+});
+
 test("a message with no moment does not hold back the placement of the ones after it", async () => {
   const history = await readAgentHistory(store(
     [{ runId: "run-1", turnNumber: 1, status: "running" }],

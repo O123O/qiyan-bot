@@ -339,7 +339,9 @@ function matchRequests(
     });
     if (first === undefined) continue;
     midTurn.add(run.runId);
-    if (requests.has(run.runId) || !firstCertain) continue;
+    // A run whose stream holds its own prompt needs no guess, found in the transcript or not: a
+    // guess would never be shown, and would only take the exchange away from the run it belongs to.
+    if (requests.has(run.runId) || ownRequest(run.runId).trim().length > 0 || !firstCertain) continue;
     const start = first - 1;
     const prompt = exchanges[start]?.request ?? "";
     if (start < 0 || claimed.has(start) || prompt.length === 0) continue;
