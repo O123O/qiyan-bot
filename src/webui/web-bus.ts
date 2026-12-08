@@ -53,6 +53,7 @@ export class WebBus {
   private readonly subscriptions = new Map<WebSocket, SubscriptionState>();
   private readonly subscriptionsById = new Map<string, SubscriptionState>();
   private readonly workerTasks = new Map<string, WorkerChatEvent>();
+  private readonly workerStatus = new Map<string, Extract<WorkerChatEvent, { kind: "status-updated" }>>();
   private readonly subscriptionsByWorker = new Map<string, Set<SubscriptionState>>();
   private readonly removalListeners = new Set<(subscription: WorkerSubscription) => void>();
   private readonly maxReplayEvents: number;
@@ -108,6 +109,8 @@ export class WebBus {
     // subscription's replay buffer and cannot arrive out of order with what follows.
     const tasks = this.workerTasks.get(key);
     if (tasks) this.publishSubscription(state, tasks);
+    const status = this.workerStatus.get(key);
+    if (status) this.publishSubscription(state, status);
     return { ...subscription, resumed: false, replayGap: false, latestSeq: state.latestSeq };
   }
 
@@ -178,6 +181,21 @@ export class WebBus {
   // exists to cover.
   recordWorkerTasks(endpointId: string, threadId: string, event: WorkerChatEvent): void {
     this.workerTasks.set(workerKey(endpointId, threadId), event);
+  }
+
+  // The status line is state for as long as its turn runs, for the same reason task counts are:
+  // it was only ever sent as it changed, so a panel switched away and back showed no status
+  // line until the worker's next update -- for a Cursor turn spent in one long tool call, none
+  // at all. Recorded unwatched for the same reason too, and forgotten when the turn it belongs
+  // to ends, so a reopened panel is never told a finished turn is still thinking.
+  recordWorkerStatus(endpointId: string, threadId: string, event: Extract<WorkerChatEvent, { kind: "status-updated" }>): void {
+    this.workerStatus.set(workerKey(endpointId, threadId), event);
+  }
+
+  // Only the status of THAT turn: a terminal for some other turn says nothing about this one.
+  clearWorkerStatus(endpointId: string, threadId: string, turnId: string): void {
+    const key = workerKey(endpointId, threadId);
+    if (this.workerStatus.get(key)?.turnId === turnId) this.workerStatus.delete(key);
   }
 
   publishWorker(endpointId: string, threadId: string, event: WorkerChatEvent): void {
