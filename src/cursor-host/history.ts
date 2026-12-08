@@ -281,6 +281,9 @@ function matchRequests(
   runs: readonly RunDocument[],
   exchanges: readonly CursorTranscriptExchange[],
   ownRequest: (runId: string) => string,
+  // Messages the run's own stream shows were sent into it mid-turn. The run already shows them,
+  // so their exchanges are only claimed, never handed to another run as its prompt.
+  ownLater: (runId: string) => readonly string[] = () => [],
 ): Map<string, string> {
   const requests = new Map<string, string>();
   const claimed = new Set<number>();
@@ -301,17 +304,63 @@ function matchRequests(
     claimed.add(index);
     requests.set(run.runId, own);
   }
+  // A message sent mid-turn is an exchange of its own in the transcript, written where the owner
+  // typed it -- AFTER the prompt that started the run, which the store did not record. So the
+  // run's own stream locates both: each mid-turn message claims its exchange, and the exchange
+  // just before the first of them is the run's starting prompt.
+  //
+  // Both halves matter. Left unclaimed, a mid-turn message with no answer of its own is exactly
+  // what the positional pass below hands to an unanswered run, and the owner sees it twice. And
+  // matching the run on its answer instead lands on the LAST mid-turn message's exchange, which
+  // the reply follows -- captioning the turn with a steer and losing the prompt that started it.
+  //
+  // The prompt is inferred from a POSITION, so it is inferred only where the position is certain:
+  // the run's FIRST mid-turn message was found, and its text occurs once in the whole transcript.
+  // An owner repeats short messages ("check" was sent twice on one real worker), and a repeated
+  // text may have been claimed above by another run's steer, leaving this run the other copy --
+  // whose neighbour is some other turn's prompt. A first message that was not found at all would
+  // make the second one's neighbour the first one itself. Both are a real owner message captioning
+  // the wrong turn, which is worse than the missing prompt they would replace.
+  const occurrences = new Map<string, number>();
+  for (const exchange of exchanges) occurrences.set(exchange.request, (occurrences.get(exchange.request) ?? 0) + 1);
+  const midTurn = new Set<string>();
+  for (const run of runs) {
+    let first: number | undefined;
+    let firstCertain = false;
+    let from = 0;
+    ownLater(run.runId).forEach((text, position) => {
+      const own = text.trim();
+      const index = exchanges.findIndex((exchange, at) => at >= from && !claimed.has(at) && exchange.request === own);
+      if (index === -1) return;
+      claimed.add(index);
+      if (position === 0) firstCertain = occurrences.get(own) === 1;
+      first ??= index;
+      from = index + 1;
+    });
+    if (first === undefined) continue;
+    midTurn.add(run.runId);
+    // A run whose stream holds its own prompt needs no guess, found in the transcript or not: a
+    // guess would never be shown, and would only take the exchange away from the run it belongs to.
+    if (requests.has(run.runId) || ownRequest(run.runId).trim().length > 0 || !firstCertain) continue;
+    const start = first - 1;
+    const prompt = exchanges[start]?.request ?? "";
+    if (start < 0 || claimed.has(start) || prompt.length === 0) continue;
+    claimed.add(start);
+    requests.set(run.runId, prompt);
+  }
   let next = 0;
   for (const run of runs) {
-    if (requests.has(run.runId)) continue;
+    // A run whose mid-turn messages were found has been placed on that evidence; its answer
+    // follows the last of them in the transcript and would only caption it with a steer.
+    if (requests.has(run.runId) || midTurn.has(run.runId)) continue;
     const target = String(run.result ?? "").trim();
     if (target.length === 0) continue;
     // Exact first, across the whole remaining list, and only then a prefix. The loop used to
     // break on whichever came first from the pointer, so a 32-character prefix match could beat
     // an exact match further along -- and run order diverges from transcript order whenever a
     // turn is steered, which is exactly when that can happen.
-    const exact = findExchange(exchanges, next, (answer) => answer === target);
-    const index = exact ?? findExchange(exchanges, next, (answer) =>
+    const exact = findExchange(exchanges, next, claimed, (answer) => answer === target);
+    const index = exact ?? findExchange(exchanges, next, claimed, (answer) =>
       // The prefix arms cover a stored `result` that is a trimmed or extended copy of the
       // transcript's text; the length floor keeps a short, common reply ("Yes.") from matching
       // the wrong exchange by prefix.
@@ -336,8 +385,10 @@ function matchRequests(
   // EVERY run that produced no answer is counted, whatever its status, because every one of
   // them could have left an unanswered prompt behind. A run that DID answer but matched nothing
   // is not: that is a matching gap, not an abandoned turn, and it already had its chance above.
+  // A run placed by its mid-turn messages is not a candidate either: what could be said about
+  // where its prompt is has already been said, and a positional guess would overrule it.
   const unanswered = runs.filter((run) =>
-    !requests.has(run.runId) && String(run.result ?? "").trim().length === 0);
+    !requests.has(run.runId) && !midTurn.has(run.runId) && String(run.result ?? "").trim().length === 0);
   // And only when nothing is still moving, and the two lists line up EXACTLY.
   //
   // This pass has no evidence of its own: it zips runs in turn order against exchanges in
@@ -375,9 +426,13 @@ function matchRequests(
 function findExchange(
   exchanges: readonly CursorTranscriptExchange[],
   from: number,
+  // Exchanges already given to a run on stronger evidence. Matching one again would caption two
+  // turns with one message.
+  claimed: ReadonlySet<number>,
   matches: (answer: string) => boolean,
 ): number | undefined {
   for (let index = from; index < exchanges.length; index += 1) {
+    if (claimed.has(index)) continue;
     if (matches(exchanges[index]?.answer ?? "")) return index;
   }
   return undefined;
@@ -398,26 +453,54 @@ function eventMs(event: StoredEvent): number | undefined {
   return typeof event.createdAt === "number" ? epochMs(event.createdAt) : undefined;
 }
 
-function requestText(events: ReadonlyArray<StoredEvent>): { text: string; atMs?: number } {
+// What the owner put into this run: the prompt that started it, when the store recorded one, and
+// every message sent while it was running.
+//
+// A `user` event is the run's OWN prompt only if no work came before it. Cursor does not always
+// give a message sent mid-turn a run of its own: measured on real workers, such a message is
+// stored as another `user` event inside the run that was already running -- and in every run
+// holding more than one, the starting prompt was NOT stored at all, so the first `user` event
+// was itself a mid-turn message arriving after assistant, thinking or tool events. Taking the
+// first event as the prompt would have shown a steer as the request and lost the real prompt,
+// which the transcript still supplies when this leaves `request` empty.
+//
+// An empty event before any work still counts as the prompt's place, so the transcript fills
+// it, as before. The goal's own "continue" notification is not the owner's message, and is left
+// out of what was sent mid-turn: one goal run measured carried ten of them seconds apart.
+const WORK_EVENTS = new Set(["assistant", "thinking", "tool_call", "summary"]);
+const GOAL_NOTIFICATION = /^\s*<system_notification\s+source="goal"/u;
+
+function ownMessages(events: ReadonlyArray<StoredEvent>): {
+  request: { text: string; atMs?: number };
+  later: Array<{ text: string; atMs?: number }>;
+} {
+  let request: { text: string; atMs?: number } | undefined;
+  const later: Array<{ text: string; atMs?: number }> = [];
+  let worked = false;
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null) continue;
     const message = (payload as { message?: unknown }).message;
     if (typeof message !== "object" || message === null) continue;
     const typed = message as { type?: unknown; message?: { role?: unknown; content?: unknown } };
+    if (typeof typed.type === "string" && WORK_EVENTS.has(typed.type)) { worked = true; continue; }
     if (typed.type !== "user") continue;
     const at = eventMs(event);
     const content = typed.message?.content;
-    if (typeof content === "string") return { text: content, ...(at === undefined ? {} : { atMs: at }) };
-    if (!Array.isArray(content)) continue;
-    const text = content
-      .map((part) => (typeof part === "object" && part !== null && typeof (part as { text?: unknown }).text === "string"
-        ? (part as { text: string }).text
-        : ""))
-      .join("");
-    if (text.length > 0) return { text, ...(at === undefined ? {} : { atMs: at }) };
+    const text = typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content
+          .map((part) => (typeof part === "object" && part !== null && typeof (part as { text?: unknown }).text === "string"
+            ? (part as { text: string }).text
+            : ""))
+          .join("")
+        : "";
+    const entry = { text, ...(at === undefined ? {} : { atMs: at }) };
+    if (!worked && request === undefined) { request = entry; continue; }
+    if (text.length > 0 && !GOAL_NOTIFICATION.test(text)) later.push(entry);
   }
-  return { text: "" };
+  return { request: request ?? { text: "" }, later };
 }
 
 // What the worker said. The run's own `result` is preferred: the SDK declares it on both
@@ -721,6 +804,8 @@ export async function readAgentHistory(
   // can see them.
   const read = new Map<string, {
     request: { text: string; atMs?: number };
+    // Messages the owner sent into the run after the one that started it.
+    later: Array<{ text: string; atMs?: number }>;
     answers: Array<{ text: string; atMs?: number }>;
     summarized: boolean;
     completed: boolean;
@@ -728,8 +813,10 @@ export async function readAgentHistory(
   for (const run of ordered) {
     const events = await listRunEvents(store, run.runId);
     const outcome = summaryOutcome(events);
+    const own = outcome.summarized ? { request: { text: "" }, later: [] } : ownMessages(events);
     read.set(run.runId, {
-      request: outcome.summarized ? { text: "" } : requestText(events),
+      request: own.request,
+      later: own.later,
       answers: outcome.summarized ? [] : answerTexts(run.result, events),
       ...outcome,
     });
@@ -738,7 +825,8 @@ export async function readAgentHistory(
   // transcript holds no exchange for them, so leaving them in would let the positional pass hand
   // one of them the next prompt in the file and shift every later turn's prompt by one.
   const requests = matchRequests(ordered.filter((run) => !read.get(run.runId)?.summarized),
-    options.transcript ?? [], (runId) => read.get(runId)?.request.text ?? "");
+    options.transcript ?? [], (runId) => read.get(runId)?.request.text ?? "",
+    (runId) => (read.get(runId)?.later ?? []).map((message) => message.text));
   for (const run of ordered) {
     const own = read.get(run.runId);
     // The event stream FIRST, and Cursor's transcript when it has nothing.
@@ -804,7 +892,32 @@ export async function readAgentHistory(
     // turn was one joined message. Marking only the last would have turned splitting into a
     // silent loss: Slack would get "Step three: here are both files" and never the two
     // sentences before it.
+    // Each later message goes in front of the first reply that was still being written when
+    // it arrived, which is where the owner sent it. A reply's moment is its LAST event, so a
+    // reply finished before the message stays above it. Without a moment on either side the
+    // message cannot be placed, and it goes after everything rather than nowhere.
+    const later = [...(own?.later ?? [])];
+    let laterIndex = 0;
+    const pushLater = (message: { text: string; atMs?: number }): void => {
+      laterIndex += 1;
+      // Its own id, and the same shape as the first: the panel reunites the bubble it showed at
+      // send with this row by text and moment, so nothing else needs to know it is a steer.
+      items.push({
+        type: "userMessage", id: `${run.runId}:request:${laterIndex}`, text: message.text, phase: "request",
+        content: [{ type: "text", text: message.text }],
+        ...(message.atMs === undefined ? {} : { atMs: message.atMs }),
+      });
+    };
+    const placeLaterBefore = (answerAt: number | undefined): void => {
+      if (answerAt === undefined) return;
+      for (let at = 0; at < later.length;) {
+        const sentAt = later[at]!.atMs;
+        if (sentAt !== undefined && sentAt <= answerAt) pushLater(later.splice(at, 1)[0]!);
+        else at += 1;
+      }
+    };
     answers.forEach((answer, index) => {
+      placeLaterBefore(answer.atMs);
       items.push({
         type: "agentMessage", id: `${run.runId}:${index}`, text: answer.text,
         ...(answer.atMs === undefined ? {} : { atMs: answer.atMs }),
@@ -821,6 +934,7 @@ export async function readAgentHistory(
         phase: carriesFinalAnswer(runTerminal(run.status) ?? "completed") ? "final_answer" : "response",
       });
     });
+    for (const message of later) pushLater(message);
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
     const completedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? startedAt;
     turns.push({
