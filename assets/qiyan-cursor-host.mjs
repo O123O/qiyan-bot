@@ -943,6 +943,9 @@ var LocalCursorHost = class _LocalCursorHost {
   sessions = /* @__PURE__ */ new Map();
   unsubscribes = /* @__PURE__ */ new Map();
   listeners = /* @__PURE__ */ new Set();
+  // Transcript paths already reported missing, so a worker without one is said once per process
+  // rather than on every history read -- which, uncached, is every page the panel asks for.
+  missingTranscripts = /* @__PURE__ */ new Set();
   models_;
   // When this process began, used to date a reservation against. Set in the constructor rather
   // than as a field initialiser, which would read `options` before it is assigned.
@@ -1096,10 +1099,21 @@ var LocalCursorHost = class _LocalCursorHost {
   // the SDK's run event stream records the agent's side of the turn and the run's ids, and no
   // user message at all.
   //
-  // A transcript that is missing or unreadable yields NOTHING rather than throwing. It is the
-  // source for one field of one item; a worker whose transcript was pruned still has a history
-  // worth serving, and failing the whole read would turn a missing prompt into a missing
-  // conversation.
+  // A transcript that does not EXIST yields nothing: a worker whose transcript was pruned, or
+  // that has not written one yet, still has a history worth serving, and failing the whole read
+  // would turn a missing prompt into a missing conversation.
+  //
+  // A transcript that exists and could not be READ is a failure, and is reported as one. It used
+  // to yield nothing as well, and that answer is not "no prompts" but "every prompt gone": the
+  // history comes back with none of the owner's messages in it, looks complete, and the runtime
+  // caches it until the turn ends. Seen on a real worker an hour into one turn: the panel showed
+  // only the worker's replies, while the same store read again returned all 53 prompts. Failing
+  // leaves nothing cached, so the next read tries again.
+  //
+  // The cost is that an error that PERSISTS -- a permission change, a file grown past what one
+  // string can hold -- now blocks the history until someone fixes the file, where it used to
+  // drop only the prompts. That is the honest outcome: the alternative is a confident page that
+  // is missing the owner's half of the conversation.
   async transcript(store, agentId, cwd) {
     const stateRoot = store.stateRoot;
     const path = cursorTranscriptPath({
@@ -1107,11 +1121,22 @@ var LocalCursorHost = class _LocalCursorHost {
       workspaceRef: cwd,
       ...typeof stateRoot === "string" ? { stateRoot } : {}
     });
+    let text2;
     try {
-      return parseCursorTranscript(await readFile(path, "utf8"));
-    } catch {
-      return [];
+      text2 = await readFile(path, "utf8");
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        if (!this.missingTranscripts.has(path)) {
+          this.missingTranscripts.add(path);
+          this.options.report?.(`no transcript for ${agentId} at ${path}; serving its history without the owner's messages`);
+        }
+        return [];
+      }
+      throw new AppError("OPERATION_FAILED", `cursor transcript is unreadable for ${agentId}`, {
+        reason: error instanceof Error ? error.message : String(error)
+      });
     }
+    return parseCursorTranscript(text2);
   }
   // The account's model catalogue, asked of Cursor rather than assumed. Reporting only the
   // configured model as if it were the whole catalogue is what let an invented id ("composer-1")

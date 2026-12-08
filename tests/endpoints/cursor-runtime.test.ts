@@ -1038,7 +1038,10 @@ test("a page walk reads the store once, and a new turn invalidates it", async ()
   const threadId = started.thread.id;
   plugin.historyTurns = Array.from({ length: 20 }, (_value, index) => ({
     id: `run-${index}`, status: "completed",
-    items: [{ type: "agentMessage", id: `run-${index}:0`, text: `answer ${index}`, phase: "final_answer" }],
+    items: [
+      { type: "userMessage", id: `run-${index}:request`, text: `ask ${index}`, phase: "request", content: [{ type: "text", text: `ask ${index}` }] },
+      { type: "agentMessage", id: `run-${index}:0`, text: `answer ${index}`, phase: "final_answer" },
+    ],
   }));
   const reads = () => plugin.calls.filter((call) => call.method === "history").length;
 
@@ -1421,4 +1424,27 @@ test("a goal command on an idle worker is followed by one look of its own", asyn
   const atReturn = goalNotes(notes).length;
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.deepEqual(goalNotes(notes).slice(atReturn), ["cleared"], "the reading after the command reaches the panel");
+});
+
+// The owner's messages come from a separate transcript file, and a read of it that succeeds with
+// too little gives finished replies and no prompts at all. Cached, that served a panel missing
+// the owner's half of the conversation for the rest of an hour-long turn.
+test("a history with replies but no owner message is read again, not cached", async () => {
+  const { endpoint, plugin } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const reads = () => plugin.calls.filter((call) => call.method === "history").length;
+  const reply = { type: "agentMessage", id: "run-1:0", text: "the answer", phase: "final_answer" };
+
+  plugin.historyTurns = [{ id: "run-1", status: "completed", items: [reply] }];
+  await endpoint.request("thread/turns/list", { threadId });
+  await endpoint.request("thread/turns/list", { threadId });
+  assert.equal(reads(), 2, "a prompt-less history is not kept");
+
+  plugin.historyTurns = [{ id: "run-1", status: "completed", items: [
+    { type: "userMessage", id: "run-1:request", text: "hi", phase: "request", content: [{ type: "text", text: "hi" }] }, reply,
+  ] }];
+  await endpoint.request("thread/turns/list", { threadId });
+  await endpoint.request("thread/turns/list", { threadId });
+  assert.equal(reads(), 3, "a whole one is cached as before");
 });
