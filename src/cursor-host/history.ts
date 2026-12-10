@@ -161,6 +161,23 @@ function failureText(run: RunDocument): string {
 export interface CursorTranscriptExchange {
   readonly request: string;
   readonly answer: string;
+  // The minute Cursor stamped on the owner's entry, `<timestamp>Thursday, Dec 10, 2026, 1:47 AM
+  // (UTC)</timestamp>`, as epoch milliseconds. Minute resolution only; absent when there was no
+  // stamp or it would not parse.
+  readonly atMs?: number;
+}
+
+// Cursor's stamp, read as the minute it names. Anything that does not parse is no time at all,
+// never a guessed one.
+function stampedMinute(text: string): number | undefined {
+  const stamp = /<timestamp>([\s\S]*?)<\/timestamp>/iu.exec(text)?.[1]?.trim();
+  if (!stamp) return undefined;
+  const normalised = stamp
+    .replace(/^[A-Za-z]+,\s*/u, "")
+    .replace(/,(\s*\d{1,2}:\d{2})/u, " $1")
+    .replace(/\((\w+)\)/u, "$1");
+  const at = Date.parse(normalised);
+  return Number.isFinite(at) ? at : undefined;
 }
 
 // The owner's words, unwrapped from the envelope Cursor stores them in.
@@ -219,7 +236,7 @@ export function parseCursorTranscript(text: string): CursorTranscriptExchange[] 
     } catch { return []; }
   });
   const requireQuery = lines.some((entry) => entry.role === "user" && /<user_query>/iu.test(entryText(entry.message)));
-  const exchanges: Array<{ request: string; answers: string[] }> = [];
+  const exchanges: Array<{ request: string; answers: string[]; atMs?: number }> = [];
   for (const entry of lines) {
     if (entry.role === "user") {
       // ALWAYS opened, even when nothing readable comes out of it. A user entry this reader
@@ -227,7 +244,9 @@ export function parseCursorTranscript(text: string): CursorTranscriptExchange[] 
       // the exchange before it. Letting the replies that follow fall into the previous exchange
       // would overwrite its answer with the answer to a different question, and the run holding
       // that answer would then be captioned with the previous owner's message.
-      exchanges.push({ request: unwrapRequest(entryText(entry.message), requireQuery), answers: [] });
+      const text = entryText(entry.message);
+      const atMs = stampedMinute(text);
+      exchanges.push({ request: unwrapRequest(text, requireQuery), answers: [], ...(atMs === undefined ? {} : { atMs }) });
       continue;
     }
     if (entry.role !== "assistant") continue;
@@ -237,7 +256,10 @@ export function parseCursorTranscript(text: string): CursorTranscriptExchange[] 
     // assistant entries too, and only the last one is the reply the owner received.
     if (open && body.length > 0) open.answers.push(body);
   }
-  return exchanges.map((exchange) => ({ request: exchange.request, answer: exchange.answers.at(-1) ?? "" }));
+  return exchanges.map((exchange) => ({
+    request: exchange.request, answer: exchange.answers.at(-1) ?? "",
+    ...(exchange.atMs === undefined ? {} : { atMs: exchange.atMs }),
+  }));
 }
 
 // Where Cursor keeps that transcript for an agent.
@@ -419,6 +441,41 @@ function matchRequests(
   const settled = unanswered.every((run) => turnStatus(run.status) !== "inProgress");
   if (settled && unanswered.length === 1 && abandoned.length === 1) {
     requests.set(unanswered[0]!.runId, abandoned[0]!.exchange.request);
+  }
+  // The turn the owner just started. Its prompt is in the transcript and nowhere else -- the
+  // store records no user event for a run's own prompt -- and it has no result yet to be matched
+  // by, so every pass above leaves it bare. It was left to the panel's own copy of the message
+  // the owner sent, which a panel switch or a refresh throws away: the owner's latest message
+  // vanished for as long as the worker ran, which for a goal turn is hours.
+  //
+  // The candidate is the transcript's last owner message, stepping back over entries that
+  // carry none -- the goal's own continuation prompts, which Cursor writes as user entries of
+  // their own while the run goes on. Position alone does not make it this run's: the store can
+  // show a run as running before Cursor has written its prompt, and then the last message is
+  // the PREVIOUS turn's (measured: earlier runs whose answers do not match their transcript copy
+  // leave their exchanges unclaimed, so nothing above takes that message out of the way). Cursor
+  // stamps each entry with the minute it was written, so the candidate must be stamped no
+  // earlier than the minute this run started -- and where the previous run started in that same
+  // minute the stamp cannot tell the two apart, so nothing is claimed.
+  //
+  // A steer folded into the run is a mid-turn message and claimed above; a steer filed as its
+  // own run is claimed in pass 0, or leaves a second run running, which blocks this.
+  const newest = runs.at(-1);
+  let last = exchanges.length - 1;
+  while (last >= 0 && (exchanges[last]?.request ?? "").length === 0) last -= 1;
+  const minute = (ms: number | undefined): number | undefined => (ms === undefined ? undefined : Math.floor(ms / 60_000));
+  const startedMinute = minute(newest === undefined ? undefined : epochMs(newest.startedAt) ?? epochMs(newest.createdAt));
+  const previous = runs.at(-2);
+  const previousMinute = minute(previous === undefined ? undefined : epochMs(previous.startedAt) ?? epochMs(previous.createdAt));
+  const stamped = minute(exchanges[last]?.atMs);
+  if (newest !== undefined && turnStatus(newest.status) === "inProgress"
+    && unanswered.includes(newest)
+    && unanswered.every((run) => run === newest || turnStatus(run.status) !== "inProgress")
+    && last >= 0 && !claimed.has(last)
+    && startedMinute !== undefined && stamped !== undefined && stamped >= startedMinute
+    && previousMinute !== startedMinute) {
+    claimed.add(last);
+    requests.set(newest.runId, exchanges[last]!.request);
   }
   return requests;
 }
@@ -629,7 +686,15 @@ function summaryOutcome(events: ReadonlyArray<{ payload: unknown }>): {
     // text at all (tool-only, or interrupted right after compacting), which the `assistant` arm
     // alone would still read as a pure boundary and strip the owner's prompt from. Safe by the
     // same evidence: every measured summarize run carries `request`, never `user`.
-    if (type === "assistant" || type === "user") return { summarized: false, completed: false };
+    //
+    // Thinking and tool calls settle it too. Measured on a real worker: a turn that thought and
+    // ran 23 tool calls, compacted its context partway through, and had not written any text yet
+    // -- read as a pure boundary, it was served as a compaction divider while it ran, and the
+    // owner's message that started it vanished with it. A summarize run is never more than
+    // `request`, `status` and `summary`.
+    if (type === "assistant" || type === "user" || type === "thinking" || type === "tool_call") {
+      return { summarized: false, completed: false };
+    }
     if (type !== "summary") continue;
     summary = true;
     if ((message as { status?: unknown }).status === "completed") completed = true;
