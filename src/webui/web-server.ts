@@ -765,6 +765,10 @@ export function createWebServer(options: WebServerOptions): WebServer {
       subscriptionId: subscription.subscriptionId, mappingId: subscription.mappingId,
       resumed: subscription.resumed, replayGap: subscription.replayGap, latestSeq: subscription.latestSeq,
     });
-    if (subscription.resumed && !subscription.replayGap) options.bus.replay(subscription.subscriptionId, Number(afterSeq));
+    // After the reply, never before it: the panel drops events for a subscription id it has not
+    // been told. A new subscription's buffer holds what it was seeded with -- the running
+    // turn's status line and the worker's background tasks -- and is sent from the start.
+    if (!subscription.resumed) options.bus.replay(subscription.subscriptionId, 0);
+    else if (!subscription.replayGap) options.bus.replay(subscription.subscriptionId, Number(afterSeq));
   }
 }
