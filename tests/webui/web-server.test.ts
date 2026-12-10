@@ -608,6 +608,7 @@ test("worker history requires the exact active WS subscription and tab switching
 // subscription, so the panel threw it away and showed nothing until the worker next spoke.
 test("a new subscription is told its id before the status line it is seeded with", async () => {
   await withServer(async (base, _calls, bus) => {
+    bus.recordWorkerTasks("local", "t1", { kind: "tasks-updated", background: 1, subagents: 2, descriptions: ["scan"] });
     bus.recordWorkerStatus("local", "t1", { kind: "status-updated", turnId: "turn-9", text: "thinking about the mismatch", atMs: 5 });
     const ws = new WebSocket(`${base.replace("http", "ws")}/ws?token=${TOKEN}`);
     await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
@@ -618,17 +619,18 @@ test("a new subscription is told its id before the status line it is seeded with
         const message = JSON.parse(String(raw));
         if (message.type !== "worker/subscribed" && message.type !== "worker/event") return;
         seen.push(message);
-        if (message.type === "worker/event") { clearTimeout(timer); resolve(); }
+        if (seen.length === 3) { clearTimeout(timer); resolve(); }
       });
     });
     ws.send(JSON.stringify({ type: "worker/subscribe", nickname: "payments", requestId: crypto.randomUUID() }));
     await status;
 
-    assert.deepEqual(seen.map((message) => message.type), ["worker/subscribed", "worker/event"]);
-    assert.equal(seen[1].subscriptionId, seen[0].subscriptionId);
-    assert.equal(seen[1].seq, 1);
-    assert.equal(seen[0].latestSeq, 1);
-    assert.deepEqual(seen[1].event, { kind: "status-updated", turnId: "turn-9", text: "thinking about the mismatch", atMs: 5 });
+    assert.deepEqual(seen.map((message) => message.type), ["worker/subscribed", "worker/event", "worker/event"]);
+    assert.ok(seen.slice(1).every((message) => message.subscriptionId === seen[0].subscriptionId));
+    assert.deepEqual(seen.slice(1).map((message) => message.seq), [1, 2]);
+    assert.equal(seen[0].latestSeq, 2);
+    assert.deepEqual(seen[1].event, { kind: "tasks-updated", background: 1, subagents: 2, descriptions: ["scan"] });
+    assert.deepEqual(seen[2].event, { kind: "status-updated", turnId: "turn-9", text: "thinking about the mismatch", atMs: 5 });
     ws.close();
   });
 });
