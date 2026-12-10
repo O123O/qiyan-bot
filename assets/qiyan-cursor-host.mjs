@@ -430,6 +430,12 @@ function matchRequests(runs, exchanges, ownRequest, ownLater = () => []) {
   if (settled && unanswered.length === 1 && abandoned.length === 1) {
     requests.set(unanswered[0].runId, abandoned[0].exchange.request);
   }
+  const newest = runs.at(-1);
+  const last = exchanges.length - 1;
+  if (newest !== void 0 && turnStatus(newest.status) === "inProgress" && unanswered.length === 1 && unanswered[0] === newest && last >= 0 && !claimed.has(last) && (exchanges[last]?.request ?? "").length > 0) {
+    claimed.add(last);
+    requests.set(newest.runId, exchanges[last].request);
+  }
   return requests;
 }
 function findExchange(exchanges, from, claimed, matches) {

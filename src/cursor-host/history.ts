@@ -420,6 +420,27 @@ function matchRequests(
   if (settled && unanswered.length === 1 && abandoned.length === 1) {
     requests.set(unanswered[0]!.runId, abandoned[0]!.exchange.request);
   }
+  // The turn the owner just started. Its prompt is in the transcript and nowhere else -- the
+  // store records no user event for a run's own prompt -- and it has no result yet to be matched
+  // by, so every pass above leaves it bare. It was left to the panel's own copy of the message
+  // the owner sent, which a panel switch or a refresh throws away: the owner's latest message
+  // vanished for as long as the worker ran, which for a goal turn is hours.
+  //
+  // Claimed only where the position is certain, as everywhere here: the NEWEST run is the one
+  // still running, it is the only run left without an answer or a prompt, and the transcript's
+  // LAST exchange is unclaimed. Cursor writes the prompt into the transcript when the run
+  // starts, so that exchange is this run's -- its answer may already be partly written, which
+  // is why it is not required to be empty. A steer folded into the run is already claimed as a
+  // mid-turn message, and a steer filed as its own run leaves the run it interrupted without an
+  // answer too, so neither reaches this.
+  const newest = runs.at(-1);
+  const last = exchanges.length - 1;
+  if (newest !== undefined && turnStatus(newest.status) === "inProgress"
+    && unanswered.length === 1 && unanswered[0] === newest
+    && last >= 0 && !claimed.has(last) && (exchanges[last]?.request ?? "").length > 0) {
+    claimed.add(last);
+    requests.set(newest.runId, exchanges[last]!.request);
+  }
   return requests;
 }
 

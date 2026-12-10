@@ -734,16 +734,43 @@ test("a live prompt is never captioned onto an older cancelled turn", async () =
   assert.equal(history[1]!.items.length, 0, "the live turn's prompt belongs to the stream, not the store");
 });
 
-test("a running turn alone takes nothing, so the stream's copy stays the only one", async () => {
+// The panel's own copy of a message it sent dies with a panel switch or a refresh, so the turn
+// the owner just started takes its prompt from the transcript -- the only place it is.
+test("the running turn the owner just started shows the message that started it", async () => {
   const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>an earlier question</user_query>"),
+    said("assistant", "an earlier answer"),
     said("user", "<user_query>do the thing</user_query>"),
   ]));
-  const history = await readAgentHistory(
-    store([{ runId: "run-live", turnNumber: 1, status: "running", result: "" }], {}),
-    "agent-1",
-    { transcript },
-  );
-  assert.equal(history[0]!.items.length, 0);
+  const runs = [
+    { runId: "run-0", turnNumber: 1, status: "finished", result: "an earlier answer" },
+    { runId: "run-live", turnNumber: 2, status: "running", result: "" },
+  ];
+  const history = await readAgentHistory(store(runs, {}), "agent-1", { transcript });
+  assert.deepEqual(history[1]!.items.map((item) => item.text), ["do the thing"]);
+
+  // And still once the worker has begun answering, before the run has a result to match.
+  const answering = parseCursorTranscript(jsonl([
+    said("user", "<user_query>an earlier question</user_query>"),
+    said("assistant", "an earlier answer"),
+    said("user", "<user_query>do the thing</user_query>"),
+    said("assistant", "working on it"),
+  ]));
+  const later = await readAgentHistory(store(runs, {}), "agent-1", { transcript: answering });
+  assert.deepEqual(later[1]!.items.filter((item) => item.type === "userMessage").map((item) => item.text), ["do the thing"]);
+  assert.deepEqual(later[0]!.items.filter((item) => item.type === "userMessage").map((item) => item.text), ["an earlier question"]);
+});
+
+test("a running turn that is not the only one without an answer takes nothing", async () => {
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>first</user_query>"),
+    said("user", "<user_query>second</user_query>"),
+  ]));
+  const history = await readAgentHistory(store([
+    { runId: "run-a", turnNumber: 1, status: "running", result: "" },
+    { runId: "run-b", turnNumber: 2, status: "running", result: "" },
+  ], {}), "agent-1", { transcript });
+  assert.deepEqual(history.map((turn) => turn.items.length), [0, 0]);
 });
 
 test("a steer that is still running captions nothing, because the two lists are inverted", async () => {
