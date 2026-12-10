@@ -432,7 +432,7 @@ function matchRequests(runs, exchanges, ownRequest, ownLater = () => []) {
   }
   const newest = runs.at(-1);
   const last = exchanges.length - 1;
-  if (newest !== void 0 && turnStatus(newest.status) === "inProgress" && unanswered.length === 1 && unanswered[0] === newest && last >= 0 && !claimed.has(last) && (exchanges[last]?.request ?? "").length > 0) {
+  if (newest !== void 0 && turnStatus(newest.status) === "inProgress" && unanswered.includes(newest) && unanswered.every((run) => run === newest || turnStatus(run.status) !== "inProgress") && last >= 0 && !claimed.has(last) && (exchanges[last]?.request ?? "").length > 0) {
     claimed.add(last);
     requests.set(newest.runId, exchanges[last].request);
   }
@@ -524,7 +524,9 @@ function summaryOutcome(events) {
     const message = payload.message;
     if (typeof message !== "object" || message === null) continue;
     const type = message.type;
-    if (type === "assistant" || type === "user") return { summarized: false, completed: false };
+    if (type === "assistant" || type === "user" || type === "thinking" || type === "tool_call") {
+      return { summarized: false, completed: false };
+    }
     if (type !== "summary") continue;
     summary = true;
     if (message.status === "completed") completed = true;

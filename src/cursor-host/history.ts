@@ -427,16 +427,21 @@ function matchRequests(
   // vanished for as long as the worker ran, which for a goal turn is hours.
   //
   // Claimed only where the position is certain, as everywhere here: the NEWEST run is the one
-  // still running, it is the only run left without an answer or a prompt, and the transcript's
-  // LAST exchange is unclaimed. Cursor writes the prompt into the transcript when the run
+  // still running, no other run without an answer or a prompt is still running, and the
+  // transcript's LAST exchange is unclaimed. Cursor writes the prompt into the transcript when the run
   // starts, so that exchange is this run's -- its answer may already be partly written, which
   // is why it is not required to be empty. A steer folded into the run is already claimed as a
   // mid-turn message, and a steer filed as its own run leaves the run it interrupted without an
   // answer too, so neither reaches this.
   const newest = runs.at(-1);
   const last = exchanges.length - 1;
+  // Older runs without an answer do not stand in the way once they have SETTLED -- a first run
+  // cancelled before it wrote anything stays in the store forever, and measured on a real worker
+  // it blocked this for every later turn. A second run still going does: then which of them the
+  // last exchange belongs to is not known.
   if (newest !== undefined && turnStatus(newest.status) === "inProgress"
-    && unanswered.length === 1 && unanswered[0] === newest
+    && unanswered.includes(newest)
+    && unanswered.every((run) => run === newest || turnStatus(run.status) !== "inProgress")
     && last >= 0 && !claimed.has(last) && (exchanges[last]?.request ?? "").length > 0) {
     claimed.add(last);
     requests.set(newest.runId, exchanges[last]!.request);
@@ -650,7 +655,15 @@ function summaryOutcome(events: ReadonlyArray<{ payload: unknown }>): {
     // text at all (tool-only, or interrupted right after compacting), which the `assistant` arm
     // alone would still read as a pure boundary and strip the owner's prompt from. Safe by the
     // same evidence: every measured summarize run carries `request`, never `user`.
-    if (type === "assistant" || type === "user") return { summarized: false, completed: false };
+    //
+    // Thinking and tool calls settle it too. Measured on a real worker: a turn that thought and
+    // ran 23 tool calls, compacted its context partway through, and had not written any text yet
+    // -- read as a pure boundary, it was served as a compaction divider while it ran, and the
+    // owner's message that started it vanished with it. A summarize run is never more than
+    // `request`, `status` and `summary`.
+    if (type === "assistant" || type === "user" || type === "thinking" || type === "tool_call") {
+      return { summarized: false, completed: false };
+    }
     if (type !== "summary") continue;
     summary = true;
     if ((message as { status?: unknown }).status === "completed") completed = true;

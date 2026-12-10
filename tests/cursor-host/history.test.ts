@@ -731,7 +731,8 @@ test("a live prompt is never captioned onto an older cancelled turn", async () =
   ], {}), "agent-1", { transcript });
 
   assert.equal(history[0]!.items.length, 0, "the cancelled turn must not claim the live prompt");
-  assert.equal(history[1]!.items.length, 0, "the live turn's prompt belongs to the stream, not the store");
+  assert.deepEqual(history[1]!.items.map((item) => item.text), ["do the thing (live, still running)"],
+    "the live turn shows its own prompt, and only it does");
 });
 
 // The panel's own copy of a message it sent dies with a panel switch or a refresh, so the turn
@@ -1041,6 +1042,50 @@ test("a turn that compacted itself halfway through is still a turn", async () =>
 
   assert.deepEqual(history[0]!.items.map((item) => `${item.type}:${item.text}`),
     ["userMessage:the question", "agentMessage:the answer"]);
+});
+
+// Measured on a real worker: thinking and 23 tool calls, a compaction partway through, and no
+// text yet. Read as a boundary, it showed as a compaction divider and its prompt vanished.
+test("a running turn that compacted before writing any text is still a turn, with its prompt", async () => {
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>an earlier question</user_query>"),
+    said("assistant", "an earlier answer"),
+    said("user", "<user_query>let's create a plan</user_query>"),
+  ]));
+  const history = await readAgentHistory(store(
+    [
+      { runId: "run-0", turnNumber: 1, status: "finished", result: "an earlier answer" },
+      { runId: "run-1", turnNumber: 2, status: "running", result: "" },
+    ],
+    {
+      "run-1": [
+        sdkMessage({ type: "thinking", text: "planning" }),
+        sdkMessage({ type: "tool_call", call_id: "c1", name: "shell", status: "completed" }),
+        sdkMessage({ type: "summary", status: "running" }),
+        sdkMessage({ type: "summary", status: "completed" }),
+      ],
+    },
+  ), "agent-1", { transcript });
+
+  assert.deepEqual(history[1]!.items.map((item) => `${item.type}:${item.text}`), ["userMessage:let's create a plan"]);
+});
+
+// A first run cancelled before it wrote anything stays in the store for good; it must not keep
+// every later running turn from its prompt.
+test("an old settled run without an answer does not keep the running turn from its prompt", async () => {
+  const transcript = parseCursorTranscript(jsonl([
+    said("user", "<user_query>an earlier question</user_query>"),
+    said("assistant", "an earlier answer"),
+    said("user", "<user_query>set a slow watcher</user_query>"),
+  ]));
+  const history = await readAgentHistory(store([
+    { runId: "run-gone", turnNumber: 1, status: "cancelled", result: "" },
+    { runId: "run-0", turnNumber: 2, status: "finished", result: "an earlier answer" },
+    { runId: "run-live", turnNumber: 3, status: "running", result: "" },
+  ], {}), "agent-1", { transcript });
+
+  assert.deepEqual(history[2]!.items.map((item) => item.text), ["set a slow watcher"]);
+  assert.equal(history[0]!.items.length, 0);
 });
 
 // A FAILED SUMMARY IS NOT A BOUNDARY. `status: "error"` is documented as leaving the
