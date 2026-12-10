@@ -71,6 +71,10 @@ test("a panel opened while work is already running is told the current counts", 
   const events: unknown[] = []; const ws = fakeSocket(events);
   bus.add(ws);
   const sub = bus.subscribe(ws, { nickname: "worker", endpointId: "local", threadId: "thread", mappingId: "m1", requestId: crypto.randomUUID() });
+  // Nothing before the server's `worker/subscribed` reply: the panel drops events for a
+  // subscription id it has not been told yet. The server replays the seeded buffer after it.
+  assert.equal(events.length, 0, "seeded, not sent, until the subscription has been acknowledged");
+  bus.replay(sub.subscriptionId, 0);
 
   assert.equal(events.length, 1, "the subscriber is told on arrival, not on the next change");
   assert.deepEqual((events[0] as any).event,
@@ -93,7 +97,8 @@ test("the snapshot follows changes made while nobody was subscribed", () => {
 
   const events: unknown[] = []; const ws = fakeSocket(events);
   bus.add(ws);
-  bus.subscribe(ws, { nickname: "worker", endpointId: "local", threadId: "thread", mappingId: "m1", requestId: crypto.randomUUID() });
+  const sub = bus.subscribe(ws, { nickname: "worker", endpointId: "local", threadId: "thread", mappingId: "m1", requestId: crypto.randomUUID() });
+  bus.replay(sub.subscriptionId, 0);
 
   assert.deepEqual((events[0] as any).event,
     { kind: "tasks-updated", background: 0, subagents: 0, descriptions: [] },
@@ -207,7 +212,8 @@ test("a panel opened mid-turn is handed the current status line, and not after t
   const open = () => {
     const socket = { readyState: 1, bufferedAmount: 0, sent: [] as string[], send(payload: string) { this.sent.push(payload); }, close() {} };
     bus.add(socket as unknown as WebSocket);
-    bus.subscribe(socket as unknown as WebSocket, { nickname: "w", endpointId: "cursor-local", threadId: "t1", mappingId: "m1", requestId: crypto.randomUUID() });
+    const sub = bus.subscribe(socket as unknown as WebSocket, { nickname: "w", endpointId: "cursor-local", threadId: "t1", mappingId: "m1", requestId: crypto.randomUUID() });
+    bus.replay(sub.subscriptionId, 0);
     const events = socket.sent.map((payload) => JSON.parse(payload).event);
     bus.remove(socket as unknown as WebSocket);
     return events;

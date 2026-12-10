@@ -96,8 +96,13 @@ export class WebBus {
     let subscriptionId = randomUUID();
     while (this.subscriptionsById.has(subscriptionId)) subscriptionId = randomUUID();
     const subscription: WorkerSubscription = { ...target, subscriptionId };
+    // Detached while it is seeded below. A socket on the state sends each event at once, and that
+    // is BEFORE the caller has replied `worker/subscribed` -- so the panel received events for a
+    // subscription id it had not been told yet and dropped them, and the seeded status line
+    // reached it only when the worker next said something. Seeded into the replay buffer only;
+    // the caller replays it after the reply.
     const state: SubscriptionState = {
-      subscription, socket, replay: [], replayBytes: 0, latestSeq: 0, droppedThroughSeq: 0,
+      subscription, replay: [], replayBytes: 0, latestSeq: 0, droppedThroughSeq: 0,
     };
     this.subscriptions.set(socket, state);
     this.subscriptionsById.set(subscriptionId, state);
@@ -111,6 +116,7 @@ export class WebBus {
     if (tasks) this.publishSubscription(state, tasks);
     const status = this.workerStatus.get(key);
     if (status) this.publishSubscription(state, status);
+    state.socket = socket;
     return { ...subscription, resumed: false, replayGap: false, latestSeq: state.latestSeq };
   }
 

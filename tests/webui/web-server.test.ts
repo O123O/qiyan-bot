@@ -603,6 +603,36 @@ test("worker history requires the exact active WS subscription and tab switching
   });
 });
 
+// The panel drops events for a subscription id it has not been told yet. The status line a
+// panel is seeded with on arrival was sent INSIDE the subscribe, ahead of the reply naming the
+// subscription, so the panel threw it away and showed nothing until the worker next spoke.
+test("a new subscription is told its id before the status line it is seeded with", async () => {
+  await withServer(async (base, _calls, bus) => {
+    bus.recordWorkerStatus("local", "t1", { kind: "status-updated", turnId: "turn-9", text: "thinking about the mismatch", atMs: 5 });
+    const ws = new WebSocket(`${base.replace("http", "ws")}/ws?token=${TOKEN}`);
+    await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
+    const seen: any[] = [];
+    const status = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("the seeded status line never arrived")), 1_000);
+      ws.on("message", (raw) => {
+        const message = JSON.parse(String(raw));
+        if (message.type !== "worker/subscribed" && message.type !== "worker/event") return;
+        seen.push(message);
+        if (message.type === "worker/event") { clearTimeout(timer); resolve(); }
+      });
+    });
+    ws.send(JSON.stringify({ type: "worker/subscribe", nickname: "payments", requestId: crypto.randomUUID() }));
+    await status;
+
+    assert.deepEqual(seen.map((message) => message.type), ["worker/subscribed", "worker/event"]);
+    assert.equal(seen[1].subscriptionId, seen[0].subscriptionId);
+    assert.equal(seen[1].seq, 1);
+    assert.equal(seen[0].latestSeq, 1);
+    assert.deepEqual(seen[1].event, { kind: "status-updated", turnId: "turn-9", text: "thinking about the mismatch", atMs: 5 });
+    ws.close();
+  });
+});
+
 test("the QiYan foreground can subscribe to native assistant history", async () => {
   await withServer(async (base) => {
     const ws = new WebSocket(`${base.replace("http", "ws")}/ws?token=${TOKEN}`);
