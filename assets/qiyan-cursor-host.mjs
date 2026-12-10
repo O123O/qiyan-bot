@@ -322,6 +322,13 @@ function failureText(run) {
   }
   return `This turn failed${reason === void 0 ? " without a reported reason" : `: ${reason}`}.`;
 }
+function stampedMinute(text2) {
+  const stamp = /<timestamp>([\s\S]*?)<\/timestamp>/iu.exec(text2)?.[1]?.trim();
+  if (!stamp) return void 0;
+  const normalised = stamp.replace(/^[A-Za-z]+,\s*/u, "").replace(/,(\s*\d{1,2}:\d{2})/u, " $1").replace(/\((\w+)\)/u, "$1");
+  const at = Date.parse(normalised);
+  return Number.isFinite(at) ? at : void 0;
+}
 function unwrapRequest(text2, requireQuery) {
   const queries = [...text2.matchAll(/<user_query>([\s\S]*?)<\/user_query>/giu)].map((match) => (match[1] ?? "").trim()).filter((part) => part.length > 0);
   if (queries.length > 0) return queries.join("\n\n");
@@ -350,7 +357,9 @@ function parseCursorTranscript(text2) {
   const exchanges = [];
   for (const entry of lines) {
     if (entry.role === "user") {
-      exchanges.push({ request: unwrapRequest(entryText(entry.message), requireQuery), answers: [] });
+      const text3 = entryText(entry.message);
+      const atMs = stampedMinute(text3);
+      exchanges.push({ request: unwrapRequest(text3, requireQuery), answers: [], ...atMs === void 0 ? {} : { atMs } });
       continue;
     }
     if (entry.role !== "assistant") continue;
@@ -358,7 +367,11 @@ function parseCursorTranscript(text2) {
     const body = entryText(entry.message).trim();
     if (open && body.length > 0) open.answers.push(body);
   }
-  return exchanges.map((exchange) => ({ request: exchange.request, answer: exchange.answers.at(-1) ?? "" }));
+  return exchanges.map((exchange) => ({
+    request: exchange.request,
+    answer: exchange.answers.at(-1) ?? "",
+    ...exchange.atMs === void 0 ? {} : { atMs: exchange.atMs }
+  }));
 }
 function cursorTranscriptPath(input) {
   const file = join("agent-transcripts", input.agentId, `${input.agentId}.jsonl`);
@@ -431,8 +444,14 @@ function matchRequests(runs, exchanges, ownRequest, ownLater = () => []) {
     requests.set(unanswered[0].runId, abandoned[0].exchange.request);
   }
   const newest = runs.at(-1);
-  const last = exchanges.length - 1;
-  if (newest !== void 0 && turnStatus(newest.status) === "inProgress" && unanswered.includes(newest) && unanswered.every((run) => run === newest || turnStatus(run.status) !== "inProgress") && last >= 0 && !claimed.has(last) && (exchanges[last]?.request ?? "").length > 0) {
+  let last = exchanges.length - 1;
+  while (last >= 0 && (exchanges[last]?.request ?? "").length === 0) last -= 1;
+  const minute = (ms) => ms === void 0 ? void 0 : Math.floor(ms / 6e4);
+  const startedMinute = minute(newest === void 0 ? void 0 : epochMs(newest.startedAt) ?? epochMs(newest.createdAt));
+  const previous = runs.at(-2);
+  const previousMinute = minute(previous === void 0 ? void 0 : epochMs(previous.startedAt) ?? epochMs(previous.createdAt));
+  const stamped = minute(exchanges[last]?.atMs);
+  if (newest !== void 0 && turnStatus(newest.status) === "inProgress" && unanswered.includes(newest) && unanswered.every((run) => run === newest || turnStatus(run.status) !== "inProgress") && last >= 0 && !claimed.has(last) && startedMinute !== void 0 && stamped !== void 0 && stamped >= startedMinute && previousMinute !== startedMinute) {
     claimed.add(last);
     requests.set(newest.runId, exchanges[last].request);
   }
