@@ -123,6 +123,9 @@ import { EndpointCatalog } from "./endpoints/catalog.ts";
 import { readProjectRules, writeProjectRules } from "./sessions/project-rules.ts";
 import { ProviderRegistry } from "./endpoints/provider-registry.ts";
 import { CursorRuntime } from "./endpoints/cursor-runtime.ts";
+import { BOT_SECRET_ENV_NAMES } from "./config-source.ts";
+import { PiRuntime } from "./endpoints/pi-runtime.ts";
+import { piAgentDir } from "./pi/session-file.ts";
 import type { CursorSessionEvent } from "./cursor-host/session.ts";
 import { PluginProcess } from "./plugins/process-host.ts";
 import { EndpointBindingStore } from "./endpoints/binding-store.ts";
@@ -217,6 +220,23 @@ const CURSOR_PLUGIN_ENV_PASSTHROUGH = [
   "XDG_CONFIG_HOME", "XDG_DATA_HOME",
 ] as const;
 
+// QiYan's extension for Pi, loaded into every worker's pi with `-e`. Local, like the Cursor host.
+const piExtensionAsset = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/qiyan-pi-extension.mjs");
+
+// What a Pi worker inherits: the bot's environment minus QiYan's own secrets. A denylist, not
+// Cursor's allowlist, because Pi reaches whatever model providers the owner configured, through
+// credentials it may read from any variable (`<PROVIDER>_API_KEY`, cloud SDK chains, proxies);
+// an allowlist would quietly break whichever of those it did not anticipate.
+export function piWorkerEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const passed: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (BOT_SECRET_ENV_NAMES.has(name) || name.startsWith("QIYAN_") || name === "CURSOR_API_KEY") continue;
+    passed[name] = value;
+  }
+  return passed;
+}
+
 function cursorPluginEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const passed: Record<string, string> = {};
   for (const name of CURSOR_PLUGIN_ENV_PASSTHROUGH) {
@@ -267,10 +287,16 @@ export function assistantAccessWarning(mode: BotConfig["assistantSandboxMode"]):
 // web layer fell through to the "is it ssh?" branch, found a local transport, and answered
 // `undefined`. The file explorer renders that as "unknown session", and the host column fell
 // back to printing the endpoint id.
-export function isLocalEndpointId(endpointId: string, localClaudeEndpointId?: string, localCursorEndpointId?: string): boolean {
+export function isLocalEndpointId(
+  endpointId: string,
+  localClaudeEndpointId?: string,
+  localCursorEndpointId?: string,
+  localPiEndpointId?: string,
+): boolean {
   return endpointId === "local"
     || (localClaudeEndpointId !== undefined && endpointId === localClaudeEndpointId)
-    || (localCursorEndpointId !== undefined && endpointId === localCursorEndpointId);
+    || (localCursorEndpointId !== undefined && endpointId === localCursorEndpointId)
+    || (localPiEndpointId !== undefined && endpointId === localPiEndpointId);
 }
 
 // The in-process host that runs local Claude sessions.
@@ -3038,6 +3064,7 @@ export async function buildProductionApp(
   let dashboard!: SessionDashboard;
   let localClaudeEndpointId: string | undefined; // the local Claude endpoint id, if configured (for web file-browse locality)
   let localCursorEndpointId: string | undefined; // the cursor endpoint id, if configured
+  let localPiEndpointId: string | undefined; // the pi endpoint id, if configured
   let webSshRuntimeRoot: string | undefined; // the ssh ControlMaster runtime root (for the web UI's remote file reads)
   let observations!: SessionObservationProcessor;
   let attachments!: AttachmentStore;
@@ -3057,6 +3084,9 @@ export async function buildProductionApp(
   let cursorEndpoint: CursorRuntime | undefined;
   // The Cursor host's stderr in full; see where it is opened. Flushed when the endpoints stop.
   let cursorHostLog: PrivateLogFile | undefined;
+  let piEndpoint: PiRuntime | undefined;
+  // Every worker pi's stderr, in full, for the same reason as the Cursor host's.
+  let piLog: PrivateLogFile | undefined;
   let scheduling: SchedulingService | undefined;
   let workerMemoryWatch: WorkerMemoryWatch | undefined;
   let claudeArchives: ClaudeArchiveStore | undefined;
@@ -3772,6 +3802,21 @@ export async function buildProductionApp(
               : localCursorDef.projectsRoot,
           })
           : undefined;
+        // Pi is local only and singular, for the same reasons as Cursor.
+        const localPiDefs = endpointDefinitions.filter((definition) => definition.provider === "pi");
+        if (localPiDefs.length > 1) {
+          throw new AppError("CONFIGURATION_ERROR", `at most one pi endpoint is allowed; found: ${localPiDefs.map((definition) => definition.id).join(", ")}`);
+        }
+        const localPiDef = localPiDefs[0];
+        localPiEndpointId = localPiDef?.id;
+        const localPiWorkspaces = localPiDef
+          ? new ProjectWorkspacePolicy({
+            ...localWorkspacePolicyOptions,
+            defaultProjectsRoot: localPiDef.projectsRoot.startsWith("~/")
+              ? resolve(localWorkspacePolicyOptions.userHome, localPiDef.projectsRoot.slice(2))
+              : localPiDef.projectsRoot,
+          })
+          : undefined;
         const localClaudeWorkspaces = localClaudeDef
           ? new ProjectWorkspacePolicy({
             ...localWorkspacePolicyOptions,
@@ -4005,6 +4050,53 @@ export async function buildProductionApp(
           }),
         });
         if (localCursorDef) providerRegistry.pin(localCursorDef.id, localCursorDef.provider);
+        // The Pi endpoint, if one is configured: one `pi --mode rpc` child per worker, started on
+        // the worker's first use and stopped when it has been idle a while.
+        piLog = localPiDef === undefined
+          ? undefined
+          : createPrivateLogFile(join(dataDir, "logs", `pi.${safeFileToken(localHostName)}.log`), {
+            onError: () => reportOperationalSafely(report, {
+              level: "warn", code: "private_log_write_failed", component: "pi",
+            }),
+          });
+        let piStderrReportedAt = Number.NEGATIVE_INFINITY;
+        const piRulesFile = localPiDef?.rulesFile?.startsWith("~/")
+          ? resolve(localWorkspacePolicyOptions.userHome, localPiDef.rulesFile.slice(2))
+          : localPiDef?.rulesFile;
+        piEndpoint = localPiDef === undefined ? undefined : new PiRuntime({
+          id: localPiDef.id,
+          command: localPiDef.command ?? "pi",
+          extensionPath: piExtensionAsset,
+          agentDir: piAgentDir(process.env),
+          env: piWorkerEnv(process.env),
+          ...(localPiDef.model === undefined ? {} : { model: localPiDef.model }),
+          ...(piRulesFile === undefined ? {} : { rulesFile: piRulesFile }),
+          onStderr: (line) => {
+            piLog?.write(line);
+            const now = Date.now();
+            if (now - piStderrReportedAt < 60_000) return;
+            piStderrReportedAt = now;
+            reportOperationalSafely(report, { level: "warn", code: "pi_stderr", component: "pi", reason: line });
+          },
+          // Something in the worker's pi asked for an answer nobody is there to give. It was
+          // declined; the owner should know a tool or extension wanted one.
+          onDialogDeclined: (_threadId, method) => reportOperationalSafely(report, {
+            level: "warn", code: "pi_extension_ui_declined", endpoint: localPiDef.id, reason: method,
+          }),
+          // The worker's pi died mid-turn. Its session file is intact; one message resumes it,
+          // exactly as after a QiYan restart.
+          onThreadRuntimeLost: (threadId) => {
+            const found = registry.getByIdentity(localPiDef.id, threadId);
+            if (!found || !scheduling) return;
+            scheduling.enqueueRuntimeRecovery({
+              nickname: found.nickname,
+              endpointId: found.session.endpoint,
+              threadId: found.session.thread_id,
+              mappingId: found.session.mapping_id,
+            }, RUNTIME_RESTART_RESUME_MESSAGE);
+          },
+        });
+        if (localPiDef) providerRegistry.pin(localPiDef.id, localPiDef.provider);
         // Built once at startup from its definition and never rebuilt (a local endpoint change
         // requires a restart), so this is its activation — and the one activation path that does
         // not pass through `createRemote`, since `prepareCandidate` returns builtins early.
@@ -4039,6 +4131,7 @@ export async function buildProductionApp(
           builtinEndpoints: [
             ...(claudeEndpoint ? [claudeEndpoint] : []),
             ...(cursorEndpoint ? [cursorEndpoint] : []),
+            ...(piEndpoint ? [piEndpoint] : []),
           ],
           catalog: endpointCatalog,
           createRemote: async (definition) => {
@@ -4204,7 +4297,7 @@ export async function buildProductionApp(
         // are THIS machine's. Without it the file bridge treated a Cursor worker as remote and
         // tried to ship attachments over ssh to a host that does not exist.
         const isLocalEndpoint = (id: string): boolean =>
-          isLocalEndpointId(id, localClaudeDef?.id, localCursorDef?.id);
+          isLocalEndpointId(id, localClaudeDef?.id, localCursorDef?.id, localPiDef?.id);
         // Reuse the ProjectWorkspacePolicy (and its SshHost + resolved-constant cache) while the
         // endpoint's remote context is unchanged. A new generation installs a fresh RemoteContext
         // (bindProjectEndpoint), so the `=== context` check rebuilds — never handing back a policy
@@ -4214,6 +4307,7 @@ export async function buildProductionApp(
           if (id === "local") return localCodexWorkspaces;
           if (id === localClaudeDef?.id) return localClaudeWorkspaces!;
           if (id === localCursorDef?.id) return localCursorWorkspaces!;
+          if (id === localPiDef?.id) return localPiWorkspaces!;
           await endpointManager.ensureReady(id);
           const context = remoteContexts.get(id);
           if (!context) throw new AppError("ENDPOINT_UNAVAILABLE", `SSH workspace host is unavailable: ${id}`);
@@ -4504,8 +4598,8 @@ export async function buildProductionApp(
         await Promise.all([assistantEndpoint.closeConnection(), endpointManager.closeConnections()]);
         // The Cursor host's last words -- what it said as it stopped -- are the lines most worth
         // keeping. Bounded, so an unresponsive data directory cannot hold up shutdown.
-        if (cursorHostLog) {
-          await Promise.race([cursorHostLog.flush(), new Promise((resolve) => setTimeout(resolve, 2_000).unref())]);
+        for (const log of [cursorHostLog, piLog]) {
+          if (log) await Promise.race([log.flush(), new Promise((resolve) => setTimeout(resolve, 2_000).unref())]);
         }
       },
     },
@@ -4754,7 +4848,7 @@ export async function buildProductionApp(
             || codexRolloutLocations.get(endpointId, threadId) !== undefined;
         },
         host: (id) => {
-          if (isLocalEndpointId(id, localClaudeEndpointId, localCursorEndpointId)) return localHostName;
+          if (isLocalEndpointId(id, localClaudeEndpointId, localCursorEndpointId, localPiEndpointId)) return localHostName;
           return endpointCatalog.definitions().find((definition) => definition.id === id)?.host ?? id;
         },
         // An endpoint that cannot be asked is not on some generation we failed to read: it is not
@@ -4776,13 +4870,13 @@ export async function buildProductionApp(
         userHome: homedir(),
         projectDir: (nickname) => {
           const session = registry.snapshot().sessions[nickname];
-          return session && isLocalEndpointId(session.endpoint, localClaudeEndpointId, localCursorEndpointId) ? session.project_dir : undefined;
+          return session && isLocalEndpointId(session.endpoint, localClaudeEndpointId, localCursorEndpointId, localPiEndpointId) ? session.project_dir : undefined;
         },
         // Transport for a session: local (fs) or remote (ssh host from the endpoint catalog).
         fileTarget: (nickname) => {
           const session = registry.snapshot().sessions[nickname];
           if (!session) return undefined;
-          if (isLocalEndpointId(session.endpoint, localClaudeEndpointId, localCursorEndpointId)) return { transport: "local", projectDir: session.project_dir };
+          if (isLocalEndpointId(session.endpoint, localClaudeEndpointId, localCursorEndpointId, localPiEndpointId)) return { transport: "local", projectDir: session.project_dir };
           const definition = endpointCatalog.definitions().find((d) => d.id === session.endpoint);
           return definition?.transport === "ssh" && definition.host ? { transport: "remote", projectDir: session.project_dir, host: definition.host } : undefined;
         },

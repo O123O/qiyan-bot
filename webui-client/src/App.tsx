@@ -354,7 +354,7 @@ export function App() {
   const liveActivity = liveWorker?.status;
   // Only where there is reasoning to read. Asking any other provider returns an empty list, so
   // showing the toggle everywhere would offer a view that is always empty.
-  const tracesEnabled = liveWorker?.provider === "cursor";
+  const tracesEnabled = liveWorker?.provider === "cursor" || liveWorker?.provider === "pi";
   const [statusNow, setStatusNow] = useState(() => Date.now());
   // Reasoning traces the owner has opened, by turn id. Fetched on demand and kept only for the
   // session: the provider's own store holds them permanently, so caching them here would be a
