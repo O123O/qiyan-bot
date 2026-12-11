@@ -9,6 +9,8 @@ export interface CursorRunResult {
   readonly status?: string;
   readonly request_id?: string;
   readonly usage?: Record<string, unknown>;
+  // `RunResult.error`, "terminal failure details when available" (run.d.ts): `{ message, code? }`.
+  readonly error?: { readonly message?: unknown; readonly code?: unknown };
 }
 
 // Cursor's stream-json events, as observed from the headless CLI and the SDK: `system` (init,

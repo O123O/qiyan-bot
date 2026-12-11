@@ -43,6 +43,8 @@ const TURN: ReadonlyArray<Record<string, unknown>> = [
 ];
 
 const RESULT = "Step three: here are both files.";
+// The SDK's text for a turn it abandoned, as a failed run carries it on both records.
+const FAILURE = "Agent turn stopped after repeated resume attempts made no progress";
 
 // --- the live path ------------------------------------------------------------------------
 //
@@ -67,7 +69,9 @@ class FakeRun implements CursorRun {
   settle(): void {
     this.ended = true;
     const wake = this.wake; this.wake = undefined; wake?.();
-    this.finish?.({ status: this.status, result: RESULT } as unknown as CursorRunResult);
+    this.finish?.({
+      status: this.status, result: RESULT, ...(this.status === "error" ? { error: { message: FAILURE } } : {}),
+    } as unknown as CursorRunResult);
   }
   async *stream(): AsyncIterable<CursorStreamEvent> {
     for (;;) {
@@ -161,7 +165,10 @@ async function liveSplit(runStatus: string): Promise<Split> {
 function storeOf(messages: ReadonlyArray<Record<string, unknown>>, runStatus: string): LocalAgentStoreLike {
   return {
     runs: { list: async () => ({
-      items: [{ runId: "run-1", agentId: "agent-1", turnNumber: 1, status: runStatus, result: RESULT }],
+      items: [{
+        runId: "run-1", agentId: "agent-1", turnNumber: 1, status: runStatus, result: RESULT,
+        ...(runStatus === "error" ? { error: FAILURE } : {}),
+      }],
     }) },
     runEvents: { list: async () => ({
       items: messages.map((message) => ({
@@ -212,20 +219,26 @@ for (const terminal of TERMINALS) {
       live.items.map((item) => [item.text, item.phase]),
       stored.items.map((item) => [item.text, item.phase]),
     );
+    // A failed turn then says it failed, and why, in the SDK's words -- on BOTH paths, after
+    // whatever it had said. Without it, a turn the SDK abandoned after streaming an answer read
+    // as a worker that simply stopped.
+    const failed = terminal.run === "error";
     assert.deepEqual(live.items.map((item) => item.text), [
       "Narrating step one, then reading alpha.txt.",
       "Step two: reading beta.txt now.",
       "Step three: here are both files.",
+      ...(failed ? [`This turn failed: ${FAILURE}.`] : []),
     ]);
     assert.deepEqual(live.items.map((item) => item.phase),
-      [terminal.phase, terminal.phase, terminal.phase]);
+      [terminal.phase, terminal.phase, terminal.phase, ...(failed ? ["final_answer"] : [])]);
 
     // And the ids must agree once the suffix is read off the turn each side names the turn by:
     // the live side keys on the client's turn id, the stored side on the run id, and
     // `rekeyTurn` rewrites one into the other by swapping exactly that prefix.
     const suffix = (id: string): string => id.slice(id.indexOf(":") + 1);
     assert.deepEqual(live.items.map((item) => suffix(item.id)), stored.items.map((item) => suffix(item.id)));
-    assert.deepEqual(stored.items.map((item) => item.id), ["run-1:0", "run-1:1", "run-1:2"]);
+    assert.deepEqual(stored.items.map((item) => item.id),
+      ["run-1:0", "run-1:1", "run-1:2", ...(failed ? ["run-1:failure"] : [])]);
 
     // The reported TURN STATUS is pinned, not compared, because the two views genuinely differ
     // on a failed turn and the difference is deliberate: the contract has no failed terminal,
@@ -237,11 +250,10 @@ for (const terminal of TERMINALS) {
     // rule that out. Pinned here so a change to either collapse is a decision, not a drift.
     //
     // One visible consequence, accepted: a failed turn's text delivered LIVE is labelled
-    // `[nickname · interrupted]` by the relay, which tells the owner their work was cut short
-    // when it actually failed. The same turn from the store arrives unlabelled. Closing that
-    // means giving the live side the failure REASON -- `turn/completed` carries the run's
-    // `result`, which `project()` drops today -- after which reporting it `completed` becomes
-    // safe and both views can collapse the same way. Follow-up, not this change.
+    // `[nickname · interrupted]` by the relay. The live side now carries the failure REASON
+    // (the closing "This turn failed: ..." line above), so the owner is told what happened
+    // either way; reporting the live turn `completed` too would now be safe, and is left as a
+    // separate decision.
     assert.equal(live.status, terminal.live);
     assert.equal(stored.status, terminal.storedTurn);
   });

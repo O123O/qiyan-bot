@@ -291,6 +291,15 @@ import { homedir } from "node:os";
 function carriesFinalAnswer(terminal) {
   return terminal !== "interrupted";
 }
+function failureText(reason, expired = false) {
+  const text2 = reason?.trim();
+  const said = text2 === void 0 || text2.length === 0 ? void 0 : text2.replace(/[.\s]+$/u, "");
+  if (expired) return `This turn expired before it finished${said === void 0 ? "" : `: ${said}`}.`;
+  return `This turn failed${said === void 0 ? " without a reported reason" : `: ${said}`}.`;
+}
+function failureItemId(turnId) {
+  return `${turnId}:failure`;
+}
 function runTerminal(status) {
   const value = status.toLowerCase();
   if (value === "finished" || value === "completed" || value === "success") return "completed";
@@ -315,12 +324,8 @@ function endedBadly(status) {
   const terminal = runTerminal(status);
   return terminal !== "completed" && terminal !== "interrupted";
 }
-function failureText(run) {
-  const reason = typeof run.error === "string" && run.error.length > 0 ? run.error : void 0;
-  if (run.status.toLowerCase() === "expired") {
-    return `This turn expired before it finished${reason === void 0 ? "" : `: ${reason}`}.`;
-  }
-  return `This turn failed${reason === void 0 ? " without a reported reason" : `: ${reason}`}.`;
+function runFailureText(run) {
+  return failureText(typeof run.error === "string" ? run.error : void 0, run.status.toLowerCase() === "expired");
 }
 function stampedMinute(text2) {
   const stamp = /<timestamp>([\s\S]*?)<\/timestamp>/iu.exec(text2)?.[1]?.trim();
@@ -681,7 +686,6 @@ async function readAgentHistory(store, agentId, options = {}) {
       });
     }
     const answers = [...own?.answers ?? []];
-    if (answers.length === 0 && endedBadly(run.status)) answers.push({ text: failureText(run) });
     const later = [...own?.later ?? []];
     let laterIndex = 0;
     const pushLater = (message) => {
@@ -724,6 +728,9 @@ async function readAgentHistory(store, agentId, options = {}) {
       });
     });
     for (const message of later) pushLater(message);
+    if (endedBadly(run.status)) {
+      items.push({ type: "agentMessage", id: failureItemId(run.runId), text: runFailureText(run), phase: "final_answer" });
+    }
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
     const completedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? startedAt;
     turns.push({
@@ -895,6 +902,7 @@ var CursorSession = class {
   async consume(run, uuid) {
     let status = "failed";
     let result;
+    let failure;
     try {
       for await (const event of run.stream()) {
         this.project(event);
@@ -902,13 +910,16 @@ var CursorSession = class {
       const outcome = await run.wait();
       result = outcome;
       status = terminalStatus(outcome.status);
+      const message = outcome.error?.message;
+      if (typeof message === "string" && message.length > 0) failure = message;
     } catch (error) {
       status = this.closed ? "interrupted" : "failed";
+      failure = error instanceof Error ? error.message : String(error);
       this.emit({
         type: "session/error",
         sessionId: this.options.sessionId,
         at: this.now,
-        message: error instanceof Error ? error.message : String(error)
+        message: failure
       });
     } finally {
       this.run = void 0;
@@ -924,7 +935,8 @@ var CursorSession = class {
         uuid,
         status,
         ...run.id ? { runId: run.id } : {},
-        ...result === void 0 ? {} : { result }
+        ...result === void 0 ? {} : { result },
+        ...status === "failed" && failure !== void 0 ? { error: failure } : {}
       });
     }
   }

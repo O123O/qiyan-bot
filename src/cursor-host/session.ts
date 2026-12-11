@@ -25,7 +25,9 @@ export type CursorSessionEvent =
   // knowing the id only at completion left that read's half-written answer under the run id,
   // where nothing ever replaced it.
   | { type: "turn/accepted"; sessionId: string; at: number; uuid: string; runId?: string }
-  | { type: "turn/completed"; sessionId: string; at: number; uuid?: string; runId?: string; status: "completed" | "failed" | "interrupted"; result?: Record<string, unknown> }
+  // `error` is why a FAILED turn failed, in the SDK's words: the run result's `error.message`, or
+  // the exception the stream ended in. Absent for any other ending.
+  | { type: "turn/completed"; sessionId: string; at: number; uuid?: string; runId?: string; status: "completed" | "failed" | "interrupted"; result?: Record<string, unknown>; error?: string }
   | { type: "content/assistant"; sessionId: string; at: number; message: Record<string, unknown> }
   // A tool the model ran. Forwarded because it is the ONLY message boundary Cursor gives:
   // the SDK streams token-level deltas with no message id (`SDKAssistantMessage.message` is
@@ -281,6 +283,7 @@ export class CursorSession {
   private async consume(run: CursorRun, uuid: string): Promise<void> {
     let status: "completed" | "failed" | "interrupted" = "failed";
     let result: Record<string, unknown> | undefined;
+    let failure: string | undefined;
     try {
       for await (const event of run.stream()) {
         this.project(event);
@@ -288,11 +291,14 @@ export class CursorSession {
       const outcome = await run.wait();
       result = outcome as Record<string, unknown>;
       status = terminalStatus(outcome.status);
+      const message = outcome.error?.message;
+      if (typeof message === "string" && message.length > 0) failure = message;
     } catch (error) {
       status = this.closed ? "interrupted" : "failed";
+      failure = error instanceof Error ? error.message : String(error);
       this.emit({
         type: "session/error", sessionId: this.options.sessionId, at: this.now,
-        message: error instanceof Error ? error.message : String(error),
+        message: failure,
       });
     } finally {
       this.run = undefined;
@@ -308,6 +314,7 @@ export class CursorSession {
         type: "turn/completed", sessionId: this.options.sessionId, at: this.now, uuid, status,
         ...(run.id ? { runId: run.id } : {}),
         ...(result === undefined ? {} : { result }),
+        ...(status === "failed" && failure !== undefined ? { error: failure } : {}),
       });
     }
   }

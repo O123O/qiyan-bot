@@ -267,6 +267,44 @@ test("a run that fails still settles the turn, as failed", async () => {
   );
 });
 
+// Why it failed travels with the terminal, in the SDK's own words: the runtime ends the turn with
+// "This turn failed: <reason>." Before, the reason was dropped here, and a turn the SDK abandoned
+// after repeated stream failures reached the owner as a worker that had simply stopped.
+test("a failed run's reason travels with its terminal, whether the result or the stream says it", async () => {
+  const fake = sdk();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  const events: CursorSessionEvent[] = [];
+  cursor.subscribe((event) => events.push(event));
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+
+  await cursor.send("s1", "turn-1", "hello");
+  fake.agents[0]!.runs[0]!.settle({
+    status: "error", error: { message: "Agent turn stopped after repeated resume attempts made no progress" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  await cursor.send("s1", "turn-2", "again");
+  const second = fake.agents[0]!.runs[1]!;
+  // The run ends in an exception instead of a result: the host is already reading its stream, so
+  // the throw comes from `wait()` once that stream ends.
+  second.wait = async () => { throw new Error("socket hang up"); };
+  second.settle({ status: "finished" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  await cursor.send("s1", "turn-3", "fine");
+  fake.agents[0]!.runs[2]!.settle({ status: "finished", error: { message: "ignored on success" } });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  assert.deepEqual(
+    events.flatMap((event) => event.type === "turn/completed" ? [[event.uuid, event.status, event.error]] : []),
+    [
+      ["turn-1", "failed", "Agent turn stopped after repeated resume attempts made no progress"],
+      ["turn-2", "failed", "socket hang up"],
+      ["turn-3", "completed", undefined],
+    ],
+  );
+});
+
 test("closing a session cancels its run and settles the turn as interrupted", async () => {
   const { host: cursor, fake, events } = host();
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });

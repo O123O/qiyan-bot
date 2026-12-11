@@ -29,6 +29,25 @@ export function carriesFinalAnswer(terminal: CursorTerminal): boolean {
   return terminal !== "interrupted";
 }
 
+// The sentence a failed turn ends with, in both views, under one id (`failureItemId`).
+//
+// It is added even when the turn said things first. A turn the SDK abandons after repeated stream
+// failures has usually streamed an answer -- sometimes several replays of one -- and the owner who
+// received those, with no line saying the turn then failed and why, saw a worker that simply
+// stopped: a goal still active and nothing running. The reason is the SDK's own text.
+export function failureText(reason: string | undefined, expired = false): string {
+  const text = reason?.trim();
+  const said = text === undefined || text.length === 0 ? undefined : text.replace(/[.\s]+$/u, "");
+  if (expired) return `This turn expired before it finished${said === undefined ? "" : `: ${said}`}.`;
+  return `This turn failed${said === undefined ? " without a reported reason" : `: ${said}`}.`;
+}
+
+// `<turn>:failure`: the stored view writes it under the run id, the live view under the turn id it
+// re-keys that run to, so the panel's merge-by-id folds the two into one row.
+export function failureItemId(turnId: string): string {
+  return `${turnId}:failure`;
+}
+
 // THE one mapping from a status string to a terminal, for every spelling either the SDK's run
 // result or the local store uses. There were three of these -- here, `terminalStatus` in
 // session.ts and `turnStatus` in history.ts -- each with its own default, which is how the

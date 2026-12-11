@@ -2,7 +2,7 @@ import { AppError } from "../core/errors.ts";
 import type { CursorCheckpointStoreLike } from "./goal.ts";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { carriesFinalAnswer, runInProgress, runTerminal } from "./terminal.ts";
+import { carriesFinalAnswer, failureItemId, failureText, runInProgress, runTerminal } from "./terminal.ts";
 
 // A Cursor agent's own conversation, read from the SDK's local store.
 //
@@ -148,12 +148,8 @@ function endedBadly(status: string): boolean {
 // silence. The contract has no "failed" terminal, so the reason has to go into the text — this
 // project's rule is success or failure WITH A REASON, and a terminal that renders as nothing is
 // exactly the "maybe" it forbids. The store carries one: `LocalAgentRunDocument.error`.
-function failureText(run: RunDocument): string {
-  const reason = typeof run.error === "string" && run.error.length > 0 ? run.error : undefined;
-  if (run.status.toLowerCase() === "expired") {
-    return `This turn expired before it finished${reason === undefined ? "" : `: ${reason}`}.`;
-  }
-  return `This turn failed${reason === undefined ? " without a reported reason" : `: ${reason}`}.`;
+function runFailureText(run: RunDocument): string {
+  return failureText(typeof run.error === "string" ? run.error : undefined, run.status.toLowerCase() === "expired");
 }
 
 // One committed exchange in Cursor's own transcript: what the owner asked, and the last thing
@@ -948,7 +944,6 @@ export async function readAgentHistory(
       });
     }
     const answers = [...(own?.answers ?? [])];
-    if (answers.length === 0 && endedBadly(run.status)) answers.push({ text: failureText(run) });
     // EVERY message of a finished turn is phased `final_answer`, not just the last.
     //
     // The phase is what the relay delivers on: it takes the `final_answer` items and posts one
@@ -1000,6 +995,11 @@ export async function readAgentHistory(
       });
     });
     for (const message of later) pushLater(message);
+    // Last, after whatever the turn said: the reason it then failed. The live view adds the same
+    // sentence under the same id when it settles the turn (see `failureText`).
+    if (endedBadly(run.status)) {
+      items.push({ type: "agentMessage", id: failureItemId(run.runId), text: runFailureText(run), phase: "final_answer" });
+    }
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
     const completedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? startedAt;
     turns.push({
