@@ -43,6 +43,7 @@ import { workerDeliveryNickname } from "./webui/web-reads.ts";
 import { webUiStatePath } from "./webui/webui-state.ts";
 import { ensureWebUiToken } from "./webui/web-token.ts";
 import { AppError, tagObservedOutcome, describeAttemptFailure } from "./core/errors.ts";
+import { createPrivateLogFile } from "./core/private-log-file.ts";
 import { runBackground } from "./core/background.ts";
 import {
   createBackgroundFailureReporter,
@@ -3959,6 +3960,12 @@ export async function buildProductionApp(
         // The Cursor endpoint, if one is configured. Its turns run in a plugin process that is a
         // child of this one, so it is a builtin like the local Claude endpoint rather than
         // something `createRemote` builds.
+        // The host's stderr in full, which the journal cannot hold: it is token-only, so every
+        // line below reaches it as `reason=unknown`. That includes the SDK's own diagnostics --
+        // the only record of why it abandoned a turn (see enableCursorDiagnostics).
+        const cursorHostLog = localCursorDef === undefined
+          ? undefined
+          : createPrivateLogFile(join(dataDir, "logs", "cursor-host.log"));
         cursorEndpoint = localCursorDef === undefined ? undefined : new CursorRuntime({
           id: localCursorDef.id,
           model: localCursorDef.model!,
@@ -3974,9 +3981,12 @@ export async function buildProductionApp(
               if (typeof event.sessionId === "string") handlers.onEvent(event as unknown as CursorSessionEvent);
             },
             onExit: (reason) => { handlers.onExit(reason); },
-            onStderr: (line) => reportOperationalSafely(report, {
-              level: "warn", code: "cursor_plugin_stderr", component: "cursor_host", reason: line,
-            }),
+            onStderr: (line) => {
+              cursorHostLog?.write(line);
+              reportOperationalSafely(report, {
+                level: "warn", code: "cursor_plugin_stderr", component: "cursor_host", reason: line,
+              });
+            },
           }),
         });
         if (localCursorDef) providerRegistry.pin(localCursorDef.id, localCursorDef.provider);

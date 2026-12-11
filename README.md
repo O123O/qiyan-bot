@@ -188,6 +188,7 @@ The assistant also does not inherit home-scoped user skills. Put assistant-only 
 - `<DATA_DIR>/bot.sqlite3`: operations, outbox, events, runtime, observations, and attachment metadata
 - `<DATA_DIR>/sessions.json`: registry v3 with assistant identity and generation-safe worker mappings
 - `<DATA_DIR>/assistant-profile/`: isolated authentication, configuration, and assistant thread storage
+- `<DATA_DIR>/logs/cursor-host.log` (mode 0600, rotated to `.1` at 5 MB): the Cursor host's stderr in full, including the Cursor SDK's own diagnostics (`[AGENT_ERROR_DIAGNOSTICS]` names the request id and failure kind of each attempt it retried or gave up). The journal records only `event=cursor_plugin_stderr`, because it never takes free text
 - `<assistant-workdir>/AGENTS.md`: managed assistant policy
 - `<assistant-workdir>/AGENTS.append.md`: optional user-owned additions composed into the managed policy on startup
 - `<assistant-workdir>/assistant-context.json`: mode-0400 real-home/QiYan-home context
