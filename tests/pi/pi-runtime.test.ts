@@ -474,3 +474,36 @@ test("a steer Pi rewrote before queueing is still rescued under its own id", asy
   assert.equal(answer.turnId, "c-1");
   await runtime.closeConnection();
 });
+
+test("a turn that finished as its pi exited reads as finished, though a replacement already started", async () => {
+  const { runtime, started, notifications, lost } = await setup();
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  pi.running = false;
+  await runtime.request("thread/name/set", { threadId, name: "x" });
+  pi.emit({ type: "message_end", message: assistant("the answer") });
+  pi.emit({ type: "agent_settled", aborted: false });
+  pi.options.onExit("exit_0");
+  const completed = notifications.filter(([method]) => method === "turn/completed").map(([, params]) => params.turn);
+  assert.equal(completed.length, 1);
+  assert.equal(completed[0].status, "completed");
+  assert.equal(completed[0].items[0].phase, "final_answer");
+  assert.deepEqual(lost, []);
+  await runtime.closeConnection();
+});
+
+test("a steer in flight across the owner's interrupt and a new turn lands in the new turn, untouched", async () => {
+  const { runtime, started } = await setup();
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  pi.answers.steer = async () => {
+    pi.emit({ type: "agent_settled", aborted: true });
+    await runtime.request("turn/start", { threadId, clientUserMessageId: "t-2", input: "next" });
+    return undefined;
+  };
+  const answer = await runtime.request<any>("turn/steer", { threadId, input: "more", clientUserMessageId: "c-1" });
+  await settleTicks();
+  assert.equal(answer.turnId, "t-2");
+  assert.ok(!pi.sent().slice(pi.sent().indexOf("prompt:next")).includes("clear_queue"), "t-2's queue is left alone");
+  await runtime.closeConnection();
+});
