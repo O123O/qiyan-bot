@@ -383,13 +383,12 @@ export class PiRuntime implements ManagedAppServerEndpoint {
         throw error;
       }
       if (state.running === running || fromRescue) return { turnId: running };
-      if (state.abortedTurn === running && state.running !== undefined) {
-        // Pi queued it into the run the owner has started since; that is where it lands.
-        return { turnId: state.running };
-      }
       if (state.abortedTurn === running) {
-        // The owner stopped the turn this was for while it was in flight: taken back, not run.
-        await pi.request({ type: "clear_queue" }).catch(() => undefined);
+        // The owner stopped the turn this was for while it was in flight. The interrupt's own
+        // `clear_queue` (`discardSteers`) was written after this steer, so Pi no longer holds it --
+        // even if the owner has started a new turn since; it is never claimed for that turn. The
+        // queue is cleared again only when no turn runs, or a new turn's own steers would go too.
+        if (state.running === undefined) await pi.request({ type: "clear_queue" }).catch(() => undefined);
         state.steeringQueued = 0;
         removeSteer(state, steer);
         await this.withdrawSteer(pi, clientId);

@@ -492,7 +492,7 @@ test("a turn that finished as its pi exited reads as finished, though a replacem
   await runtime.closeConnection();
 });
 
-test("a steer in flight across the owner's interrupt and a new turn lands in the new turn, untouched", async () => {
+test("a steer in flight across the owner's interrupt is refused, and a new turn's queue is left alone", async () => {
   const { runtime, started } = await setup();
   const { threadId, pi } = await started();
   await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
@@ -501,9 +501,11 @@ test("a steer in flight across the owner's interrupt and a new turn lands in the
     await runtime.request("turn/start", { threadId, clientUserMessageId: "t-2", input: "next" });
     return undefined;
   };
-  const answer = await runtime.request<any>("turn/steer", { threadId, input: "more", clientUserMessageId: "c-1" });
+  // The interrupt's discard cleared it from Pi's queue: it is in no turn, so the caller is told to resend.
+  await assert.rejects(runtime.request("turn/steer", { threadId, input: "more", clientUserMessageId: "c-1" }),
+    (error: unknown) => error instanceof AppError && error.code === "OPERATION_CONFLICT");
   await settleTicks();
-  assert.equal(answer.turnId, "t-2");
+  assert.ok(pi.sent().includes("prompt:/qiyan-steer cancel c-1"));
   assert.ok(!pi.sent().slice(pi.sent().indexOf("prompt:next")).includes("clear_queue"), "t-2's queue is left alone");
   await runtime.closeConnection();
 });
