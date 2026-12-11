@@ -161,7 +161,7 @@ export function createQiyanExtension(clock: ExtensionClock = { now: () => Date.n
 
     // The loop. Pi calls this once a run has nothing left to do on its own; returning `continue` gives
     // it one more request, with the reminder below as its newest context.
-    pi.on("agent_before_settle", (event: { outcome?: string; entries?: unknown[]; context?: { canContinue?: boolean } }) => {
+    pi.on("agent_before_settle", (event: { outcome?: string; entries?: unknown[] }) => {
       const tools = lapTools;
       const updated = lapGoalUpdated;
       resetLap();
@@ -181,7 +181,10 @@ export function createQiyanExtension(clock: ExtensionClock = { now: () => Date.n
           continue: false,
         };
       }
-      if (event.context?.canContinue === false) return undefined;
+      // No `event.context.canContinue` check here: Pi builds that context from the drafts proposed
+      // so far -- none, for this handler -- and a lap that ended on an assistant reply always reads
+      // as unable to continue. Pi judges the context again AFTER applying these drafts, where the
+      // continuation message below is the newest entry; that is the check that counts.
       const next: GoalRecord = { ...goal, continuations: goal.continuations + 1, updatedAt: clock.now() };
       return {
         entries: [

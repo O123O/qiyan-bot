@@ -96,3 +96,22 @@ test("a real goal runs until the model marks it complete through the extension's
     assert.equal(goal.goal.status, "complete", "the stored goal agrees");
   } finally { await close(); }
 });
+
+// The loop itself: a lap that ends on an ordinary reply must be continued. A goal finished in its
+// first lap would pass the test above without the extension ever continuing anything.
+test("a real goal is continued past a lap that ends on an ordinary reply", { skip: notLive, timeout: 300_000 }, async () => {
+  const { runtime, cwd, notifications, waitFor, close } = await harness();
+  try {
+    const { thread } = await runtime.request<any>("thread/start", { cwd });
+    await runtime.request("thread/goal/set", {
+      threadId: thread.id,
+      objective: "This goal takes exactly two replies. If you have not yet replied ONE in this conversation, reply "
+        + "with only the word ONE and do NOT call any tool. Otherwise reply TWO and then mark this goal complete.",
+    });
+    const complete = () => notifications.some(([method, params]) => method === "thread/goal/updated" && params.goal.status === "complete");
+    await waitFor(complete, 240_000, "the goal to complete");
+    const goal = await runtime.request<any>("thread/goal/get", { threadId: thread.id });
+    assert.equal(goal.goal.status, "complete");
+    assert.ok(goal.goal.continuationCount >= 1, "the extension continued at least once");
+  } finally { await close(); }
+});

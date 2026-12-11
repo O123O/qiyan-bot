@@ -131,7 +131,6 @@ function createQiyanExtension(clock = { now: () => Date.now() }) {
           continue: false
         };
       }
-      if (event.context?.canContinue === false) return void 0;
       const next = { ...goal, continuations: goal.continuations + 1, updatedAt: clock.now() };
       return {
         entries: [

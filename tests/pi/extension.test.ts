@@ -25,10 +25,11 @@ function loaded(branch: PiEntry[] = []) {
     fire,
     command: (name: string, args: string) => commands.get(name)!(args, ctx),
     tool: (name: string, params: unknown) => tools.get(name)!.execute("call-1", params),
-    // A lap: the model runs some tools, then Pi asks whether to settle.
+    // A lap: the model runs some tools, then Pi asks whether to settle. `canContinue: false` is what
+    // Pi really passes when a lap ends on an assistant reply -- the extension must not obey it.
     lap: (outcome = "completed", toolCalls = 1) => {
       for (let index = 0; index < toolCalls; index += 1) fire("tool_execution_start");
-      return fire("agent_before_settle", { outcome, entries: [], continue: false, context: { canContinue: true } }) as
+      return fire("agent_before_settle", { outcome, entries: [], continue: false, context: { canContinue: false } }) as
         { entries: Array<{ type: string; customType: string; data?: any; content?: string }>; continue: boolean } | undefined;
     },
     goal: () => goalOf(appended.map((entry) => ({ type: "custom", customType: entry.customType, data: entry.data }))),
