@@ -1,6 +1,6 @@
 # Design: Pi as a worker provider
 
-Status: draft (revision 1)
+Status: draft (revision 2: review findings H1-H2, M1-M5 and the Lows folded in; see §13)
 
 Goal: QiYan manages [Pi](https://pi.dev) (`@earendil-works/pi-coding-agent`, measured on 1.9.1) workers the
 way it manages Codex, Claude and Cursor ones: create, resume, send, steer, interrupt, compact, set model
@@ -98,16 +98,32 @@ assets/qiyan-pi-extension.ts   the goal loop + turn marker, loaded into every wo
   no marker, so its stored view is keyed `pi:<entryId>` and the panel may show it twice until
   reopened. Defensive only; nothing QiYan ships produces one.
 - `turn/start` on a busy thread is refused `SESSION_BUSY` (one run per session), as Cursor.
-- **Steer** → Pi `steer`. It always lands in the running run, so the result is always
-  `{turnId: running}` — no "resend", no "queued". Steering mode is set to `all` at process start so
-  several steers sent during one tool call arrive together.
-- **Interrupt** → `abort`; the turn settles `interrupted`.
+- **Settings before the marker.** `set_model` / `set_thinking_level` write entries of their own, so
+  they are sent BEFORE `/qiyan-turn`; turns are grouped by marker, never by adjacency (Pi or another
+  extension may still write entries between a marker and its user message).
+- **Steer** → `/qiyan-steer <clientUserMessageId>` (records `custom qiyan.steer {clientId}`) then Pi
+  `steer`; the result is `{turnId: running}`. The record is what lets recovery and the live
+  steer-failure check find the steered `userMessage` by `clientId` (`selectRecoveredSendTurn`,
+  `service.ts` steer catch): the reader gives each `qiyan.steer` clientId to the next user message
+  after it, FIFO. A steer read after Pi's last queue check is left queued when the run settles (Pi's
+  `steer` does not check that a run is streaming); the runtime tracks `queue_update`, and on settle
+  with a non-empty steering queue it `clear_queue`s and runs the leftovers as a new turn it starts
+  itself (first as the prompt, the rest steered in), so the owner's words are never stranded. Steering
+  mode is `all` so several steers sent during one tool call arrive together.
+- **Interrupt** → `/qiyan-goal interrupt` (pauses an active goal: the owner said stop) then `abort`;
+  the turn settles `interrupted`. The pause is QiYan's, NOT the extension's reading of an abort:
+  Pi aborts its own run when it shuts down (`dispose()` → `abort()`), so "abort means pause" would
+  pause every goal on every bot restart.
 - **Settle** on `agent_settled`: `aborted` → interrupted; the last assistant message
-  `stopReason: "error"` → failed (with the shared failure sentence of `cursor-host/terminal.ts`,
-  moved to a provider-neutral module); otherwise completed.
+  `stopReason: "error"` → failed (with the shared failure sentence, now in
+  `endpoints/turn-terminal.ts`); otherwise completed. The extension also records
+  `custom qiyan.settled {turnId, aborted}`, so the FILE knows where a turn ended (§6).
 - **Items.** Pi has real message boundaries. Each assistant message with text becomes one
   `agentMessage` item `<turnId>:<n>`, `n` = ordinal among the turn's text-bearing assistant
-  messages. Live: `text_delta` → `item/agentMessage/delta`, `message_end` → `item/completed`
+  messages — whatever its `stopReason`, since live text is shown before the reason is known (an
+  errored message that streamed text before a retry counts in both views). Compaction items are
+  `<turnId>:compaction:<k>`, `k` = ordinal of the compaction within the turn (the live
+  `compaction_end` carries no entry id). Live: `text_delta` → `item/agentMessage/delta`, `message_end` → `item/completed`
   (phase `response`); settle re-emits all with phase `final_answer`, then `turn/completed`
   (the Cursor contract, so the relay delivers every message). **Stored and live views split by the
   same rule in one shared function**, held by a split-agreement test like Cursor's.
@@ -132,7 +148,18 @@ assets/qiyan-pi-extension.ts   the goal loop + turn marker, loaded into every wo
   running turn is closed (stdin EOF, then SIGTERM after 5 s). The thread stays "loaded" to QiYan, so
   nothing above sees the reaping.
 - **Exit while a turn runs** settles it `interrupted` and drops the process; the next use starts a
-  new one on the same session. This is per thread: one worker's crash is not an endpoint loss.
+  new one on the same session. This is per thread: one worker's crash is not an endpoint loss — so the
+  endpoint-level `RuntimeRestartRecovery` never hears of it. The runtime takes an
+  `onThreadRuntimeLost(threadId)` hook instead, which production-app wires to the same
+  `enqueueRuntimeRecovery(…, RUNTIME_RESTART_RESUME_MESSAGE)`, bounded to 3 per thread per 30 minutes
+  so a `pi` that dies on every start cannot loop.
+- **Current settings are reported without a process.** `thread/start` starts the process eagerly (a
+  deliberate act; it returns Pi's real model and thinking level). `thread/resume` reads the file's last
+  `model_change` / `thinking_level_change`, falling back to the endpoint's configured model; it
+  reports `reasoningEffort` only when known. That is what `currentSessionSettings` observes, and the
+  effort option needs a model to project against.
+- **`model/list`** comes from a short-lived catalogue process (`pi --mode rpc --no-session`), cached
+  for 10 minutes; nothing at startup waits on it.
 - Settings are applied when the process starts and before each prompt: `set_model` (QiYan's model id
   is `<provider>/<modelId>`, split at the first `/`) and `set_thinking_level`. Pi persists both, so
   `settingsPersistNatively: true`.
@@ -148,6 +175,15 @@ active branch (walk `parentId` from the last entry), groups entries into turns a
 keyed `pi:<entryId>`), and maps messages to items by the shared split rule. A failed run ends with
 the failure sentence under `<turnId>:failure`, as Cursor's does. Reads are cached by (size, mtime)
 — `~/.pi` is on NFS here — and served with the same id-cursor paging as Cursor.
+
+A turn ends at its `qiyan.settled` entry. Its status: the runtime's running turn → `inProgress`;
+settled `aborted` → `interrupted`; settled with a final `stopReason: "error"` → `completed` plus the
+failure sentence (Cursor's stored convention); settled otherwise → `completed`; **no settled entry and
+not running → `interrupted`** (cut off by a crash or restart — never `inProgress`, which `latestTurn`
+would adopt as the active turn). A user message after a settled entry with no new marker opens a
+`pi:<entryId>` turn (terminal use); inside a marked, unsettled turn it is a steer. The `:request`
+item of a marked turn carries `clientId = turnId`; steered user messages carry the clientId their
+`qiyan.steer` record gives them (§4).
 
 A running turn's live items and its stored ones share ids by construction (§4), so the panel's
 merge-by-id folds them.
@@ -166,17 +202,20 @@ merge-by-id folds them.
 - **Failures**: an `outcome` of error still continues (Pi already ran its own retries); three
   consecutive failed laps pause the goal with the error as `reason`.
 - **No progress**: three consecutive laps with no tool call and no goal update pause it.
-- **Abort** (`agent_settled.aborted`, i.e. the owner interrupted) pauses an active goal: interrupting
-  a goal turn means "stop", and an active goal with nothing running is the state that stranded a
-  Cursor worker for hours.
+- **Abort** does NOT pause by itself (Pi aborts on its own shutdown, §4). QiYan's interrupt sends
+  `/qiyan-goal interrupt` first, which pauses an active goal with reason "interrupted by the owner".
+- A `tokenBudget` is refused (`UNSUPPORTED_CAPABILITY`), as Cursor does. Clear is recorded as
+  `{cleared: true}`; `goal/get` then answers `null`.
 
 QiYan side: `thread/goal/get` reads the latest `qiyan.goal` entry (the live one from
 `entry_appended` when newer); each `entry_appended` of that type emits `thread/goal/updated` /
 `cleared` at once — no polling. `set` on an idle worker sends the command and then starts a turn
 (`Work toward your goal: …`) carrying pending settings; `resume` likewise; `clear`/`pause` are the
-command alone (they take effect at the next boundary of a running turn). After a QiYan restart an
-`active` goal has no process: `goalNeedsRestartResume: true` makes the existing restart path call
-`thread/goal/set {status: active}`, which starts the continuation turn.
+command alone (they take effect at the next boundary of a running turn). An idle set/resume is
+therefore a TURN, carrying the pending settings: `goalCommandsAreTurns: true`. After a QiYan restart
+an `active` goal has no process: `goalNeedsRestartResume: true` makes `resumeGoalDrivenClaudeWorker`
+enqueue `RUNTIME_RESTART_RESUME_MESSAGE` as an ordinary turn, and the extension continues the goal
+from inside it.
 
 ## 8. Configuration
 
@@ -198,7 +237,7 @@ trusted (`--approve`): the owner chose the project.
 | historySource | `plugin` | the endpoint serves `thread/turns/list` (from the file) |
 | supportsGoals | true | §7 |
 | goalObjectiveRestated | false | the extension stores the text verbatim |
-| goalCommandsAreTurns | false | goal commands are extension commands, not prompts |
+| goalCommandsAreTurns | true | an idle set/resume starts a turn, which must carry pending settings |
 | settingsPersistNatively | true | `model_change` / `thinking_level_change` entries |
 | requiresThreadMaterialization | false | resume recreates an unmaterialized id (§2) |
 | resumeNeedsCwd | true | session lookup is per cwd |
@@ -206,7 +245,7 @@ trusted (`--approve`): the owner chose the project.
 | turnIdIsClientMessageId | true | §4 |
 | settingsSettablePerSession | true | |
 | settableOptions | model, effort | effort = thinking level; values from the model's `thinkingLevelMap` |
-| threadsDiscoverableBySource | false | `threadSource` is not persisted |
+| threadsDiscoverableBySource | false | `threadSource` is not persisted; like Cursor, a resume after restart echoes `threadSource: null`, so adoption by creation nonce only works within the creating process |
 | goalNeedsRestartResume | true | the process dies with QiYan |
 
 `thread/archive` and `thread/tasks/stop` are refused by name (`UNSUPPORTED_CAPABILITY`);
@@ -226,6 +265,16 @@ implementation replaces spawn with connect. Out of scope here.
   pipe). A session also opened in a terminal at the same time is unsupported, as for every provider.
 - **Lazy file** (§2): a goal set on a never-used worker exists only in memory until the turn that
   starts right after it writes the first message; the runtime reads the live value meanwhile.
+
+## 13. Review record
+
+Revision 2 answers the design review: H1 (shutdown abort paused goals) → explicit
+`/qiyan-goal interrupt`; H2 (no turn end in the file; steers split turns) → `qiyan.settled` and
+marker-scoped steers; M1 (steers not correlatable) → `qiyan.steer` clientIds; M2 (steer stranded at
+the settle boundary) → queue tracking + `clear_queue` + resend; M3 → `goalCommandsAreTurns: true`;
+M4 (settings never observed with lazy processes) → eager start / file read; M5 (per-thread crash
+triggers no resume) → `onThreadRuntimeLost`. Lows: settings before the marker, the split rule counts
+every text-bearing message, derivable compaction ids, `tokenBudget` refused, cached `model/list`.
 
 ## 12. Implementation plan
 
