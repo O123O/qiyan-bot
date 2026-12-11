@@ -57,14 +57,21 @@ test("a writer that falls behind drops lines and says how many, instead of growi
   assert(!text.includes("line 5"));
 });
 
-test("a log that cannot be written never throws to the caller", async (t) => {
+test("a log that cannot be written never throws, and says so once per run of failures", async (t) => {
   const dir = await scratch(t);
   // A path under a regular file: mkdir fails on every attempt.
   const blocker = join(dir, "file");
   const first = createPrivateLogFile(blocker, { now: fixed });
   first.write("x");
   await first.flush();
-  const log = createPrivateLogFile(join(blocker, "nested", "x.log"), { now: fixed });
+  const errors: unknown[] = [];
+  const log = createPrivateLogFile(join(blocker, "nested", "x.log"), {
+    now: fixed,
+    onError: (error) => { errors.push(error); throw new Error("a reporter that throws is contained too"); },
+  });
   assert.doesNotThrow(() => log.write("lost"));
   await log.flush();
+  log.write("lost again");
+  await log.flush();
+  assert.equal(errors.length, 1, "a second failure in the same run is not reported again");
 });

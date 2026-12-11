@@ -26,6 +26,9 @@ export interface PrivateLogFileOptions {
   // Lines waiting to be written beyond this are dropped.
   maxPending?: number;
   now?: () => Date;
+  // Called once when writes start failing, and again only after one has succeeded since. The
+  // failed batch is lost either way; this is how the loss stops being silent.
+  onError?: (error: unknown) => void;
 }
 
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
@@ -40,6 +43,7 @@ export function createPrivateLogFile(path: string, options: PrivateLogFileOption
   let pending: string[] = [];
   let dropped = 0;
   let draining: Promise<void> | undefined;
+  let failing = false;
 
   const drain = async (): Promise<void> => {
     while (pending.length > 0 || dropped > 0) {
@@ -54,8 +58,13 @@ export function createPrivateLogFile(path: string, options: PrivateLogFileOption
         const size = await stat(path).then((info) => info.size, () => 0);
         if (size >= maxBytes) await rename(path, `${path}.1`);
         await appendFile(path, batch.join(""), { mode: 0o600 });
-      } catch {
+        failing = false;
+      } catch (error) {
         // Diagnostics only: a full disk or a vanished directory must not reach the caller.
+        if (!failing) {
+          failing = true;
+          try { options.onError?.(error); } catch { /* the reporter must not break the writer */ }
+        }
       }
     }
   };

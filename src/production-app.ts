@@ -43,7 +43,7 @@ import { workerDeliveryNickname } from "./webui/web-reads.ts";
 import { webUiStatePath } from "./webui/webui-state.ts";
 import { ensureWebUiToken } from "./webui/web-token.ts";
 import { AppError, tagObservedOutcome, describeAttemptFailure } from "./core/errors.ts";
-import { createPrivateLogFile } from "./core/private-log-file.ts";
+import { createPrivateLogFile, type PrivateLogFile } from "./core/private-log-file.ts";
 import { runBackground } from "./core/background.ts";
 import {
   createBackgroundFailureReporter,
@@ -3055,6 +3055,8 @@ export async function buildProductionApp(
   let assistantEndpoint!: ManagedAppServerEndpoint;
   let claudeEndpoint: ClaudeCodeRuntime | undefined;
   let cursorEndpoint: CursorRuntime | undefined;
+  // The Cursor host's stderr in full; see where it is opened. Flushed when the endpoints stop.
+  let cursorHostLog: PrivateLogFile | undefined;
   let scheduling: SchedulingService | undefined;
   let workerMemoryWatch: WorkerMemoryWatch | undefined;
   let claudeArchives: ClaudeArchiveStore | undefined;
@@ -3962,10 +3964,20 @@ export async function buildProductionApp(
         // something `createRemote` builds.
         // The host's stderr in full, which the journal cannot hold: it is token-only, so every
         // line below reaches it as `reason=unknown`. That includes the SDK's own diagnostics --
-        // the only record of why it abandoned a turn (see enableCursorDiagnostics).
-        const cursorHostLog = localCursorDef === undefined
+        // the only record of why it abandoned a turn (see enableCursorDiagnostics). Named per
+        // machine: the data directory can be shared over NFS, and two bots appending to and
+        // rotating one file would interleave lines and rename each other's logs away.
+        cursorHostLog = localCursorDef === undefined
           ? undefined
-          : createPrivateLogFile(join(dataDir, "logs", "cursor-host.log"));
+          : createPrivateLogFile(join(dataDir, "logs", `cursor-host.${safeFileToken(localHostName)}.log`), {
+            onError: () => reportOperationalSafely(report, {
+              level: "warn", code: "private_log_write_failed", component: "cursor_host",
+            }),
+          });
+        // One journal line per minute at most. A single SDK diagnostic is a dozen-plus stderr
+        // lines (it prints whole error objects), each of which would otherwise be its own
+        // `reason=unknown` event; the journal only needs to know the file has something new.
+        let cursorStderrReportedAt = Number.NEGATIVE_INFINITY;
         cursorEndpoint = localCursorDef === undefined ? undefined : new CursorRuntime({
           id: localCursorDef.id,
           model: localCursorDef.model!,
@@ -3983,6 +3995,9 @@ export async function buildProductionApp(
             onExit: (reason) => { handlers.onExit(reason); },
             onStderr: (line) => {
               cursorHostLog?.write(line);
+              const now = Date.now();
+              if (now - cursorStderrReportedAt < 60_000) return;
+              cursorStderrReportedAt = now;
               reportOperationalSafely(report, {
                 level: "warn", code: "cursor_plugin_stderr", component: "cursor_host", reason: line,
               });
@@ -4487,6 +4502,11 @@ export async function buildProductionApp(
         for (const timer of reconnectTimers.values()) clearTimeout(timer);
         reconnectTimers.clear();
         await Promise.all([assistantEndpoint.closeConnection(), endpointManager.closeConnections()]);
+        // The Cursor host's last words -- what it said as it stopped -- are the lines most worth
+        // keeping. Bounded, so an unresponsive data directory cannot hold up shutdown.
+        if (cursorHostLog) {
+          await Promise.race([cursorHostLog.flush(), new Promise((resolve) => setTimeout(resolve, 2_000).unref())]);
+        }
       },
     },
     {
@@ -7449,4 +7469,10 @@ function unavailablePrimary(label: string): never {
 function isRetryableWeixinIngressFailure(error: unknown): boolean {
   return authorizationIncident(error) !== undefined || (error instanceof WeixinApiError
     && new Set(["authorization", "rate_limit", "service", "unknown"]).has(error.category));
+}
+
+// A hostname as a file-name part: anything outside [A-Za-z0-9._-] becomes `_`.
+function safeFileToken(value: string): string {
+  const token = value.replace(/[^A-Za-z0-9._-]/gu, "_").replace(/^\.+/u, "_");
+  return token.length > 0 ? token.slice(0, 64) : "host";
 }
