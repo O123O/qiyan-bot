@@ -1,0 +1,1001 @@
+import { EventEmitter } from "node:events";
+import { randomUUID } from "node:crypto";
+import { readdir, readFile } from "node:fs/promises";
+import { extname, join } from "node:path";
+import { AppError } from "../core/errors.ts";
+import type { PermissionBlockedEvent } from "../app-server/managed-endpoint.ts";
+import { PiProcess, type PiEvent, type PiProcessOptions } from "../pi/rpc-process.ts";
+import {
+  agentItemId, compactionItemId, findSessionFile, GOAL_ENTRY, goalOf, listSessions, messageText, parseGoal,
+  readSessionEntries, saysSomething, sessionDir, terminalOf, traceOf, turnsOf,
+  type PiEntry, type PiGoal, type PiHistoryTurn, type PiMessage, type PiSessionSummary,
+} from "../pi/session-file.ts";
+import { carriesFinalAnswer, failureItemId, failureText, type TurnTerminal } from "./turn-terminal.ts";
+import type { EndpointLossKind, ManagedAppServerEndpoint } from "./types.ts";
+
+// A Pi endpoint, speaking the app-server surface the dispatcher above already knows.
+// Design: docs/development/pi-provider-design.md.
+//
+// Each worker is one `pi --mode rpc` child, started when it is first needed and closed when idle.
+// Three choices carry most of the weight:
+//
+//   - **A thread IS a Pi session**, under an id QiYan chooses (`--session-id`). QiYan stores no
+//     mapping, and the owner's own `pi --resume` in that project lists the same session.
+//   - **A turn id is the caller's `clientUserMessageId`**, written into the session by QiYan's
+//     extension (`/qiyan-turn`) before the prompt, so the stored turn carries the id its live twin used.
+//   - **History, goals and the session list are read from Pi's file**, never from a process: an idle
+//     worker whose `pi` was reaped, or one QiYan has just restarted beside, still answers.
+
+export interface PiProcessLike {
+  start(): Promise<void>;
+  request<T = unknown>(command: Record<string, unknown> & { type: string }): Promise<T>;
+  close(graceMs?: number): Promise<void>;
+  readonly running: boolean;
+}
+
+export interface PiRuntimeOptions {
+  readonly id: string;
+  // The `pi` executable.
+  readonly command: string;
+  // Arguments before Pi's own, for a `command` that is an interpreter (tests run a script with node).
+  readonly commandArgs?: readonly string[];
+  // assets/qiyan-pi-extension.mjs: loaded into every worker.
+  readonly extensionPath: string;
+  // Pi's agent directory (`PI_CODING_AGENT_DIR` or ~/.pi/agent); sessions live under it.
+  readonly agentDir: string;
+  // `<provider>/<modelId>` for a new worker; Pi's own default when absent.
+  readonly model?: string;
+  // The owner's standing instructions, appended to every worker's system prompt.
+  readonly rulesFile?: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly createProcess?: (options: PiProcessOptions) => PiProcessLike;
+  readonly onStderr?: (line: string) => void;
+  readonly onDialogDeclined?: (threadId: string, method: string) => void;
+  // A worker's `pi` died while it was running a turn. Wired to the same runtime-recovery message an
+  // endpoint loss sends: a per-worker crash is not an endpoint loss, so nothing else would notice.
+  readonly onThreadRuntimeLost?: (threadId: string) => void;
+  readonly now?: () => number;
+  readonly idleReapMs?: number;
+  readonly catalogTtlMs?: number;
+  readonly requestTimeoutMs?: number;
+}
+
+type Item = { type: string; id: string; text: string; phase: string; content?: unknown; clientId?: string; atMs?: number };
+
+interface ThreadState {
+  cwd: string;
+  // The caller's creation nonce, echoed on every view; held in memory (Pi has nowhere to put it).
+  threadSource?: string | undefined;
+  process?: PiProcessLike | undefined;
+  starting?: Promise<PiProcessLike> | undefined;
+  // Calls in flight against the process; it is not reaped while any are.
+  busy: number;
+  reapTimer?: NodeJS.Timeout | undefined;
+  // The running turn, if any. One run per session.
+  running?: string | undefined;
+  // Events that arrived before `turn/started` was announced, replayed after it.
+  buffered?: PiEvent[] | undefined;
+  items: Item[];
+  openItemId?: string | undefined;
+  ordinal: number;
+  // User messages seen in the running turn; the first is its prompt, the rest are steers.
+  userMessages: number;
+  lastAssistant?: PiMessage | undefined;
+  lastTurnId?: string | undefined;
+  compactions: Map<string, number>;
+  // Steers sent and not yet seen land, oldest first: their text and id.
+  steers: Array<{ text: string; clientId?: string }>;
+  // Pi's steering queue as last reported.
+  steeringQueued: number;
+  thinking: string;
+  statusAt: number;
+  usage: { input: number; output: number; cacheRead: number; reasoning: number; total: number };
+  model?: { provider: string; id: string; contextWindow?: number | undefined } | undefined;
+  thinkingLevel?: string | undefined;
+  liveGoal?: PiGoal | null | undefined;
+  goalKey?: string | null | undefined;
+  // When this thread's `pi` last died mid-turn: recovery is asked for at most 3 times in 30 minutes.
+  losses: number[];
+}
+
+const IDLE_REAP_MS = 15 * 60_000;
+const CATALOG_TTL_MS = 10 * 60_000;
+const STATUS_THROTTLE_MS = 1_500;
+const MAX_STATUS_CHARS = 300;
+const LOSS_WINDOW_MS = 30 * 60_000;
+const MAX_LOSSES = 3;
+const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
+
+export class PiRuntime implements ManagedAppServerEndpoint {
+  readonly id: string;
+  // Every worker's `pi` is a child of this process and dies with it.
+  readonly daemonless = true;
+  private endpointState: "starting" | "ready" | "unavailable" | "stopped" = "starting";
+  private readonly emitter = new EventEmitter();
+  private readonly threads = new Map<string, ThreadState>();
+  private catalog: { at: number; models: Array<Record<string, unknown>> } | undefined;
+  private catalogLoading: Promise<Array<Record<string, unknown>>> | undefined;
+
+  constructor(private readonly options: PiRuntimeOptions) {
+    this.id = options.id;
+  }
+
+  get state(): "starting" | "ready" | "unavailable" | "stopped" { return this.endpointState; }
+
+  // Nothing to start: each worker's process starts on first need. The endpoint is ready at once.
+  async start(): Promise<void> {
+    if (this.endpointState === "ready") return;
+    this.endpointState = "ready";
+    this.emitter.emit("ready");
+  }
+
+  async closeConnection(): Promise<void> {
+    this.endpointState = "stopped";
+    const closing: Array<Promise<void>> = [];
+    for (const [threadId, state] of this.threads) {
+      if (state.running) this.settle(threadId, state, "interrupted");
+      if (state.reapTimer) clearTimeout(state.reapTimer);
+      if (state.process) closing.push(state.process.close(3_000).catch(() => undefined));
+    }
+    this.threads.clear();
+    await Promise.all(closing);
+  }
+
+  async shutdownRuntime(): Promise<undefined> {
+    await this.closeConnection();
+    return undefined;
+  }
+
+  async runtimeIdentity(): Promise<undefined> { return undefined; }
+
+  onNotification(listener: (method: string, params: unknown) => void): () => void {
+    this.emitter.on("notification", listener);
+    return () => this.emitter.off("notification", listener);
+  }
+  onReady(listener: () => void): () => void {
+    this.emitter.on("ready", listener);
+    return () => this.emitter.off("ready", listener);
+  }
+  onUnavailable(listener: (kind: EndpointLossKind) => void): () => void {
+    this.emitter.on("unavailable", listener);
+    return () => this.emitter.off("unavailable", listener);
+  }
+  onPermissionBlocked(listener: (event: PermissionBlockedEvent) => void): () => void {
+    this.emitter.on("permissionBlocked", listener);
+    return () => this.emitter.off("permissionBlocked", listener);
+  }
+
+  async request<T>(method: string, params: unknown): Promise<T> {
+    if (this.endpointState !== "ready") throw new AppError("ENDPOINT_UNAVAILABLE", `pi endpoint not ready: ${this.id}`);
+    const args = (params ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case "thread/start": return await this.threadStart(args) as T;
+      case "thread/resume": return await this.threadResume(args) as T;
+      case "thread/read": return this.threadView(requireString(args.threadId, "threadId")) as T;
+      case "turn/start": return await this.turnStart(args) as T;
+      case "turn/steer": return await this.turnSteer(args) as T;
+      case "turn/interrupt": return await this.turnInterrupt(args) as T;
+      case "thread/unsubscribe": return await this.threadUnsubscribe(args) as T;
+      case "thread/compact/start": return await this.compactStart(args) as T;
+      case "thread/name/set": return await this.nameSet(args) as T;
+      case "model/list": return await this.modelList() as T;
+      case "thread/list": return await this.threadList(args) as T;
+      case "thread/turns/list": return await this.turnsList(args) as T;
+      case "thread/turn/trace": return await this.turnTrace(args) as T;
+      case "thread/goal/get": return { goal: wireGoal(await this.readGoal(requireString(args.threadId, "threadId"))), known: true } as T;
+      case "thread/goal/set": return await this.goalSet(args) as T;
+      case "thread/goal/clear": return await this.goalClear(args) as T;
+      // Pi has no archive and no per-task stop: refused by name, so nothing reads a gap as a fact.
+      case "thread/archive":
+      case "thread/unarchive":
+      case "thread/tasks/stop":
+      default:
+        throw new AppError("UNSUPPORTED_CAPABILITY", `pi endpoint does not implement ${method}`);
+    }
+  }
+
+  // ---- Threads ---------------------------------------------------------------------------------
+
+  // The process starts now, not lazily: creating a worker is a deliberate act, and Pi's answer is the
+  // model and thinking level the session REALLY has -- which is what QiYan observes as current.
+  private async threadStart(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const cwd = requireString(params.cwd, "cwd");
+    const threadSource = typeof params.threadSource === "string" ? params.threadSource : undefined;
+    const threadId = randomUUID();
+    const state = this.newState(cwd, threadSource);
+    this.threads.set(threadId, state);
+    try {
+      await this.withProcess(threadId, state, async (pi) => {
+        if (this.options.model) await this.applyModel(pi, state, this.options.model);
+      });
+    } catch (error) {
+      this.threads.delete(threadId);
+      await state.process?.close().catch(() => undefined);
+      throw error;
+    }
+    return this.threadView(threadId);
+  }
+
+  // No process: the file says which model and thinking level the session last used. A worker that
+  // never wrote a file is the empty session it was, and reopens under the same id (design §3).
+  private async threadResume(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const cwd = requireString(params.cwd, "cwd");
+    if (this.threads.has(threadId)) return this.threadView(threadId);
+    const state = this.newState(cwd, undefined);
+    this.threads.set(threadId, state);
+    const entries = await this.readEntries(threadId, state).catch(() => [] as PiEntry[]);
+    const settings = lastSettings(entries);
+    if (settings.model) state.model = settings.model;
+    else if (this.options.model) state.model = splitModel(this.options.model);
+    if (settings.thinkingLevel) state.thinkingLevel = settings.thinkingLevel;
+    // A goal set before QiYan last stopped reaches the panel now, not at the end of the next turn.
+    this.noteGoal(threadId, state, goalOf(entries));
+    return this.threadView(threadId);
+  }
+
+  private async threadUnsubscribe(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.threads.get(threadId);
+    if (!state) return {};
+    this.threads.delete(threadId);
+    if (state.reapTimer) clearTimeout(state.reapTimer);
+    if (state.running) this.settle(threadId, state, "interrupted");
+    await state.process?.close().catch(() => undefined);
+    return {};
+  }
+
+  private threadView(threadId: string): Record<string, unknown> {
+    const state = this.requireThread(threadId);
+    return {
+      thread: {
+        id: threadId,
+        cwd: state.cwd,
+        threadSource: state.threadSource ?? null,
+        itemsView: "full",
+        status: { type: state.running ? "active" : "idle" },
+        turns: [],
+      },
+      ...(state.model ? { model: joinModel(state.model) } : {}),
+      ...(state.thinkingLevel ? { reasoningEffort: state.thinkingLevel } : {}),
+    };
+  }
+
+  // ---- Turns -----------------------------------------------------------------------------------
+
+  private async turnStart(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    const turnId = requireString(params.clientUserMessageId, "clientUserMessageId");
+    const input = await inputToSend(params.input);
+    if (state.running) throw new AppError("SESSION_BUSY", `${threadId} already has a turn in flight`);
+    await this.startRun(threadId, state, turnId, input, {
+      ...(typeof params.model === "string" ? { model: params.model } : {}),
+      ...(typeof params.effort === "string" ? { effort: params.effort } : {}),
+    });
+    return { turn: { id: turnId, status: "inProgress" } };
+  }
+
+  // Claimed synchronously so a second start cannot slip in while this one awaits. Settings first,
+  // then the marker, then the prompt: settings write entries of their own, and the reader groups a
+  // turn by its marker, so nothing a setting writes may land inside the turn before its prompt.
+  private async startRun(
+    threadId: string, state: ThreadState, turnId: string,
+    input: { text: string; images: Array<Record<string, unknown>> },
+    settings: { model?: string; effort?: string },
+  ): Promise<void> {
+    state.running = turnId;
+    state.buffered = [];
+    this.resetTurn(state);
+    try {
+      await this.withProcess(threadId, state, async (pi) => {
+        if (settings.model !== undefined) await this.applyModel(pi, state, settings.model);
+        if (settings.effort !== undefined) {
+          await pi.request({ type: "set_thinking_level", level: settings.effort });
+          state.thinkingLevel = settings.effort;
+        }
+        await pi.request({ type: "prompt", message: `/qiyan-turn ${turnId}` });
+        const accepted = await pi.request<{ disposition?: string }>({
+          type: "prompt", message: input.text, ...(input.images.length > 0 ? { images: input.images } : {}),
+        });
+        if (accepted?.disposition !== "started") {
+          // An extension command the owner typed (`/something`), handled without a run. Nothing will
+          // settle it, so it is refused rather than reported as a turn that never ends.
+          throw new AppError("UNSUPPORTED_CAPABILITY",
+            `pi handled the message without starting a turn (${accepted?.disposition ?? "no disposition"})`);
+        }
+      });
+    } catch (error) {
+      if (state.running === turnId) {
+        state.running = undefined;
+        state.buffered = undefined;
+      }
+      throw error;
+    }
+    this.emit("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
+    const buffered = state.buffered ?? [];
+    state.buffered = undefined;
+    for (const event of buffered) this.project(threadId, state, event);
+  }
+
+  // A steer lands in the running run at its next step boundary. Its id is recorded first, so the
+  // steered message can be found again by it (recovery, the steer-failure check).
+  private async turnSteer(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    const input = await inputToSend(params.input);
+    if (input.text.length === 0) throw new AppError("CONFIGURATION_ERROR", "turn/steer requires input text");
+    const running = state.running;
+    if (!running) throw new AppError("SESSION_IDLE", `${threadId} has no turn to steer`);
+    const expected = typeof params.expectedTurnId === "string" ? params.expectedTurnId : undefined;
+    if (expected !== undefined && expected !== running) {
+      throw new AppError("OPERATION_CONFLICT", `turn ${expected} is no longer running (${running} is); send it as a new turn instead`);
+    }
+    const clientId = typeof params.clientUserMessageId === "string" && params.clientUserMessageId.length > 0
+      ? params.clientUserMessageId : undefined;
+    await this.withProcess(threadId, state, async (pi) => {
+      if (clientId !== undefined) await pi.request({ type: "prompt", message: `/qiyan-steer ${clientId}` });
+      state.steers.push({ text: input.text, ...(clientId === undefined ? {} : { clientId }) });
+      await pi.request({ type: "steer", message: input.text, ...(input.images.length > 0 ? { images: input.images } : {}) });
+    });
+    return { turnId: running };
+  }
+
+  // The owner's interrupt: an active goal is paused FIRST (the owner said stop), then the run is
+  // aborted. The extension does not read an abort as a pause, because Pi aborts on its own shutdown.
+  private async turnInterrupt(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const turnId = requireString(params.turnId, "turnId");
+    const state = this.requireThread(threadId);
+    if (state.running !== turnId) throw new AppError("SESSION_IDLE", `turn ${turnId} is not the running turn on ${threadId}`);
+    await this.withProcess(threadId, state, async (pi) => {
+      await pi.request({ type: "prompt", message: "/qiyan-goal interrupt" });
+      await pi.request({ type: "abort" });
+    });
+    return {};
+  }
+
+  private async compactStart(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    await this.withProcess(threadId, state, async (pi) => { await pi.request({ type: "compact" }); });
+    return {};
+  }
+
+  private async nameSet(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const name = requireString(params.name, "name");
+    const state = this.requireThread(threadId);
+    await this.withProcess(threadId, state, async (pi) => { await pi.request({ type: "set_session_name", name }); });
+    return {};
+  }
+
+  // ---- Reads from the file ---------------------------------------------------------------------
+
+  private async readEntries(threadId: string, state: ThreadState): Promise<PiEntry[]> {
+    const path = await findSessionFile(sessionDir(this.options.agentDir, state.cwd), threadId);
+    return path === undefined ? [] : await readSessionEntries(path);
+  }
+
+  private async turnsList(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    const history = turnsOf(await this.readEntries(threadId, state), state.running ? { runningTurnId: state.running } : {});
+    const ordered = params.sortDirection === "desc" ? [...history].reverse() : history;
+    const limit = typeof params.limit === "number" && params.limit > 0 ? Math.trunc(params.limit) : ordered.length;
+    const offset = decodeHistoryCursor(params.cursor, ordered);
+    const page = ordered.slice(offset, offset + limit);
+    const next = offset + page.length;
+    return {
+      data: page.map((turn) => ({ ...turn, itemsView: "full" })),
+      nextCursor: next < ordered.length ? (page.at(-1)?.id ?? null) : null,
+    };
+  }
+
+  private async turnTrace(params: Record<string, unknown>): Promise<{ entries: Array<{ atMs?: number; text: string }> }> {
+    const threadId = requireString(params.threadId, "threadId");
+    const turnId = requireString(params.turnId, "turnId");
+    const state = this.requireThread(threadId);
+    return { entries: traceOf(await this.readEntries(threadId, state), turnId) };
+  }
+
+  // The sessions Pi holds, for adoption: one project's when a cwd is given, every project's otherwise.
+  private async threadList(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (params.archived === true) return { data: [], nextCursor: null };
+    let rows: PiSessionSummary[];
+    if (typeof params.cwd === "string" && params.cwd.length > 0) {
+      rows = await listSessions(sessionDir(this.options.agentDir, params.cwd));
+    } else {
+      const root = join(this.options.agentDir, "sessions");
+      const dirs = await readdir(root).catch(() => [] as string[]);
+      rows = (await Promise.all(dirs.map((dir) => listSessions(join(root, dir))))).flat()
+        .sort((left, right) => right.updatedAt - left.updatedAt);
+    }
+    const offset = typeof params.cursor === "string" && params.cursor.length > 0 ? Number.parseInt(params.cursor, 10) || 0 : 0;
+    const limit = typeof params.limit === "number" && params.limit > 0 ? Math.trunc(params.limit) : rows.length;
+    const page = rows.slice(offset, offset + limit);
+    return {
+      // `status` idle with no turns, as Cursor's and Claude's discovery rows: a row carries no live
+      // state, the real status is read on resume, and adoption reads `status.type` here.
+      data: page.map((row) => ({
+        id: row.sessionId, cwd: row.cwd ?? "", updatedAt: row.updatedAt, preview: row.preview,
+        status: { type: "idle" as const }, turns: [],
+      })),
+      nextCursor: offset + page.length < rows.length ? String(offset + page.length) : null,
+    };
+  }
+
+  // The account's real catalogue, from a short-lived `pi` with no session, cached: listing models
+  // needs a process, and every worker's option view asks.
+  private async modelList(): Promise<Record<string, unknown>> {
+    const now = this.now();
+    if (this.catalog && now - this.catalog.at < (this.options.catalogTtlMs ?? CATALOG_TTL_MS)) {
+      return { data: this.catalog.models, nextCursor: null };
+    }
+    this.catalogLoading ??= this.loadCatalog().finally(() => { this.catalogLoading = undefined; });
+    return { data: await this.catalogLoading, nextCursor: null };
+  }
+
+  private async loadCatalog(): Promise<Array<Record<string, unknown>>> {
+    const pi = this.spawn(process.cwd(), ["--no-session"], () => undefined, () => undefined);
+    await pi.start();
+    try {
+      const state = await pi.request<{ model?: PiModel }>({ type: "get_state" });
+      const listed = await pi.request<{ models?: PiModel[] }>({ type: "get_available_models" });
+      const configured = this.options.model ?? (state?.model ? joinModel(state.model) : undefined);
+      const models = (listed?.models ?? []).map((model) => modelRow(model, joinModel(model) === configured));
+      this.catalog = { at: this.now(), models };
+      return models;
+    } finally {
+      await pi.close().catch(() => undefined);
+    }
+  }
+
+  // ---- Goals -----------------------------------------------------------------------------------
+
+  private async readGoal(threadId: string): Promise<PiGoal | null> {
+    const state = this.requireThread(threadId);
+    // The live record when this process has seen one: the file can trail it (Pi writes the file at
+    // the first message, so a goal set on a brand-new worker exists only in memory until then).
+    if (state.liveGoal !== undefined) return state.liveGoal;
+    return goalOf(await this.readEntries(threadId, state));
+  }
+
+  // Goal commands are extension commands -- deterministic, not prompts the model interprets. An idle
+  // set or resume then starts a turn to work in, carrying the pending settings, like any turn.
+  private async goalSet(params: Record<string, unknown>): Promise<{ goal: unknown }> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    if (params.tokenBudget !== undefined && params.tokenBudget !== null) {
+      throw new AppError("UNSUPPORTED_CAPABILITY", "pi goals have no token budget");
+    }
+    const objective = typeof params.objective === "string" ? params.objective.trim() : "";
+    const settings = {
+      ...(typeof params.model === "string" ? { model: params.model } : {}),
+      ...(typeof params.effort === "string" ? { effort: params.effort } : {}),
+    };
+    if (objective.length > 0) {
+      await this.goalCommand(threadId, state, `set ${objective}`);
+      if (!state.running) await this.startRun(threadId, state, randomUUID(), { text: `Work toward your goal:\n\n${objective}`, images: [] }, settings);
+      return { goal: wireGoal(await this.readGoal(threadId)) };
+    }
+    const before = await this.readGoal(threadId);
+    if (params.status === "paused") {
+      if (before === null) throw new AppError("CONFIGURATION_ERROR", "this pi worker has no goal to pause");
+      if (before.status !== "active") return { goal: wireGoal(before) };
+      await this.goalCommand(threadId, state, "pause");
+      return { goal: wireGoal(await this.readGoal(threadId)) };
+    }
+    if (params.status !== "active") throw new AppError("CONFIGURATION_ERROR", "thread/goal/set needs an objective, or status active or paused");
+    if (before === null) throw new AppError("CONFIGURATION_ERROR", "this pi worker has no goal to resume");
+    if (before.status === "complete") {
+      throw new AppError("CONFIGURATION_ERROR", "this pi worker's goal is complete; set a new goal instead of resuming it");
+    }
+    if (before.status === "paused") await this.goalCommand(threadId, state, "resume");
+    // Active and idle is the state a crash or restart leaves: the goal needs a turn to run in.
+    if (!state.running) {
+      await this.startRun(threadId, state, randomUUID(), {
+        text: `Continue working toward your goal:\n\n${before.objective}`, images: [],
+      }, settings);
+    }
+    return { goal: wireGoal(await this.readGoal(threadId)) };
+  }
+
+  private async goalClear(params: Record<string, unknown>): Promise<{ goal: null }> {
+    const threadId = requireString(params.threadId, "threadId");
+    const state = this.requireThread(threadId);
+    if ((await this.readGoal(threadId)) !== null) await this.goalCommand(threadId, state, "clear");
+    return { goal: null };
+  }
+
+  // The command's own `entry_appended` arrives before its response, so the live goal is current by
+  // the time this returns.
+  private async goalCommand(threadId: string, state: ThreadState, command: string): Promise<void> {
+    await this.withProcess(threadId, state, async (pi) => {
+      const answer = await pi.request<{ disposition?: string }>({ type: "prompt", message: `/qiyan-goal ${command}` });
+      if (answer?.disposition !== "handled") {
+        throw new AppError("OPERATION_FAILED", "pi did not run QiYan's goal command; is the QiYan extension loaded?");
+      }
+    });
+  }
+
+  private noteGoal(threadId: string, state: ThreadState, goal: PiGoal | null): void {
+    const key = goal === null ? null : `${goal.goalId}\0${goal.status}\0${goal.objective}\0${goal.reason ?? ""}`;
+    if (state.goalKey === key) return;
+    const first = state.goalKey === undefined;
+    state.goalKey = key;
+    if (goal === null) {
+      if (!first) this.emit("thread/goal/cleared", { threadId });
+      return;
+    }
+    this.emit("thread/goal/updated", {
+      threadId,
+      turnId: state.running ?? null,
+      goal: { objective: goal.objective, status: goal.status, updatedAt: goal.updatedAt ?? this.now() },
+    });
+  }
+
+  // Changes the extension makes at a run's boundary (a continuation, a pause for failures or for no
+  // progress) are committed by Pi, not appended, so no `entry_appended` reports them: they are read
+  // back from the file when the run settles.
+  private refreshGoal(threadId: string, state: ThreadState): void {
+    void this.readEntries(threadId, state).then((entries) => {
+      if (this.threads.get(threadId) !== state) return;
+      const goal = goalOf(entries);
+      state.liveGoal = goal;
+      this.noteGoal(threadId, state, goal);
+    }, () => undefined);
+  }
+
+  // ---- Processes -------------------------------------------------------------------------------
+
+  private async withProcess<T>(threadId: string, state: ThreadState, run: (pi: PiProcessLike) => Promise<T>): Promise<T> {
+    state.busy += 1;
+    if (state.reapTimer) { clearTimeout(state.reapTimer); state.reapTimer = undefined; }
+    try {
+      return await run(await this.ensureProcess(threadId, state));
+    } finally {
+      state.busy -= 1;
+      this.scheduleReap(threadId, state);
+    }
+  }
+
+  private async ensureProcess(threadId: string, state: ThreadState): Promise<PiProcessLike> {
+    if (state.process?.running) return state.process;
+    state.starting ??= this.startProcess(threadId, state).finally(() => { state.starting = undefined; });
+    return await state.starting;
+  }
+
+  private async startProcess(threadId: string, state: ThreadState): Promise<PiProcessLike> {
+    const args = [
+      "--approve",
+      "--session-dir", sessionDir(this.options.agentDir, state.cwd),
+      "--session-id", threadId,
+      "-e", this.options.extensionPath,
+      ...(this.options.rulesFile ? ["--append-system-prompt", this.options.rulesFile] : []),
+    ];
+    const pi = this.spawn(state.cwd, args,
+      (event) => {
+        if (this.threads.get(threadId) !== state || state.process !== pi) return;
+        if (state.buffered) state.buffered.push(event); else this.project(threadId, state, event);
+      },
+      (reason) => this.processLost(threadId, state, pi, reason),
+      (method) => this.options.onDialogDeclined?.(threadId, method));
+    await pi.start();
+    state.process = pi;
+    try {
+      // Several steers sent during one tool call arrive together rather than one per step.
+      await pi.request({ type: "set_steering_mode", mode: "all" });
+      const current = await pi.request<{ model?: PiModel; thinkingLevel?: string }>({ type: "get_state" });
+      if (current?.model) state.model = { provider: current.model.provider, id: current.model.id, contextWindow: current.model.contextWindow };
+      if (typeof current?.thinkingLevel === "string") state.thinkingLevel = current.thinkingLevel;
+    } catch (error) {
+      state.process = undefined;
+      await pi.close().catch(() => undefined);
+      throw error;
+    }
+    return pi;
+  }
+
+  private spawn(
+    cwd: string, args: readonly string[],
+    onEvent: (event: PiEvent) => void, onExit: (reason: string) => void, onDeclined?: (method: string) => void,
+  ): PiProcessLike {
+    const options: PiProcessOptions = {
+      command: this.options.command,
+      args: [...(this.options.commandArgs ?? []), "--mode", "rpc", ...args],
+      cwd,
+      env: this.options.env,
+      onEvent,
+      onExit,
+      ...(this.options.onStderr ? { onStderr: this.options.onStderr } : {}),
+      ...(onDeclined ? { onDialogDeclined: (method: string) => onDeclined(method) } : {}),
+      ...(this.options.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: this.options.requestTimeoutMs }),
+    };
+    return this.options.createProcess ? this.options.createProcess(options) : new PiProcess(options);
+  }
+
+  private async applyModel(pi: PiProcessLike, state: ThreadState, model: string): Promise<void> {
+    const target = splitModel(model);
+    if (state.model && state.model.provider === target.provider && state.model.id === target.id) return;
+    const applied = await pi.request<PiModel>({ type: "set_model", provider: target.provider, modelId: target.id });
+    state.model = applied?.provider ? { provider: applied.provider, id: applied.id, contextWindow: applied.contextWindow } : target;
+  }
+
+  // An idle worker's process is closed after a while; the thread stays loaded, and its next use
+  // starts a new one on the same session. Memory goes to workers that are working.
+  private scheduleReap(threadId: string, state: ThreadState): void {
+    if (state.busy > 0 || state.running || !state.process || this.threads.get(threadId) !== state) return;
+    if (state.reapTimer) clearTimeout(state.reapTimer);
+    state.reapTimer = setTimeout(() => {
+      state.reapTimer = undefined;
+      if (state.busy > 0 || state.running || this.threads.get(threadId) !== state) return;
+      const pi = state.process;
+      state.process = undefined;
+      void pi?.close().catch(() => undefined);
+    }, this.options.idleReapMs ?? IDLE_REAP_MS);
+    state.reapTimer.unref?.();
+  }
+
+  // Per thread: one worker's `pi` dying is not the endpoint going away.
+  private processLost(threadId: string, state: ThreadState, pi: PiProcessLike, reason: string): void {
+    if (state.process !== pi) return;
+    state.process = undefined;
+    if (this.threads.get(threadId) !== state) return;
+    const wasRunning = state.running !== undefined;
+    if (state.running) this.settle(threadId, state, "interrupted", `the worker's pi process exited (${reason})`);
+    if (!wasRunning) return;
+    const now = this.now();
+    state.losses = state.losses.filter((at) => now - at < LOSS_WINDOW_MS);
+    if (state.losses.length >= MAX_LOSSES) return;
+    state.losses.push(now);
+    this.options.onThreadRuntimeLost?.(threadId);
+  }
+
+  // ---- Live events -----------------------------------------------------------------------------
+
+  private project(threadId: string, state: ThreadState, event: PiEvent): void {
+    switch (event.type) {
+      case "agent_start": {
+        // A run nobody asked for (a third-party extension). Reported, so it is not invisible; it has
+        // no marker, so its stored view is keyed differently (design §4).
+        if (!state.running) {
+          const turnId = randomUUID();
+          state.running = turnId;
+          this.resetTurn(state);
+          this.emit("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
+        }
+        return;
+      }
+      case "message_update": {
+        const update = event.assistantMessageEvent as { type?: string; delta?: unknown } | undefined;
+        const turnId = state.running;
+        if (!turnId || typeof update?.delta !== "string") return;
+        if (update.type === "text_delta") {
+          let item = state.openItemId === undefined ? undefined : state.items.find((entry) => entry.id === state.openItemId);
+          if (!item) {
+            item = { type: "agentMessage", id: agentItemId(turnId, state.ordinal), text: "", phase: "response" };
+            state.items.push(item);
+            state.openItemId = item.id;
+          }
+          item.text += update.delta;
+          this.emit("item/agentMessage/delta", { threadId, turnId, itemId: item.id, delta: update.delta });
+        } else if (update.type === "thinking_delta") {
+          state.thinking = (state.thinking + update.delta).slice(-MAX_STATUS_CHARS * 4);
+          this.status(threadId, state, state.thinking.trim().split("\n").at(-1) ?? "");
+        }
+        return;
+      }
+      case "message_start": {
+        const message = event.message as PiMessage | undefined;
+        if (message?.role === "assistant") state.thinking = "";
+        return;
+      }
+      case "message_end": {
+        const message = event.message as PiMessage | undefined;
+        const turnId = state.running;
+        if (!message || !turnId) return;
+        if (message.role === "user") {
+          // The first user message of a turn is its prompt; each later one is a steer landing.
+          state.userMessages += 1;
+          if (state.userMessages > 1) state.steers.shift();
+          return;
+        }
+        if (message.role !== "assistant") return;
+        state.lastAssistant = message;
+        this.usage(threadId, state, turnId, message);
+        const open = state.openItemId === undefined ? undefined : state.items.find((entry) => entry.id === state.openItemId);
+        state.openItemId = undefined;
+        // The split rule shared with the stored view (`saysSomething`): one item per assistant message
+        // that says something, numbered among those that do -- so the ids match the file's.
+        if (!saysSomething(message)) {
+          if (open) state.items.splice(state.items.indexOf(open), 1);
+          return;
+        }
+        const item = open ?? { type: "agentMessage", id: agentItemId(turnId, state.ordinal), text: "", phase: "response" };
+        if (!open) state.items.push(item);
+        item.text = messageText(message);
+        state.ordinal += 1;
+        this.emit("item/completed", { threadId, turnId, item: { ...item } });
+        return;
+      }
+      case "tool_execution_start": {
+        const name = typeof event.toolName === "string" ? event.toolName : "tool";
+        this.status(threadId, state, `${name} ${describeArgs(event.args)}`.trim(), true);
+        return;
+      }
+      case "compaction_end": {
+        const turnId = state.running ?? state.lastTurnId;
+        if (!turnId) return;
+        const ordinal = state.compactions.get(turnId) ?? 0;
+        state.compactions.set(turnId, ordinal + 1);
+        if (state.compactions.size > 64) state.compactions.delete(state.compactions.keys().next().value!);
+        this.emit("item/completed", {
+          threadId, turnId, item: { type: "contextCompaction", id: compactionItemId(turnId, ordinal) },
+        });
+        return;
+      }
+      case "queue_update": {
+        state.steeringQueued = Array.isArray(event.steering) ? event.steering.length : 0;
+        return;
+      }
+      case "entry_appended": {
+        const entry = event.entry as PiEntry | undefined;
+        if (entry?.type === "custom" && entry.customType === GOAL_ENTRY) {
+          const goal = parseGoal(entry.data);
+          state.liveGoal = goal;
+          this.noteGoal(threadId, state, goal);
+        }
+        return;
+      }
+      case "agent_settled": {
+        if (!state.running) return;
+        const aborted = event.aborted === true;
+        this.settle(threadId, state, aborted ? "interrupted" : terminalOf(state.lastAssistant, false), undefined,
+          state.lastAssistant?.errorMessage);
+        this.refreshGoal(threadId, state);
+        if (state.steeringQueued > 0 && !aborted) void this.rescueSteers(threadId, state);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  // Pi's `steer` does not check that a run is streaming, so a steer read after the run's last queue
+  // check is left queued when it settles, and would wait for whatever turn came next. It is taken
+  // back and run now, as a turn of its own under the steer's own id.
+  private async rescueSteers(threadId: string, state: ThreadState): Promise<void> {
+    try {
+      const pi = state.process;
+      if (!pi?.running || state.running) return;
+      const cleared = await pi.request<{ steering?: string[] }>({ type: "clear_queue" });
+      const texts = cleared?.steering ?? [];
+      state.steeringQueued = 0;
+      if (texts.length === 0 || state.running) return;
+      const stranded = state.steers.splice(0, texts.length);
+      const [first, ...rest] = texts;
+      const turnId = stranded[0]?.clientId ?? randomUUID();
+      await this.startRun(threadId, state, turnId, { text: first!, images: [] }, {});
+      for (let index = 0; index < rest.length; index += 1) {
+        const clientId = stranded[index + 1]?.clientId;
+        await this.turnSteer({ threadId, input: rest[index]!, ...(clientId ? { clientUserMessageId: clientId } : {}) });
+      }
+    } catch (error) {
+      this.options.onStderr?.(`qiyan: could not run steers left queued on ${threadId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private settle(threadId: string, state: ThreadState, terminal: TurnTerminal, interruptedBecause?: string, errorMessage?: string): void {
+    const turnId = state.running;
+    if (!turnId) return;
+    state.running = undefined;
+    state.buffered = undefined;
+    state.lastTurnId = turnId;
+    const items = state.items.filter((item) => item.text.length > 0);
+    const phased = carriesFinalAnswer(terminal)
+      ? items.map((item) => ({ ...item, phase: "final_answer" }))
+      : items.map((item) => ({ ...item }));
+    // The same sentence, under the same id, the stored view ends a failed turn with.
+    if (terminal === "failed") {
+      phased.push({ type: "agentMessage", id: failureItemId(turnId), text: failureText(errorMessage), phase: "final_answer" });
+    }
+    this.resetTurn(state);
+    for (const item of phased) this.emit("item/completed", { threadId, turnId, item });
+    // The contract has no failed terminal; a failed turn is reported interrupted live, as Cursor does,
+    // and its final-answer items and failure line are what reach the owner.
+    const status = terminal === "completed" ? "completed" : "interrupted";
+    this.emit("turn/completed", {
+      threadId,
+      turn: phased.length > 0 ? { id: turnId, status, itemsView: "full", items: phased } : { id: turnId, status },
+    });
+    if (interruptedBecause) this.status(threadId, state, interruptedBecause, true, turnId);
+    this.emit("thread/status/changed", { threadId, status: { type: "idle" } });
+    this.scheduleReap(threadId, state);
+  }
+
+  private resetTurn(state: ThreadState): void {
+    state.items = [];
+    state.openItemId = undefined;
+    state.ordinal = 0;
+    state.userMessages = 0;
+    state.lastAssistant = undefined;
+    state.thinking = "";
+  }
+
+  // The live status line: what the worker is doing now, replaced in place, never stored.
+  private status(threadId: string, state: ThreadState, text: string, force = false, turnId = state.running): void {
+    if (!turnId || text.length === 0) return;
+    const now = this.now();
+    if (!force && now - state.statusAt < STATUS_THROTTLE_MS) return;
+    state.statusAt = now;
+    this.emit("thread/status/updated", { threadId, turnId, text: text.slice(0, MAX_STATUS_CHARS), atMs: now });
+  }
+
+  private usage(threadId: string, state: ThreadState, turnId: string, message: PiMessage): void {
+    const usage = message.usage as { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; totalTokens?: number } | undefined;
+    if (!usage) return;
+    const input = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+    const last = {
+      totalTokens: usage.totalTokens ?? input + (usage.output ?? 0),
+      inputTokens: input,
+      cachedInputTokens: usage.cacheRead ?? 0,
+      outputTokens: usage.output ?? 0,
+      reasoningOutputTokens: 0,
+    };
+    state.usage = {
+      input: state.usage.input + last.inputTokens,
+      output: state.usage.output + last.outputTokens,
+      cacheRead: state.usage.cacheRead + last.cachedInputTokens,
+      reasoning: 0,
+      total: state.usage.total + last.totalTokens,
+    };
+    this.emit("thread/tokenUsage/updated", {
+      threadId,
+      turnId,
+      tokenUsage: {
+        total: {
+          totalTokens: state.usage.total, inputTokens: state.usage.input, cachedInputTokens: state.usage.cacheRead,
+          outputTokens: state.usage.output, reasoningOutputTokens: 0,
+        },
+        last,
+        modelContextWindow: state.model?.contextWindow ?? null,
+      },
+    });
+  }
+
+  private emit(method: string, params: Record<string, unknown>): void {
+    this.emitter.emit("notification", method, params);
+  }
+
+  private newState(cwd: string, threadSource: string | undefined): ThreadState {
+    return {
+      cwd, busy: 0, items: [], ordinal: 0, userMessages: 0, compactions: new Map(), steers: [], steeringQueued: 0,
+      thinking: "", statusAt: Number.NEGATIVE_INFINITY, losses: [],
+      usage: { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0 },
+      ...(threadSource === undefined ? {} : { threadSource }),
+    };
+  }
+
+  private requireThread(threadId: string): ThreadState {
+    const state = this.threads.get(threadId);
+    // THREAD_NOT_FOUND, not a silent create: a thread this process has not opened must be resumed.
+    if (!state) throw new AppError("THREAD_NOT_FOUND", `pi thread is not loaded: ${threadId}`);
+    return state;
+  }
+
+  private now(): number { return (this.options.now ?? Date.now)(); }
+}
+
+interface PiModel {
+  provider: string;
+  id: string;
+  name?: string;
+  contextWindow?: number;
+  reasoning?: boolean;
+  thinkingLevelMap?: Record<string, unknown>;
+}
+
+// QiYan names a Pi model `<provider>/<modelId>`. Model ids may contain slashes of their own
+// (`gcp/google/eccn-gemini-4-neon`); provider names do not, so the split is at the FIRST slash.
+export function splitModel(model: string): { provider: string; id: string } {
+  const slash = model.indexOf("/");
+  if (slash <= 0 || slash === model.length - 1) {
+    throw new AppError("CONFIGURATION_ERROR", `pi model must be <provider>/<modelId>: ${model}`);
+  }
+  return { provider: model.slice(0, slash), id: model.slice(slash + 1) };
+}
+
+function joinModel(model: { provider: string; id: string }): string {
+  return `${model.provider}/${model.id}`;
+}
+
+// The thinking levels a model takes: those its map gives a value. A model without reasoning takes
+// none, and its effort option reads as not settable.
+export function thinkingLevels(model: PiModel): string[] {
+  if (model.reasoning === false) return [];
+  const map = model.thinkingLevelMap;
+  if (!map || typeof map !== "object") return ["low", "medium", "high"];
+  return Object.entries(map).filter(([, value]) => value !== null && value !== undefined).map(([level]) => level);
+}
+
+function modelRow(model: PiModel, isDefault: boolean): Record<string, unknown> {
+  const levels = thinkingLevels(model);
+  const id = joinModel(model);
+  return {
+    id, model: id, displayName: model.name && model.name !== model.id ? model.name : id, hidden: false,
+    supportedReasoningEfforts: levels.map((reasoningEffort) => ({ reasoningEffort })),
+    ...(levels.includes("medium") ? { defaultReasoningEffort: "medium" } : levels[0] ? { defaultReasoningEffort: levels[0] } : {}),
+    isDefault,
+    ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+  };
+}
+
+function lastSettings(entries: readonly PiEntry[]): { model?: { provider: string; id: string }; thinkingLevel?: string } {
+  let model: { provider: string; id: string } | undefined;
+  let thinkingLevel: string | undefined;
+  for (const entry of entries) {
+    if (entry.type === "model_change" && typeof entry.provider === "string" && typeof entry.modelId === "string") {
+      model = { provider: entry.provider, id: entry.modelId };
+    }
+    if (entry.type === "thinking_level_change" && typeof entry.thinkingLevel === "string") thinkingLevel = entry.thinkingLevel;
+  }
+  return { ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}) };
+}
+
+// The goal as QiYan's goal surface takes it.
+function wireGoal(goal: PiGoal | null): Record<string, unknown> | null {
+  if (goal === null) return null;
+  return {
+    objective: goal.objective, status: goal.status, goalId: goal.goalId, continuationCount: goal.continuations,
+    ...(goal.reason === undefined ? {} : { reason: goal.reason }),
+    ...(goal.updatedAt === undefined ? {} : { updatedAt: goal.updatedAt }),
+  };
+}
+
+function describeArgs(args: unknown): string {
+  if (typeof args !== "object" || args === null) return "";
+  const record = args as Record<string, unknown>;
+  const first = record.command ?? record.path ?? record.file_path ?? record.pattern ?? record.query ?? record.url;
+  return typeof first === "string" ? first.replace(/\s+/gu, " ").slice(0, 160) : "";
+}
+
+// What Pi's `prompt` takes: text and images (base64). Attachments are CARRIED, and an item this
+// provider has no representation for is refused rather than silently dropped.
+export async function inputToSend(input: unknown): Promise<{ text: string; images: Array<Record<string, unknown>> }> {
+  if (typeof input === "string") return { text: input, images: [] };
+  if (!Array.isArray(input)) return { text: "", images: [] };
+  const parts: string[] = [];
+  const images: Array<Record<string, unknown>> = [];
+  for (const item of input) {
+    if (typeof item !== "object" || item === null) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.text === "string") { parts.push(record.text); continue; }
+    if (record.type === "image" && typeof record.data === "string") {
+      images.push({ type: "image", data: record.data, mimeType: typeof record.mimeType === "string" ? record.mimeType : "image/png" });
+      continue;
+    }
+    if (record.type === "localImage" && typeof record.path === "string") {
+      const mimeType = IMAGE_TYPES[extname(record.path).toLowerCase()];
+      if (!mimeType) throw new AppError("UNSUPPORTED_CAPABILITY", `pi endpoint cannot send an image of this type: ${record.path}`);
+      images.push({ type: "image", data: (await readFile(record.path)).toString("base64"), mimeType });
+      continue;
+    }
+    if (record.type === "mention" && typeof record.path === "string") { parts.push(`@${record.path}`); continue; }
+    throw new AppError("UNSUPPORTED_CAPABILITY", `pi endpoint cannot send an input item of type ${String(record.type ?? "unknown")}`);
+  }
+  return { text: parts.join(""), images };
+}
+
+function decodeHistoryCursor(value: unknown, ordered: readonly PiHistoryTurn[]): number {
+  if (value === undefined || value === null || value === "") return 0;
+  if (typeof value !== "string") throw new AppError("CONFIGURATION_ERROR", `pi endpoint: invalid history cursor ${String(value)}`);
+  const index = ordered.findIndex((turn) => turn.id === value);
+  if (index < 0) throw new AppError("CONFIGURATION_ERROR", `pi endpoint: unknown history cursor ${value}`);
+  return index + 1;
+}
+
+function requireString(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.length === 0) throw new AppError("CONFIGURATION_ERROR", `pi endpoint: missing ${field}`);
+  return value;
+}
