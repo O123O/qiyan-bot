@@ -209,9 +209,10 @@ export interface TurnsOptions {
 export function turnsOf(entries: readonly PiEntry[], options: TurnsOptions = {}): PiHistoryTurn[] {
   const turns: RawTurn[] = [];
   let current: RawTurn | undefined;
-  // Steer ids recorded and not yet given to a user message. FIFO, and carried across a turn boundary:
-  // a steer left queued when its run settled is run by the next turn (§4 of the design).
-  const steerIds: string[] = [];
+  // Steer ids recorded and not yet given to a user message, FIFO. Dropped when a turn settles: a steer
+  // still queued then is either rescued as a turn of its own under its id (its marker answers the
+  // record) or withdrawn, and an id carried further would shift every later steer's id by one.
+  let steerIds: string[] = [];
   for (const entry of activeBranch(entries)) {
     if (entry.type === "custom" && entry.customType === TURN_MARKER) {
       const turnId = (entry.data as { turnId?: unknown } | undefined)?.turnId;
@@ -229,12 +230,16 @@ export function turnsOf(entries: readonly PiEntry[], options: TurnsOptions = {})
       const data = entry.data as { turnId?: unknown; aborted?: unknown } | undefined;
       if (current && current.settled === undefined && data?.turnId === current.id) {
         current.settled = { aborted: data.aborted === true };
+        steerIds = [];
       }
       continue;
     }
     if (entry.type === "custom" && entry.customType === STEER_ENTRY) {
-      const clientId = (entry.data as { clientId?: unknown } | undefined)?.clientId;
-      if (typeof clientId === "string" && clientId.length > 0) steerIds.push(clientId);
+      const data = entry.data as { clientId?: unknown; cancelled?: unknown } | undefined;
+      const clientId = data?.clientId;
+      if (typeof clientId !== "string" || clientId.length === 0) continue;
+      if (data?.cancelled === true) steerIds = steerIds.filter((id) => id !== clientId);
+      else steerIds.push(clientId);
       continue;
     }
     const open = current !== undefined && current.marked && current.settled === undefined;
@@ -249,7 +254,12 @@ export function turnsOf(entries: readonly PiEntry[], options: TurnsOptions = {})
     }
     current.entries.push(entry);
   }
-  return turns.map((turn) => buildTurn(turn, turn.id === options.runningTurnId));
+  // A marker whose prompt never followed -- the prompt failed, or was an extension command handled
+  // without a run -- is not a turn. Read as one, it would be an empty interrupted turn under the
+  // caller's id, and recovery of an uncertain send would find it and conclude the send had landed.
+  return turns
+    .filter((turn) => !turn.marked || turn.id === options.runningTurnId || turn.entries.some(isUserMessage))
+    .map((turn) => buildTurn(turn, turn.id === options.runningTurnId));
 }
 
 interface RawTurn {

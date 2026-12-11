@@ -312,3 +312,122 @@ test("the live view and the stored view split a turn into the same items", async
   assert.deepEqual(live, stored);
   await runtime.closeConnection();
 });
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const settleTicks = async () => { for (let index = 0; index < 10; index += 1) await tick(); };
+
+test("a steer whose turn ends before it is sent is withdrawn, and the caller told to send it as a new turn", async () => {
+  const { runtime, started } = await setup();
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  pi.answers.prompt = (command) => {
+    if (String(command.message).startsWith("/qiyan-steer c-1")) pi.emit({ type: "agent_settled", aborted: false });
+    return String(command.message).startsWith("/") ? { disposition: "handled" } : { disposition: "started" };
+  };
+  await assert.rejects(runtime.request("turn/steer", { threadId, input: "late", clientUserMessageId: "c-1" }),
+    (error: unknown) => error instanceof AppError && error.code === "OPERATION_CONFLICT");
+  assert.deepEqual(pi.sent().slice(-2), ["prompt:/qiyan-steer c-1", "prompt:/qiyan-steer cancel c-1"]);
+  assert.ok(!pi.sent().includes("steer:late"));
+  await runtime.closeConnection();
+});
+
+test("a steer that reaches pi as its run settles runs as its own turn, once, and says so", async () => {
+  const { runtime, started, notifications } = await setup();
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  let queued: string[] = [];
+  pi.answers.steer = (command) => {
+    queued = [String(command.message)];
+    pi.emit({ type: "queue_update", steering: queued, followUp: [] });
+    pi.emit({ type: "agent_settled", aborted: false });
+    return undefined;
+  };
+  pi.answers.clear_queue = () => { const steering = queued; queued = []; return { steering, followUp: [] }; };
+  const answer = await runtime.request<any>("turn/steer", { threadId, input: "late", clientUserMessageId: "c-1" });
+  await settleTicks();
+  assert.equal(answer.turnId, "c-1", "reported under the turn it really went into");
+  assert.equal(pi.sent().filter((sent) => sent === "prompt:late").length, 1);
+  assert.equal(notifications.filter(([method, params]) => method === "turn/started" && params.turn.id === "c-1").length, 1);
+  // The caller's retry of the same message as a new turn is that turn, not a second one.
+  const retried = await runtime.request<any>("turn/start", { threadId, clientUserMessageId: "c-1", input: "late" });
+  assert.equal(retried.turn.id, "c-1");
+  assert.equal(pi.sent().filter((sent) => sent === "prompt:late").length, 1);
+  await runtime.closeConnection();
+});
+
+test("steers queued for a turn the owner interrupted are dropped, not carried into the next turn", async () => {
+  const { runtime, started, notifications } = await setup();
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  await runtime.request("turn/steer", { threadId, input: "more", clientUserMessageId: "c-1" });
+  pi.emit({ type: "queue_update", steering: ["more"], followUp: [] });
+  pi.emit({ type: "agent_settled", aborted: true });
+  await settleTicks();
+  assert.equal(pi.sent().at(-1), "clear_queue");
+  assert.equal(notifications.filter(([method]) => method === "turn/started").length, 1);
+  await runtime.closeConnection();
+});
+
+test("a goal whose run cannot start is paused with the reason before the failure is reported", async () => {
+  const { runtime, started } = await setup();
+  const { threadId, pi } = await started();
+  pi.answers.prompt = (command) => (String(command.message).startsWith("/") ? { disposition: "handled" } : { disposition: "queued" });
+  await assert.rejects(runtime.request("thread/goal/set", { threadId, objective: "ship it" }),
+    (error: unknown) => error instanceof AppError && error.code === "UNSUPPORTED_CAPABILITY");
+  assert.match(pi.sent().at(-1)!, /^prompt:\/qiyan-goal pause the goal's run could not start: pi handled the message/u);
+  await runtime.closeConnection();
+});
+
+test("an unanswered prompt stops the worker's pi rather than leave it running a turn QiYan let go", async () => {
+  const { runtime, started, notifications, lost, processes } = await setup();
+  const { threadId, pi } = await started();
+  pi.answers.prompt = (command) => {
+    if (String(command.message).startsWith("/")) return { disposition: "handled" };
+    throw new AppError("OPERATION_UNCERTAIN", "pi did not answer prompt");
+  };
+  await assert.rejects(runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" }),
+    (error: unknown) => error instanceof AppError && error.code === "OPERATION_UNCERTAIN");
+  assert.equal(pi.closed, true);
+  assert.ok(!methods(notifications).includes("turn/started"));
+  assert.deepEqual(lost, []);
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-2", input: "go" });
+  assert.equal(processes.length, 2);
+  await runtime.closeConnection();
+});
+
+test("a pi that dies before its turn was announced reports no turn end and asks for no resume", async () => {
+  const { runtime, started, notifications, lost } = await setup();
+  const { threadId, pi } = await started();
+  pi.answers.prompt = (command) => {
+    if (String(command.message).startsWith("/")) return { disposition: "handled" };
+    pi.die();
+    throw new AppError("OPERATION_UNCERTAIN", "pi exited before answering prompt");
+  };
+  await assert.rejects(runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" }));
+  assert.ok(!methods(notifications).includes("turn/completed"));
+  assert.deepEqual(lost, []);
+  await runtime.closeConnection();
+});
+
+test("a compaction that failed is not an item", async () => {
+  const { runtime, started, notifications } = await setup();
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  pi.emit({ type: "compaction_end", reason: "threshold", result: undefined, aborted: false, errorMessage: "too small" });
+  pi.emit({ type: "compaction_end", reason: "threshold", result: { summary: "s" }, aborted: false });
+  const compactions = notifications.filter(([method, params]) => method === "item/completed" && params.item.type === "contextCompaction");
+  assert.deepEqual(compactions.map(([, params]) => params.item.id), ["t-1:compaction:0"]);
+  await runtime.closeConnection();
+});
+
+test("a worker's model survives its pi being replaced before the session wrote anything", async () => {
+  const { runtime, started, processes } = await setup({ model: "nv/m/b", idleReapMs: 10 });
+  const { threadId } = await started();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  const second = processes[1]!;
+  assert.ok(second.commands.some((command) => command.type === "set_model" && command.modelId === "m/b"),
+    "the new process is put back on the model QiYan applied");
+  assert.equal((await runtime.request<any>("thread/read", { threadId })).model, "nv/m/b");
+  await runtime.closeConnection();
+});

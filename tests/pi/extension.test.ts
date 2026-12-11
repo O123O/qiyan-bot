@@ -50,6 +50,15 @@ test("a steer's id is recorded before it is sent", () => {
   const pi = loaded();
   pi.command("qiyan-steer", "c-7");
   assert.deepEqual(pi.appended, [{ customType: "qiyan.steer", data: { clientId: "c-7" } }]);
+  pi.command("qiyan-steer", "cancel c-7");
+  assert.deepEqual(pi.appended[1], { customType: "qiyan.steer", data: { clientId: "c-7", cancelled: true } });
+});
+
+test("a pause can carry its reason", () => {
+  const pi = loaded();
+  pi.command("qiyan-goal", "set ship it");
+  pi.command("qiyan-goal", "pause the goal's run could not start: no model");
+  assert.deepEqual([pi.goal()?.status, pi.goal()?.reason], ["paused", "the goal's run could not start: no model"]);
 });
 
 test("an active goal continues at the settle boundary, restating the objective", () => {

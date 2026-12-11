@@ -94,12 +94,17 @@ export function createQiyanExtension(clock: ExtensionClock = { now: () => Date.n
     });
 
     // Recorded just before QiYan steers, so the steered user message can be found again by the id the
-    // caller gave it: Pi's own message has no field to carry one.
+    // caller gave it: Pi's own message has no field to carry one. `cancel <id>` withdraws a record
+    // whose steer never reached Pi, so it cannot hand its id to the next steer that does.
     pi.registerCommand("qiyan-steer", {
       description: "QiYan: record the id of the steer about to be sent (internal)",
       handler: (args) => {
-        const clientId = args.trim();
-        if (clientId.length > 0) pi.appendEntry(STEER_ENTRY, { clientId });
+        const words = args.trim().split(/\s+/u).filter((word) => word.length > 0);
+        if (words[0] === "cancel" && words[1] !== undefined) {
+          pi.appendEntry(STEER_ENTRY, { clientId: words[1], cancelled: true });
+          return;
+        }
+        if (words[0] !== undefined) pi.appendEntry(STEER_ENTRY, { clientId: words[0] });
       },
     });
 
@@ -116,7 +121,10 @@ export function createQiyanExtension(clock: ExtensionClock = { now: () => Date.n
           record({ goalId: randomUUID(), objective: rest, status: "active", continuations: 0, updatedAt: clock.now() });
           return;
         }
-        if (verb === "pause" && goal?.status === "active") { record(change("paused", "paused by the owner")); return; }
+        if (verb === "pause" && goal?.status === "active") {
+          record(change("paused", rest.length > 0 ? rest : "paused by the owner"));
+          return;
+        }
         // Sent by QiYan right before it aborts a run for the owner. An abort alone is NOT taken as
         // "stop the goal": Pi aborts its own run when it shuts down, so that reading would pause every
         // goal on every restart of the bot -- exactly the goals the restart is meant to resume.

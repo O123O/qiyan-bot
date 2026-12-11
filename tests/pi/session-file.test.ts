@@ -72,6 +72,23 @@ test("a steer stranded at settle and re-sent as its own turn does not take the n
   assert.deepEqual(turns[1]!.items.filter((item) => item.type === "userMessage").map((item) => item.clientId), ["c-1", "c-2"]);
 });
 
+// An orphan record -- its steer never reached Pi -- must not shift the ids of the steers after it.
+test("a withdrawn steer record gives no id, and none is carried past the turn's end", () => {
+  const cancelled = (clientId: string) => ({ type: "custom", customType: "qiyan.steer", data: { clientId, cancelled: true } });
+  const turns = turnsOf(session(
+    marker("t1"), user("go"), steerId("lost"), cancelled("lost"), steerId("c-1"), user("first steer"), steerId("never-sent"), said("done"), settled("t1"),
+    marker("t2"), user("go again"), steerId("c-2"), user("second steer"), said("ok"), settled("t2"),
+  ));
+  assert.deepEqual(turns.map((turn) => turn.items.filter((item) => item.type === "userMessage").map((item) => item.clientId)),
+    [["t1", "c-1"], ["t2", "c-2"]]);
+});
+
+test("a marker whose prompt never followed is not a turn, unless it is the one running", () => {
+  const entries = session(marker("t1"), user("go"), said("ok"), settled("t1"), marker("t2"), marker("t3"));
+  assert.deepEqual(turnsOf(entries).map((turn) => turn.id), ["t1"]);
+  assert.deepEqual(turnsOf(entries, { runningTurnId: "t3" }).map((turn) => turn.id), ["t1", "t3"]);
+});
+
 test("a session begun in a terminal has turns keyed by their first entry", () => {
   const turns = turnsOf(session(user("from a terminal"), said("ok"), user("second"), said("ok2"), marker("t9"), user("via qiyan"), said("ok3"), settled("t9")));
   assert.deepEqual(turns.map((turn) => turn.id), ["pi:e0", "pi:e2", "t9"]);

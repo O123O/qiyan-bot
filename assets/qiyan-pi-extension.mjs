@@ -48,8 +48,12 @@ function createQiyanExtension(clock = { now: () => Date.now() }) {
     pi.registerCommand("qiyan-steer", {
       description: "QiYan: record the id of the steer about to be sent (internal)",
       handler: (args) => {
-        const clientId = args.trim();
-        if (clientId.length > 0) pi.appendEntry(STEER_ENTRY, { clientId });
+        const words = args.trim().split(/\s+/u).filter((word) => word.length > 0);
+        if (words[0] === "cancel" && words[1] !== void 0) {
+          pi.appendEntry(STEER_ENTRY, { clientId: words[1], cancelled: true });
+          return;
+        }
+        if (words[0] !== void 0) pi.appendEntry(STEER_ENTRY, { clientId: words[0] });
       }
     });
     pi.registerCommand("qiyan-goal", {
@@ -66,7 +70,7 @@ function createQiyanExtension(clock = { now: () => Date.now() }) {
           return;
         }
         if (verb === "pause" && goal?.status === "active") {
-          record(change("paused", "paused by the owner"));
+          record(change("paused", rest.length > 0 ? rest : "paused by the owner"));
           return;
         }
         if (verb === "interrupt" && goal?.status === "active") {
