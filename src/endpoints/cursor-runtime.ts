@@ -1111,7 +1111,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // history a recovery reads straight after the terminal is already re-keyed.
       const state = this.threads.get(threadId);
       if (state && event.runId) rememberRun(state, event.runId, event.uuid);
-      this.settleTurn(threadId, event.uuid, event.status, typeof event.error === "string" ? event.error : undefined);
+      this.settleTurn(threadId, event.uuid, event.status, event.failure);
       return;
     }
     if (event.type === "session/compacted") {
@@ -1150,8 +1150,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
 
   // `terminal` is how the turn really ended; `status` is what the contract can say about it,
   // which has no "failed". They are passed separately on purpose -- see `finalAnswer`.
-  // `reason` is the SDK's own text for a FAILED turn; see `failureText` for why it is always said.
-  private settleTurn(threadId: string, turnId: string, terminal: CursorTerminal, reason?: string): void {
+  // `failure` is the SDK's run result saying the run failed, with its reason; see `failureText`.
+  private settleTurn(
+    threadId: string, turnId: string, terminal: CursorTerminal, failure?: { reason?: string; expired?: boolean },
+  ): void {
     const state = this.threads.get(threadId);
     if (!state || !state.running.includes(turnId)) return;
     const status = terminal === "completed" ? "completed" : "interrupted";
@@ -1160,9 +1162,14 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     state.lastTurnId = turnId;
     const items = finalAnswer(state.items.get(turnId) ?? [], terminal);
     // The same sentence, under the same id, that the stored view ends a failed run with -- so the
-    // owner is told the turn failed and why, after whatever it had already said.
-    if (terminal === "failed") {
-      items.push({ type: "agentMessage", id: failureItemId(turnId), text: failureText(reason), phase: "final_answer" });
+    // owner is told the turn failed and why, after whatever it had already said. Only when the run
+    // RESULT failed: a turn settled `failed` because the host lost the stream may be a run the
+    // store records as finished, and the two views must not disagree on whether it failed.
+    if (terminal === "failed" && failure !== undefined) {
+      items.push({
+        type: "agentMessage", id: failureItemId(turnId), text: failureText(failure.reason, failure.expired === true),
+        phase: "final_answer",
+      });
     }
     state.items.delete(turnId);
     state.openItem.delete(turnId);

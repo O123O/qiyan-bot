@@ -1356,3 +1356,12 @@ test("a run id that resolves to nothing is reported rather than read as silence"
     (error: AppError) => error.code === "THREAD_NOT_FOUND",
   );
 });
+
+// The reason is posted to chat, so it is one line and bounded, however much the SDK said.
+test("a failure's reason reaches chat as one bounded line", async () => {
+  const { failureText } = await import("../../src/cursor-host/terminal.ts");
+  assert.equal(failureText("connection\n  stalled.  "), "This turn failed: connection stalled.");
+  assert.equal(failureText(undefined, true), "This turn expired before it finished.");
+  const long = failureText("x".repeat(2_000));
+  assert(long.length < 600 && long.endsWith("…."), long.slice(-10));
+});

@@ -36,11 +36,15 @@ export function carriesFinalAnswer(terminal: CursorTerminal): boolean {
 // received those, with no line saying the turn then failed and why, saw a worker that simply
 // stopped: a goal still active and nothing running. The reason is the SDK's own text.
 export function failureText(reason: string | undefined, expired = false): string {
-  const text = reason?.trim();
-  const said = text === undefined || text.length === 0 ? undefined : text.replace(/[.\s]+$/u, "");
+  // One line, and bounded: it is posted to chat, and an SDK error can be kilobytes of detail.
+  const text = reason?.replace(/\s+/gu, " ").trim().replace(/[.\s]+$/u, "");
+  const bounded = text !== undefined && text.length > MAX_REASON_CHARS ? `${text.slice(0, MAX_REASON_CHARS - 1)}\u2026` : text;
+  const said = bounded === undefined || bounded.length === 0 ? undefined : bounded;
   if (expired) return `This turn expired before it finished${said === undefined ? "" : `: ${said}`}.`;
   return `This turn failed${said === undefined ? " without a reported reason" : `: ${said}`}.`;
 }
+
+const MAX_REASON_CHARS = 500;
 
 // `<turn>:failure`: the stored view writes it under the run id, the live view under the turn id it
 // re-keys that run to, so the panel's merge-by-id folds the two into one row.

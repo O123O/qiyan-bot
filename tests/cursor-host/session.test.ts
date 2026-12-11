@@ -268,9 +268,10 @@ test("a run that fails still settles the turn, as failed", async () => {
 });
 
 // Why it failed travels with the terminal, in the SDK's own words: the runtime ends the turn with
-// "This turn failed: <reason>." Before, the reason was dropped here, and a turn the SDK abandoned
-// after repeated stream failures reached the owner as a worker that had simply stopped.
-test("a failed run's reason travels with its terminal, whether the result or the stream says it", async () => {
+// "This turn failed: <reason>." -- but only when the run RESULT says it failed. A run whose
+// `wait()` throws is settled failed without a claim: the host lost the stream, and the store may
+// well record that run as finished, which the owner's panel would then contradict.
+test("a failed run result carries its reason with the terminal; a lost stream claims no failure", async () => {
   const fake = sdk();
   const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
   const events: CursorSessionEvent[] = [];
@@ -285,8 +286,7 @@ test("a failed run's reason travels with its terminal, whether the result or the
 
   await cursor.send("s1", "turn-2", "again");
   const second = fake.agents[0]!.runs[1]!;
-  // The run ends in an exception instead of a result: the host is already reading its stream, so
-  // the throw comes from `wait()` once that stream ends.
+  // The host is already reading this run's stream, so the throw comes from `wait()`.
   second.wait = async () => { throw new Error("socket hang up"); };
   second.settle({ status: "finished" });
   await new Promise((resolve) => setTimeout(resolve, 5));
@@ -295,12 +295,17 @@ test("a failed run's reason travels with its terminal, whether the result or the
   fake.agents[0]!.runs[2]!.settle({ status: "finished", error: { message: "ignored on success" } });
   await new Promise((resolve) => setTimeout(resolve, 5));
 
+  await cursor.send("s1", "turn-4", "late");
+  fake.agents[0]!.runs[3]!.settle({ status: "expired" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
   assert.deepEqual(
-    events.flatMap((event) => event.type === "turn/completed" ? [[event.uuid, event.status, event.error]] : []),
+    events.flatMap((event) => event.type === "turn/completed" ? [[event.uuid, event.status, event.failure]] : []),
     [
-      ["turn-1", "failed", "Agent turn stopped after repeated resume attempts made no progress"],
-      ["turn-2", "failed", "socket hang up"],
+      ["turn-1", "failed", { reason: "Agent turn stopped after repeated resume attempts made no progress" }],
+      ["turn-2", "failed", undefined],
       ["turn-3", "completed", undefined],
+      ["turn-4", "failed", { expired: true }],
     ],
   );
 });

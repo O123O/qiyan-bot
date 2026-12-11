@@ -292,11 +292,13 @@ function carriesFinalAnswer(terminal) {
   return terminal !== "interrupted";
 }
 function failureText(reason, expired = false) {
-  const text2 = reason?.trim();
-  const said = text2 === void 0 || text2.length === 0 ? void 0 : text2.replace(/[.\s]+$/u, "");
+  const text2 = reason?.replace(/\s+/gu, " ").trim().replace(/[.\s]+$/u, "");
+  const bounded = text2 !== void 0 && text2.length > MAX_REASON_CHARS ? `${text2.slice(0, MAX_REASON_CHARS - 1)}\u2026` : text2;
+  const said = bounded === void 0 || bounded.length === 0 ? void 0 : bounded;
   if (expired) return `This turn expired before it finished${said === void 0 ? "" : `: ${said}`}.`;
   return `This turn failed${said === void 0 ? " without a reported reason" : `: ${said}`}.`;
 }
+var MAX_REASON_CHARS = 500;
 function failureItemId(turnId) {
   return `${turnId}:failure`;
 }
@@ -716,9 +718,8 @@ async function readAgentHistory(store, agentId, options = {}) {
         ...answer.atMs === void 0 ? {} : { atMs: answer.atMs },
         // THE SHARED PREDICATE, the same one `finalAnswer` in cursor-runtime applies to the
         // live stream. Two independent expressions stood here before and came out opposite on
-        // an `error` run -- see the note in terminal.ts for what that cost. A failed turn's
-        // reason is still in the panel as a `response` item; it is the relay's warning, not a
-        // final answer, that tells chat the turn failed.
+        // an `error` run -- see the note in terminal.ts for what that cost. A failed turn then
+        // ends with its own `final_answer` item saying so (`failureItemId`, below).
         // `runTerminal` returns undefined for a run that has not ENDED as well as for one whose
         // status this host cannot name, and both default to `completed` here, matching
         // `turnStatus` above: a turn this host cannot name must not swallow what the worker
@@ -910,16 +911,20 @@ var CursorSession = class {
       const outcome = await run.wait();
       result = outcome;
       status = terminalStatus(outcome.status);
-      const message = outcome.error?.message;
-      if (typeof message === "string" && message.length > 0) failure = message;
+      if (status === "failed") {
+        const message = outcome.error?.message;
+        failure = {
+          ...typeof message === "string" && message.length > 0 ? { reason: message } : {},
+          ...typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}
+        };
+      }
     } catch (error) {
       status = this.closed ? "interrupted" : "failed";
-      failure = error instanceof Error ? error.message : String(error);
       this.emit({
         type: "session/error",
         sessionId: this.options.sessionId,
         at: this.now,
-        message: failure
+        message: error instanceof Error ? error.message : String(error)
       });
     } finally {
       this.run = void 0;
@@ -936,7 +941,7 @@ var CursorSession = class {
         status,
         ...run.id ? { runId: run.id } : {},
         ...result === void 0 ? {} : { result },
-        ...status === "failed" && failure !== void 0 ? { error: failure } : {}
+        ...failure === void 0 ? {} : { failure }
       });
     }
   }
