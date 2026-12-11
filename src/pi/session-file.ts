@@ -221,6 +221,9 @@ export function turnsOf(entries: readonly PiEntry[], options: TurnsOptions = {})
         // record is then answered by this turn, not by the next steer.
         const stranded = steerIds.indexOf(turnId);
         if (stranded >= 0) steerIds.splice(stranded, 1);
+        // And nothing is carried into a new turn: a turn cut off by a crash writes no settled entry,
+        // and a steer record from it would otherwise name this turn's first steer.
+        steerIds = [];
         current = { id: turnId, entries: [], marked: true, settled: undefined, clientIds: new Map() };
         turns.push(current);
       }

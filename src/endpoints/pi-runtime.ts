@@ -73,6 +73,11 @@ interface ThreadState {
   reapTimer?: NodeJS.Timeout | undefined;
   // The running turn, if any. One run per session.
   running?: string | undefined;
+  // The process the running turn runs in. Not always `process`: a dying pi is replaced as soon as it
+  // exits, before its last records drain and its loss is reported.
+  runProcess?: PiProcessLike | undefined;
+  // The last turn the owner's interrupt ended: a steer still in flight for it is not rescued.
+  abortedTurn?: string | undefined;
   // Events that arrived before `turn/started` was announced, replayed after it.
   buffered?: PiEvent[] | undefined;
   items: Item[];
@@ -328,6 +333,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       if (error instanceof AppError && error.code === "OPERATION_UNCERTAIN") await this.stopProcess(state);
       throw error;
     }
+    state.runProcess = state.process;
     this.emit("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
     const buffered = state.buffered ?? [];
     state.buffered = undefined;
@@ -367,6 +373,14 @@ export class PiRuntime implements ManagedAppServerEndpoint {
         throw error;
       }
       if (state.running === running || fromRescue) return { turnId: running };
+      if (state.abortedTurn === running) {
+        // The owner stopped the turn this was for while it was in flight: taken back, not run.
+        await pi.request({ type: "clear_queue" }).catch(() => undefined);
+        state.steeringQueued = 0;
+        removeSteer(state, steer);
+        await this.withdrawSteer(pi, clientId);
+        throw new AppError("OPERATION_CONFLICT", `turn ${running} was interrupted before the steer landed; send it as a new turn instead`);
+      }
       // The run settled while the steer was in flight, and Pi queued it for no run. It is run now as a
       // turn of its own under its id -- the one rescue path, shared with a settle that found it too.
       await this.rescueSteers(threadId, state);
@@ -626,6 +640,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     const pi = this.spawn(state.cwd, args,
       (event) => {
         if (this.threads.get(threadId) !== state || state.process !== pi) return;
+        if (event.type === "agent_start" && !state.running) state.runProcess = pi;
         if (state.buffered) state.buffered.push(event); else this.project(threadId, state, event);
       },
       (reason) => this.processLost(threadId, state, pi, reason),
@@ -705,16 +720,22 @@ export class PiRuntime implements ManagedAppServerEndpoint {
 
   // Per thread: one worker's `pi` dying is not the endpoint going away.
   private processLost(threadId: string, state: ThreadState, pi: PiProcessLike, reason: string): void {
-    if (state.process !== pi) return;
-    state.process = undefined;
-    // Pi's queue died with it.
-    state.steers = [];
-    state.steeringQueued = 0;
+    // Judged by the process that ran the turn, not the thread's current one: a request arriving while
+    // this one's output drained may already have started its replacement, and the turn must still end.
+    const ownedTurn = state.running !== undefined && state.runProcess === pi;
+    if (state.process === pi) {
+      state.process = undefined;
+      // Pi's queue died with it.
+      state.steers = [];
+      state.steeringQueued = 0;
+    } else if (!ownedTurn) {
+      return;
+    }
     if (this.threads.get(threadId) !== state) return;
     // A turn not yet announced is still in `startRun`, whose own request now fails as uncertain and
     // releases it: announcing its end here, or asking for a resume, would report a turn the caller
-    // has not been told started and could run the message twice.
-    if (state.running === undefined || state.buffered !== undefined) return;
+    // has not been told started and could run the message twice. (It has no `runProcess` yet.)
+    if (!ownedTurn || state.buffered !== undefined) return;
     // A message cut off mid-stream never reached the file; the stored view will not have it.
     if (state.openItemId !== undefined) {
       state.items = state.items.filter((item) => item.id !== state.openItemId);
@@ -830,6 +851,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       case "agent_settled": {
         if (!state.running) return;
         const aborted = event.aborted === true;
+        if (aborted) state.abortedTurn = state.running;
         this.settle(threadId, state, aborted ? "interrupted" : terminalOf(state.lastAssistant, false), undefined,
           state.lastAssistant?.errorMessage);
         this.refreshGoal(threadId, state);
@@ -870,11 +892,19 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       const cleared = await pi.request<{ steering?: string[] }>({ type: "clear_queue" });
       state.steeringQueued = 0;
       const texts = cleared?.steering ?? [];
-      // Matched by text, not position: a steer that already landed is no longer in the list.
-      const stranded = texts.map((text) => {
+      // Matched by text, not position: a steer that already landed is no longer in the list. Pi queues
+      // the EXPANDED text of a skill or template command, so one text left unmatched against one record
+      // left unmatched is the same steer.
+      const matched = texts.map((text) => {
         const index = state.steers.findIndex((steer) => steer.text === text);
-        const steer = index >= 0 ? state.steers.splice(index, 1)[0]! : { text, clientId: randomUUID() };
-        return steer;
+        return index >= 0 ? state.steers.splice(index, 1)[0]! : undefined;
+      });
+      const unmatched = matched.filter((steer) => steer === undefined).length;
+      const stranded = texts.map((text, index) => {
+        const steer = matched[index];
+        if (steer) return { text, clientId: steer.clientId };
+        const paired = unmatched === 1 && state.steers.length === 1 ? state.steers.splice(0, 1)[0]! : undefined;
+        return { text, clientId: paired?.clientId ?? randomUUID() };
       });
       // Entries not matched stay: a steer still in flight is not in Pi's queue yet, and its own call
       // brings it here when it finds the run gone.
@@ -902,6 +932,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     const turnId = state.running;
     if (!turnId) return;
     state.running = undefined;
+    state.runProcess = undefined;
     state.buffered = undefined;
     state.lastTurnId = turnId;
     const items = state.items.filter((item) => item.text.length > 0);

@@ -431,3 +431,46 @@ test("a worker's model survives its pi being replaced before the session wrote a
   assert.equal((await runtime.request<any>("thread/read", { threadId })).model, "nv/m/b");
   await runtime.closeConnection();
 });
+
+test("a turn still ends when its pi dies and a replacement starts before the loss is reported", async () => {
+  const { runtime, started, notifications, lost, processes } = await setup();
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  pi.running = false; // exited; its output still draining, so the loss is not reported yet
+  await runtime.request("turn/interrupt", { threadId, turnId: "t-1" }).catch(() => undefined);
+  assert.equal(processes.length, 2, "the interrupt started a replacement");
+  pi.options.onExit("exit_1");
+  assert.ok(notifications.some(([method, params]) => method === "turn/completed" && params.turn.id === "t-1"));
+  assert.deepEqual(lost, [threadId]);
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-2", input: "go" });
+  await runtime.closeConnection();
+});
+
+test("a steer in flight when the owner's interrupt ends its turn is taken back, not run", async () => {
+  const { runtime, started, notifications } = await setup();
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  pi.answers.steer = () => { pi.emit({ type: "agent_settled", aborted: true }); return undefined; };
+  await assert.rejects(runtime.request("turn/steer", { threadId, input: "more", clientUserMessageId: "c-1" }),
+    (error: unknown) => error instanceof AppError && error.code === "OPERATION_CONFLICT");
+  await settleTicks();
+  assert.ok(pi.sent().includes("prompt:/qiyan-steer cancel c-1"));
+  assert.equal(notifications.filter(([method]) => method === "turn/started").length, 1);
+  await runtime.closeConnection();
+});
+
+test("a steer Pi rewrote before queueing is still rescued under its own id", async () => {
+  const { runtime, started } = await setup();
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  let queued: string[] = [];
+  pi.answers.steer = () => {
+    queued = ["expanded skill text"];
+    pi.emit({ type: "agent_settled", aborted: false });
+    return undefined;
+  };
+  pi.answers.clear_queue = () => { const steering = queued; queued = []; return { steering, followUp: [] }; };
+  const answer = await runtime.request<any>("turn/steer", { threadId, input: "/skill:x", clientUserMessageId: "c-1" });
+  assert.equal(answer.turnId, "c-1");
+  await runtime.closeConnection();
+});

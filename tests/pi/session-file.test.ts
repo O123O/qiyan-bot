@@ -83,6 +83,14 @@ test("a withdrawn steer record gives no id, and none is carried past the turn's 
     [["t1", "c-1"], ["t2", "c-2"]]);
 });
 
+test("a steer record from a turn cut off by a crash names nothing in the next turn", () => {
+  const turns = turnsOf(session(
+    marker("t1"), user("go"), steerId("orphan"), said("partial"),
+    marker("t2"), user("go again"), steerId("c-2"), user("a steer"), said("ok"), settled("t2"),
+  ));
+  assert.deepEqual(turns[1]!.items.filter((item) => item.type === "userMessage").map((item) => item.clientId), ["t2", "c-2"]);
+});
+
 test("a marker whose prompt never followed is not a turn, unless it is the one running", () => {
   const entries = session(marker("t1"), user("go"), said("ok"), settled("t1"), marker("t2"), marker("t3"));
   assert.deepEqual(turnsOf(entries).map((turn) => turn.id), ["t1"]);
