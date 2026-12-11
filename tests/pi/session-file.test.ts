@@ -19,6 +19,8 @@ function session(...specs: Array<Partial<PiEntry> & { type: string }>): PiEntry[
   });
 }
 const marker = (turnId: string) => ({ type: "custom", customType: "qiyan.turn", data: { turnId } });
+const settled = (turnId: string, aborted = false) => ({ type: "custom", customType: "qiyan.settled", data: { turnId, aborted } });
+const steerId = (clientId: string) => ({ type: "custom", customType: "qiyan.steer", data: { clientId } });
 const user = (text: string) => ({ type: "message", message: { role: "user", content: text } });
 const said = (text: string, stopReason = "stop", extra: Record<string, unknown> = {}) =>
   ({ type: "message", message: { role: "assistant", content: [{ type: "text", text }], stopReason, ...extra } });
@@ -32,8 +34,8 @@ test("the session directory is Pi's own layout", () => {
 
 test("a marker opens a turn under QiYan's id; each message that says something is one item", () => {
   const turns = turnsOf(session(
-    { type: "model_change" }, marker("t1"), user("hi"), tool(), result(), said("first"), said("second"),
-    marker("t2"), user("again"), said("third"),
+    { type: "model_change" }, marker("t1"), user("hi"), tool(), result(), said("first"), said("second"), settled("t1"),
+    marker("t2"), user("again"), said("third"), settled("t2"),
   ));
   assert.deepEqual(turns.map((turn) => turn.id), ["t1", "t2"]);
   assert.deepEqual(turns[0]!.items.map((item) => [item.id, item.type, item.text, item.phase]), [
@@ -43,15 +45,35 @@ test("a marker opens a turn under QiYan's id; each message that says something i
   ]);
   assert.equal(turns[0]!.status, "completed");
   assert.deepEqual(turns[0]!.items[0]!.content, [{ type: "text", text: "hi" }]);
+  assert.equal(turns[0]!.items[0]!.clientId, "t1");
 });
 
-test("a user message inside a marked turn is a steer, not a new turn", () => {
-  const [turn] = turnsOf(session(marker("t1"), user("go"), tool(), result(), user("also this"), said("done")));
-  assert.deepEqual(turn!.items.map((item) => item.id), ["t1:request", "t1:request:1", "t1:0"]);
+test("a turn that never recorded its end was cut off, not left running", () => {
+  const [turn] = turnsOf(session(marker("t1"), user("hi"), said("partial")));
+  assert.equal(turn!.status, "interrupted");
+  assert.equal(turn!.items[1]!.phase, "response");
+});
+
+test("a user message after a settled turn, with no marker, is a turn of its own", () => {
+  const turns = turnsOf(session(marker("t1"), user("a"), said("b"), settled("t1"), user("typed in a terminal"), said("c")));
+  assert.deepEqual(turns.map((turn) => turn.id), ["t1", "pi:e4"]);
+});
+
+test("a user message inside a marked turn is a steer, carrying the id it was sent under", () => {
+  const [turn] = turnsOf(session(marker("t1"), user("go"), tool(), steerId("c-9"), result(), user("also this"), said("done"), settled("t1")));
+  assert.deepEqual(turn!.items.map((item) => [item.id, item.clientId]), [["t1:request", "t1"], ["t1:request:1", "c-9"], ["t1:0", undefined]]);
+});
+
+test("a steer stranded at settle and re-sent as its own turn does not take the next steer's id", () => {
+  const turns = turnsOf(session(
+    marker("t1"), user("go"), steerId("c-1"), said("done"), settled("t1"),
+    marker("c-1"), user("the stranded steer"), steerId("c-2"), user("a later steer"), said("ok"), settled("c-1"),
+  ));
+  assert.deepEqual(turns[1]!.items.filter((item) => item.type === "userMessage").map((item) => item.clientId), ["c-1", "c-2"]);
 });
 
 test("a session begun in a terminal has turns keyed by their first entry", () => {
-  const turns = turnsOf(session(user("from a terminal"), said("ok"), user("second"), said("ok2"), marker("t9"), user("via qiyan"), said("ok3")));
+  const turns = turnsOf(session(user("from a terminal"), said("ok"), user("second"), said("ok2"), marker("t9"), user("via qiyan"), said("ok3"), settled("t9")));
   assert.deepEqual(turns.map((turn) => turn.id), ["pi:e0", "pi:e2", "t9"]);
 });
 
@@ -62,7 +84,7 @@ test("the running turn is in progress and its messages are not yet final answers
 });
 
 test("a failed turn keeps what it said and ends with the reason", () => {
-  const [turn] = turnsOf(session(marker("t1"), user("hi"), said("so far"), said("", "error", { errorMessage: "boom\nbang." })));
+  const [turn] = turnsOf(session(marker("t1"), user("hi"), said("so far"), said("", "error", { errorMessage: "boom\nbang." }), settled("t1")));
   assert.equal(turn!.status, "completed");
   assert.deepEqual(turn!.items.slice(1).map((item) => [item.id, item.text, item.phase]), [
     ["t1:0", "so far", "final_answer"],
@@ -71,14 +93,14 @@ test("a failed turn keeps what it said and ends with the reason", () => {
 });
 
 test("an aborted turn is interrupted, and nothing it said is offered as the answer", () => {
-  const [turn] = turnsOf(session(marker("t1"), user("hi"), said("half", "aborted")));
+  const [turn] = turnsOf(session(marker("t1"), user("hi"), said("half", "aborted"), settled("t1", true)));
   assert.equal(turn!.status, "interrupted");
   assert.equal(turn!.items[1]!.phase, "response");
 });
 
 test("compaction is an item of the turn it happened in", () => {
-  const [turn] = turnsOf(session(marker("t1"), user("hi"), said("a"), { type: "compaction", id: "cmp" }, said("b")));
-  assert.deepEqual(turn!.items.map((item) => item.id), ["t1:request", "t1:0", "t1:compaction:cmp", "t1:1"]);
+  const [turn] = turnsOf(session(marker("t1"), user("hi"), said("a"), { type: "compaction", id: "cmp" }, said("b"), settled("t1")));
+  assert.deepEqual(turn!.items.map((item) => item.id), ["t1:request", "t1:0", "t1:compaction:0", "t1:1"]);
 });
 
 test("only the active branch is read", () => {
@@ -87,8 +109,9 @@ test("only the active branch is read", () => {
     { type: "message", message: { role: "user", content: "q" }, id: "b", parentId: "a" },
     { type: "message", message: { role: "assistant", content: [{ type: "text", text: "abandoned" }], stopReason: "stop" }, id: "c", parentId: "b" },
     { type: "message", message: { role: "assistant", content: [{ type: "text", text: "kept" }], stopReason: "stop" }, id: "d", parentId: "b" },
+    { type: "custom", customType: "qiyan.settled", data: { turnId: "t1", aborted: false }, id: "f", parentId: "d" },
   ];
-  assert.deepEqual(activeBranch(entries).map((entry) => entry.id), ["a", "b", "d"]);
+  assert.deepEqual(activeBranch(entries).map((entry) => entry.id), ["a", "b", "d", "f"]);
   assert.deepEqual(turnsOf(entries)[0]!.items.map((item) => item.text), ["q", "kept"]);
 });
 

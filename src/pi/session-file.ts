@@ -17,6 +17,8 @@ import { carriesFinalAnswer, failureItemId, failureText, type TurnTerminal } fro
 // turn's id the SAME id its live twin used, durably -- no run-to-turn map that dies with the process.
 
 export const TURN_MARKER = "qiyan.turn";
+export const SETTLED_ENTRY = "qiyan.settled";
+export const STEER_ENTRY = "qiyan.steer";
 export const GOAL_ENTRY = "qiyan.goal";
 
 export interface PiEntry {
@@ -46,6 +48,10 @@ export interface PiHistoryItem {
   phase: string;
   content?: unknown;
   atMs?: number;
+  // The id the caller sent a user message under, which recovery and the steer-failure check look
+  // for (`selectRecoveredSendTurn`). The turn id for a turn's first message; the `qiyan.steer` record
+  // for a steer.
+  clientId?: string;
 }
 
 export interface PiHistoryTurn {
@@ -196,38 +202,79 @@ export interface TurnsOptions {
 }
 
 // The conversation as turns, oldest first.
+//
+// A turn runs from its marker to its `qiyan.settled` entry. Inside it, a user message is a steer. A
+// user message outside any open marked turn -- a session begun in a terminal, or typed there after
+// QiYan's last turn ended -- opens a turn of its own, keyed by its entry.
 export function turnsOf(entries: readonly PiEntry[], options: TurnsOptions = {}): PiHistoryTurn[] {
-  const turns: Array<{ id: string; entries: PiEntry[] }> = [];
-  let current: { id: string; entries: PiEntry[]; marked: boolean } | undefined;
+  const turns: RawTurn[] = [];
+  let current: RawTurn | undefined;
+  // Steer ids recorded and not yet given to a user message. FIFO, and carried across a turn boundary:
+  // a steer left queued when its run settled is run by the next turn (§4 of the design).
+  const steerIds: string[] = [];
   for (const entry of activeBranch(entries)) {
     if (entry.type === "custom" && entry.customType === TURN_MARKER) {
       const turnId = (entry.data as { turnId?: unknown } | undefined)?.turnId;
       if (typeof turnId === "string" && turnId.length > 0) {
-        current = { id: turnId, entries: [entry], marked: true };
+        // A steer stranded by a settling run is re-sent as a turn of its own under the steer's id; its
+        // record is then answered by this turn, not by the next steer.
+        const stranded = steerIds.indexOf(turnId);
+        if (stranded >= 0) steerIds.splice(stranded, 1);
+        current = { id: turnId, entries: [], marked: true, settled: undefined, clientIds: new Map() };
         turns.push(current);
       }
       continue;
     }
-    // A user message with no marker in force -- a session begun in a terminal, before QiYan ran it --
-    // opens a turn of its own. Inside a marked turn it is a steer, and stays in that turn.
-    if (entry.type === "message" && entry.message?.role === "user" && current?.marked !== true) {
-      current = { id: `pi:${entry.id ?? turns.length}`, entries: [entry], marked: false };
-      turns.push(current);
+    if (entry.type === "custom" && entry.customType === SETTLED_ENTRY) {
+      const data = entry.data as { turnId?: unknown; aborted?: unknown } | undefined;
+      if (current && current.settled === undefined && data?.turnId === current.id) {
+        current.settled = { aborted: data.aborted === true };
+      }
       continue;
     }
-    current?.entries.push(entry);
+    if (entry.type === "custom" && entry.customType === STEER_ENTRY) {
+      const clientId = (entry.data as { clientId?: unknown } | undefined)?.clientId;
+      if (typeof clientId === "string" && clientId.length > 0) steerIds.push(clientId);
+      continue;
+    }
+    const open = current !== undefined && current.marked && current.settled === undefined;
+    if (entry.type === "message" && entry.message?.role === "user" && !open) {
+      current = { id: `pi:${entry.id ?? turns.length}`, entries: [], marked: false, settled: undefined, clientIds: new Map() };
+      turns.push(current);
+    }
+    if (!current) continue;
+    if (entry.type === "message" && entry.message?.role === "user" && current.entries.some(isUserMessage)) {
+      const clientId = steerIds.shift();
+      if (clientId !== undefined) current.clientIds.set(entry, clientId);
+    }
+    current.entries.push(entry);
   }
-  return turns.map((turn) => buildTurn(turn.id, turn.entries, turn.id === options.runningTurnId));
+  return turns.map((turn) => buildTurn(turn, turn.id === options.runningTurnId));
 }
 
-function buildTurn(turnId: string, entries: readonly PiEntry[], running: boolean): PiHistoryTurn {
+interface RawTurn {
+  id: string;
+  entries: PiEntry[];
+  marked: boolean;
+  settled: { aborted: boolean } | undefined;
+  clientIds: Map<PiEntry, string>;
+}
+
+function isUserMessage(entry: PiEntry): boolean {
+  return entry.type === "message" && entry.message?.role === "user";
+}
+
+function buildTurn(turn: RawTurn, running: boolean): PiHistoryTurn {
+  const turnId = turn.id;
   const items: PiHistoryItem[] = [];
   let ordinal = 0;
+  let compactions = 0;
   let requests = 0;
   let lastAssistant: PiMessage | undefined;
-  for (const entry of entries) {
+  for (const entry of turn.entries) {
     if (entry.type === "compaction") {
-      items.push({ type: "contextCompaction", id: compactionItemId(turnId, entry.id ?? String(items.length)), text: "", phase: "response" });
+      items.push({ type: "contextCompaction", id: compactionItemId(turnId, compactions), text: "", phase: "response" });
+      compactions += 1;
       continue;
     }
     if (entry.type !== "message" || !entry.message) continue;
@@ -236,11 +283,15 @@ function buildTurn(turnId: string, entries: readonly PiEntry[], running: boolean
       const text = messageText(message);
       if (text.length === 0) continue;
       const id = requests === 0 ? `${turnId}:request` : `${turnId}:request:${requests}`;
+      const clientId = requests === 0 ? (turn.marked ? turnId : undefined) : turn.clientIds.get(entry);
       requests += 1;
       const at = atMs(entry);
       // `content` as typed parts: the transcript reader reads a user message's `content`, and drops
       // an item in any other shape without a word.
-      items.push({ type: "userMessage", id, text, phase: "request", content: [{ type: "text", text }], ...(at === undefined ? {} : { atMs: at }) });
+      items.push({
+        type: "userMessage", id, text, phase: "request", content: [{ type: "text", text }],
+        ...(at === undefined ? {} : { atMs: at }), ...(clientId === undefined ? {} : { clientId }),
+      });
       continue;
     }
     if (message.role !== "assistant") continue;
@@ -250,13 +301,17 @@ function buildTurn(turnId: string, entries: readonly PiEntry[], running: boolean
     items.push({ type: "agentMessage", id: agentItemId(turnId, ordinal), text: messageText(message), phase: "response", ...(at === undefined ? {} : { atMs: at }) });
     ordinal += 1;
   }
-  const times = entries.map(atMs).filter((value): value is number => value !== undefined);
+  const times = turn.entries.map(atMs).filter((value): value is number => value !== undefined);
   const base = {
     id: turnId,
     ...(times.length === 0 ? {} : { startedAt: Math.min(...times) }),
   };
   if (running) return { ...base, status: "inProgress", items };
-  const terminal = terminalOf(lastAssistant, false);
+  // A marked turn with no settled record did not end: it was cut off (a crash, a restart) and is
+  // interrupted -- never in progress, which would make it the session's active turn forever. A turn
+  // from a terminal has no record either way, and is judged by its last message alone.
+  const cutOff = turn.marked && turn.settled === undefined;
+  const terminal = terminalOf(lastAssistant, cutOff || turn.settled?.aborted === true);
   const phased = carriesFinalAnswer(terminal)
     ? items.map((item) => (item.type === "agentMessage" ? { ...item, phase: "final_answer" } : item))
     : items;
@@ -273,8 +328,9 @@ function buildTurn(turnId: string, entries: readonly PiEntry[], running: boolean
   };
 }
 
-export function compactionItemId(turnId: string, entryId: string): string {
-  return `${turnId}:compaction:${entryId}`;
+// By ordinal within the turn: the live `compaction_end` event carries no entry id to agree on.
+export function compactionItemId(turnId: string, ordinal: number): string {
+  return `${turnId}:compaction:${ordinal}`;
 }
 
 // ---- Trace, goal, sessions ---------------------------------------------------------------------
