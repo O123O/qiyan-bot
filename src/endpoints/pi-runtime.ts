@@ -388,8 +388,10 @@ export class PiRuntime implements ManagedAppServerEndpoint {
         // `clear_queue` (`discardSteers`) was written after this steer, so Pi no longer holds it --
         // even if the owner has started a new turn since; it is never claimed for that turn. The
         // queue is cleared again only when no turn runs, or a new turn's own steers would go too.
-        if (state.running === undefined) await pi.request({ type: "clear_queue" }).catch(() => undefined);
-        state.steeringQueued = 0;
+        if (state.running === undefined) {
+          await pi.request({ type: "clear_queue" }).catch(() => undefined);
+          state.steeringQueued = 0;
+        }
         removeSteer(state, steer);
         await this.withdrawSteer(pi, clientId);
         throw new AppError("OPERATION_CONFLICT", `turn ${running} was interrupted before the steer landed; send it as a new turn instead`);
