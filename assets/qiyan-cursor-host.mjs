@@ -1482,6 +1482,11 @@ async function loadCursorSdk(importer) {
   }
   return sdk;
 }
+function enableCursorDiagnostics(sdk) {
+  if (typeof sdk.configureCursorSdk !== "function") return false;
+  sdk.configureCursorSdk({ local: { diagnosticLogs: true } });
+  return true;
+}
 async function readCursorApiKey(path = CURSOR_SDK_AUTH_PATH, env = process.env) {
   const fromEnv = env.CURSOR_API_KEY;
   if (fromEnv) return { apiKey: fromEnv };
@@ -1553,6 +1558,9 @@ function parseCursorHostArgs(argv) {
 }
 async function serveCursorHost(options, io) {
   const sdk = await loadCursorSdk(() => importCursorModule(options.sdkPath));
+  if (!enableCursorDiagnostics(sdk)) {
+    process.stderr.write("qiyan-cursor-host: this @cursor/sdk has no configureCursorSdk; its diagnostic logs stay off\n");
+  }
   const sqlitePath = cursorSqliteSpecifier(options.sdkPath);
   const { apiKey } = await readCursorApiKey();
   const host = new LocalCursorHost(sdk, {
