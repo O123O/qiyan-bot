@@ -267,6 +267,53 @@ test("a run that fails still settles the turn, as failed", async () => {
   );
 });
 
+// Why it failed travels with the terminal, in the SDK's own words: the runtime ends the turn with
+// "This turn failed: <reason>." -- but only when the run RESULT says it failed. A run whose
+// `wait()` throws is settled failed without a claim: the host lost the stream, and the store may
+// well record that run as finished, which the owner's panel would then contradict.
+test("a failed run result carries its reason with the terminal; a lost stream claims no failure", async () => {
+  const fake = sdk();
+  const said: string[] = [];
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", report: (line) => said.push(line) });
+  const events: CursorSessionEvent[] = [];
+  cursor.subscribe((event) => events.push(event));
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+
+  await cursor.send("s1", "turn-1", "hello");
+  fake.agents[0]!.runs[0]!.settle({
+    status: "error", error: { message: "Agent turn stopped after repeated resume attempts made no progress" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  await cursor.send("s1", "turn-2", "again");
+  const second = fake.agents[0]!.runs[1]!;
+  // The host is already reading this run's stream, so the throw comes from `wait()`.
+  second.wait = async () => { throw new Error("socket hang up"); };
+  second.settle({ status: "finished" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  await cursor.send("s1", "turn-3", "fine");
+  fake.agents[0]!.runs[2]!.settle({ status: "finished", error: { message: "ignored on success" } });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  await cursor.send("s1", "turn-4", "late");
+  fake.agents[0]!.runs[3]!.settle({ status: "expired" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  assert.deepEqual(
+    events.flatMap((event) => event.type === "turn/completed" ? [[event.uuid, event.status, event.failure]] : []),
+    [
+      ["turn-1", "failed", { reason: "Agent turn stopped after repeated resume attempts made no progress" }],
+      ["turn-2", "failed", undefined],
+      ["turn-3", "completed", undefined],
+      ["turn-4", "failed", { expired: true }],
+    ],
+  );
+  // The lost stream's text is not claimed as the turn's failure, but it is not lost either: it
+  // goes to the host's diagnostics, which the parent keeps in its private log.
+  assert.deepEqual(said, ["session s1: run ended in an exception: socket hang up"]);
+});
+
 test("closing a session cancels its run and settles the turn as interrupted", async () => {
   const { host: cursor, fake, events } = host();
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });

@@ -33,6 +33,17 @@ export async function loadCursorSdk(importer: () => Promise<unknown>): Promise<C
   return sdk as CursorSdk;
 }
 
+// Turns on the SDK's diagnostic logs, so a turn it abandons says why on stderr -- which the parent
+// keeps (see `cursorHostDiagnosticsLog`). Without them, a turn the SDK gave up on after repeated
+// stream failures recorded only "Agent turn stopped after repeated resume attempts made no
+// progress", with the failure kind and request ids of the attempts dropped. An SDK without the
+// switch is still served: the diagnostics are for the operator, not something a turn depends on.
+export function enableCursorDiagnostics(sdk: CursorSdk): boolean {
+  if (typeof sdk.configureCursorSdk !== "function") return false;
+  sdk.configureCursorSdk({ local: { diagnosticLogs: true } });
+  return true;
+}
+
 // CONFIGURATION_ERROR rather than a new code: a machine with no key is not configured to run
 // Cursor turns, and that code already classifies as proven-not-dispatched everywhere a send is
 // recovered — which is exactly true here, since nothing was sent.

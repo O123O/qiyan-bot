@@ -6,7 +6,7 @@ import test from "node:test";
 import type { AppError } from "../../src/core/errors.ts";
 import { runCursorLogin, resolveCursorAuth } from "../../src/cursor-host/login.ts";
 import {
-  cursorKeyExpiryWarning, cursorSqliteSpecifier, loadCursorLocalStore, loadCursorSdk, readCursorApiKey,
+  cursorKeyExpiryWarning, cursorSqliteSpecifier, enableCursorDiagnostics, loadCursorLocalStore, loadCursorSdk, readCursorApiKey,
 } from "../../src/cursor-host/requirements.ts";
 
 async function authStore(contents: string): Promise<string> {
@@ -55,6 +55,15 @@ test("an SDK that is absent or unrecognisable is reported as unsupported, not as
     return true;
   });
   await assert.rejects(() => loadCursorSdk(async () => ({ nothing: true })), /exposes no Agent.create/u);
+});
+
+test("the SDK's diagnostic logs are switched on, and an SDK without the switch is still usable", async () => {
+  const calls: unknown[] = [];
+  const sdk = await loadCursorSdk(async () => ({ Agent: { create() {} }, configureCursorSdk: (options: unknown) => { calls.push(options); } }));
+  assert.equal(enableCursorDiagnostics(sdk), true);
+  assert.deepEqual(calls, [{ local: { diagnosticLogs: true } }]);
+  const older = await loadCursorSdk(async () => ({ Agent: { create() {} } }));
+  assert.equal(enableCursorDiagnostics(older), false);
 });
 
 test("key expiry warns inside a week, and says so once expired", () => {

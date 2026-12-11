@@ -9,6 +9,8 @@ export interface CursorRunResult {
   readonly status?: string;
   readonly request_id?: string;
   readonly usage?: Record<string, unknown>;
+  // `RunResult.error`, "terminal failure details when available" (run.d.ts): `{ message, code? }`.
+  readonly error?: { readonly message?: unknown; readonly code?: unknown };
 }
 
 // Cursor's stream-json events, as observed from the headless CLI and the SDK: `system` (init,
@@ -169,6 +171,11 @@ export interface CursorAgentFactory {
 export interface CursorSdk {
   readonly Agent: CursorAgentFactory;
   readonly version?: string;
+  // Process-wide SDK defaults. `local.diagnosticLogs` makes the local agent write its internal
+  // warnings and errors to stderr, among them the `[AGENT_ERROR_DIAGNOSTICS]` line naming each
+  // failed attempt's request id and why it was retried or given up. Off by default, which is how
+  // a turn the SDK abandoned left no trace of why. Present on builds that have it (1.5.x).
+  readonly configureCursorSdk?: (options: { local?: { diagnosticLogs?: boolean | null } }) => void;
   // The account's real model catalogue. The SDK says so itself when a bad id is sent: "Use
   // Cursor.models.list() to discover valid selections." Present on builds that have it.
   readonly Cursor?: {

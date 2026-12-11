@@ -113,9 +113,11 @@ test("a run with no result joins the streamed deltas into the one message they s
   // what the owner needs, and the relay posts a final message only for that phase. The live
   // stream phases a failed turn the same way -- one shared predicate, `carriesFinalAnswer`.
   // Phasing it `response` was tried and it silenced the stored path entirely: this turn reports
-  // `completed`, so the relay's "no final response" warning does not fire for it either.
+  // `completed`, so the relay's "no final response" warning does not fire for it either. And it
+  // then says it failed, even though it said something first: a turn abandoned after streaming
+  // an answer otherwise reads as a worker that simply stopped.
   assert.deepEqual(history[0]!.items.map((item) => `${item.phase}:${item.text}`), [
-    "request:go", "final_answer:No Git/development",
+    "request:go", "final_answer:No Git/development", "final_answer:This turn failed without a reported reason.",
   ]);
 });
 
@@ -1353,4 +1355,13 @@ test("a run id that resolves to nothing is reported rather than read as silence"
     readTurnTrace(store([{ runId: "run-1", turnNumber: 1, status: "finished" }], {}), "agent-1", "run-missing"),
     (error: AppError) => error.code === "THREAD_NOT_FOUND",
   );
+});
+
+// The reason is posted to chat, so it is one line and bounded, however much the SDK said.
+test("a failure's reason reaches chat as one bounded line", async () => {
+  const { failureText } = await import("../../src/cursor-host/terminal.ts");
+  assert.equal(failureText("connection\n  stalled.  "), "This turn failed: connection stalled.");
+  assert.equal(failureText(undefined, true), "This turn expired before it finished.");
+  const long = failureText("x".repeat(2_000));
+  assert(long.length < 600 && long.endsWith("…."), long.slice(-10));
 });

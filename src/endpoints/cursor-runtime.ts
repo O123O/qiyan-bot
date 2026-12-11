@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { AppError, observedOutcome, tagObservedOutcome } from "../core/errors.ts";
 import type { QuiesceReport } from "../claude-host/protocol.ts";
 import type { CursorSessionEvent } from "../cursor-host/session.ts";
-import { carriesFinalAnswer, type CursorTerminal } from "../cursor-host/terminal.ts";
+import { carriesFinalAnswer, failureItemId, failureText, type CursorTerminal } from "../cursor-host/terminal.ts";
 import type { PermissionBlockedEvent } from "../app-server/managed-endpoint.ts";
 import type { EndpointLossKind, ManagedAppServerEndpoint } from "./types.ts";
 
@@ -1111,7 +1111,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // history a recovery reads straight after the terminal is already re-keyed.
       const state = this.threads.get(threadId);
       if (state && event.runId) rememberRun(state, event.runId, event.uuid);
-      this.settleTurn(threadId, event.uuid, event.status);
+      this.settleTurn(threadId, event.uuid, event.status, event.failure);
       return;
     }
     if (event.type === "session/compacted") {
@@ -1150,7 +1150,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
 
   // `terminal` is how the turn really ended; `status` is what the contract can say about it,
   // which has no "failed". They are passed separately on purpose -- see `finalAnswer`.
-  private settleTurn(threadId: string, turnId: string, terminal: CursorTerminal): void {
+  // `failure` is the SDK's run result saying the run failed, with its reason; see `failureText`.
+  private settleTurn(
+    threadId: string, turnId: string, terminal: CursorTerminal, failure?: { reason?: string; expired?: boolean },
+  ): void {
     const state = this.threads.get(threadId);
     if (!state || !state.running.includes(turnId)) return;
     const status = terminal === "completed" ? "completed" : "interrupted";
@@ -1158,6 +1161,16 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     state.generation += 1;
     state.lastTurnId = turnId;
     const items = finalAnswer(state.items.get(turnId) ?? [], terminal);
+    // The same sentence, under the same id, that the stored view ends a failed run with -- so the
+    // owner is told the turn failed and why, after whatever it had already said. Only when the run
+    // RESULT failed: a turn settled `failed` because the host lost the stream may be a run the
+    // store records as finished, and the two views must not disagree on whether it failed.
+    if (terminal === "failed" && failure !== undefined) {
+      items.push({
+        type: "agentMessage", id: failureItemId(turnId), text: failureText(failure.reason, failure.expired === true),
+        phase: "final_answer",
+      });
+    }
     state.items.delete(turnId);
     state.openItem.delete(turnId);
     state.boundaries.delete(turnId);

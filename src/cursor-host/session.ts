@@ -25,7 +25,12 @@ export type CursorSessionEvent =
   // knowing the id only at completion left that read's half-written answer under the run id,
   // where nothing ever replaced it.
   | { type: "turn/accepted"; sessionId: string; at: number; uuid: string; runId?: string }
-  | { type: "turn/completed"; sessionId: string; at: number; uuid?: string; runId?: string; status: "completed" | "failed" | "interrupted"; result?: Record<string, unknown> }
+  // `failure` is present only when the SDK's RUN RESULT says the run failed -- the same fact the
+  // store records, so the live view never claims a failure the stored view would contradict. A
+  // turn that ends in an exception (the host lost the stream, say) carries none: the run itself
+  // may well have finished. `reason` is the result's `error.message`; `expired` mirrors the
+  // stored view's wording for an expired run.
+  | { type: "turn/completed"; sessionId: string; at: number; uuid?: string; runId?: string; status: "completed" | "failed" | "interrupted"; result?: Record<string, unknown>; failure?: { reason?: string; expired?: boolean } }
   | { type: "content/assistant"; sessionId: string; at: number; message: Record<string, unknown> }
   // A tool the model ran. Forwarded because it is the ONLY message boundary Cursor gives:
   // the SDK streams token-level deltas with no message id (`SDKAssistantMessage.message` is
@@ -281,6 +286,7 @@ export class CursorSession {
   private async consume(run: CursorRun, uuid: string): Promise<void> {
     let status: "completed" | "failed" | "interrupted" = "failed";
     let result: Record<string, unknown> | undefined;
+    let failure: { reason?: string; expired?: boolean } | undefined;
     try {
       for await (const event of run.stream()) {
         this.project(event);
@@ -288,6 +294,13 @@ export class CursorSession {
       const outcome = await run.wait();
       result = outcome as Record<string, unknown>;
       status = terminalStatus(outcome.status);
+      if (status === "failed") {
+        const message = outcome.error?.message;
+        failure = {
+          ...(typeof message === "string" && message.length > 0 ? { reason: message } : {}),
+          ...(typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}),
+        };
+      }
     } catch (error) {
       status = this.closed ? "interrupted" : "failed";
       this.emit({
@@ -308,6 +321,7 @@ export class CursorSession {
         type: "turn/completed", sessionId: this.options.sessionId, at: this.now, uuid, status,
         ...(run.id ? { runId: run.id } : {}),
         ...(result === undefined ? {} : { result }),
+        ...(failure === undefined ? {} : { failure }),
       });
     }
   }

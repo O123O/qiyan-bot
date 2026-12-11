@@ -291,6 +291,17 @@ import { homedir } from "node:os";
 function carriesFinalAnswer(terminal) {
   return terminal !== "interrupted";
 }
+function failureText(reason, expired = false) {
+  const text2 = reason?.replace(/\s+/gu, " ").trim().replace(/[.\s]+$/u, "");
+  const bounded = text2 !== void 0 && text2.length > MAX_REASON_CHARS ? `${text2.slice(0, MAX_REASON_CHARS - 1)}\u2026` : text2;
+  const said = bounded === void 0 || bounded.length === 0 ? void 0 : bounded;
+  if (expired) return `This turn expired before it finished${said === void 0 ? "" : `: ${said}`}.`;
+  return `This turn failed${said === void 0 ? " without a reported reason" : `: ${said}`}.`;
+}
+var MAX_REASON_CHARS = 500;
+function failureItemId(turnId) {
+  return `${turnId}:failure`;
+}
 function runTerminal(status) {
   const value = status.toLowerCase();
   if (value === "finished" || value === "completed" || value === "success") return "completed";
@@ -315,12 +326,8 @@ function endedBadly(status) {
   const terminal = runTerminal(status);
   return terminal !== "completed" && terminal !== "interrupted";
 }
-function failureText(run) {
-  const reason = typeof run.error === "string" && run.error.length > 0 ? run.error : void 0;
-  if (run.status.toLowerCase() === "expired") {
-    return `This turn expired before it finished${reason === void 0 ? "" : `: ${reason}`}.`;
-  }
-  return `This turn failed${reason === void 0 ? " without a reported reason" : `: ${reason}`}.`;
+function runFailureText(run) {
+  return failureText(typeof run.error === "string" ? run.error : void 0, run.status.toLowerCase() === "expired");
 }
 function stampedMinute(text2) {
   const stamp = /<timestamp>([\s\S]*?)<\/timestamp>/iu.exec(text2)?.[1]?.trim();
@@ -681,7 +688,6 @@ async function readAgentHistory(store, agentId, options = {}) {
       });
     }
     const answers = [...own?.answers ?? []];
-    if (answers.length === 0 && endedBadly(run.status)) answers.push({ text: failureText(run) });
     const later = [...own?.later ?? []];
     let laterIndex = 0;
     const pushLater = (message) => {
@@ -712,9 +718,8 @@ async function readAgentHistory(store, agentId, options = {}) {
         ...answer.atMs === void 0 ? {} : { atMs: answer.atMs },
         // THE SHARED PREDICATE, the same one `finalAnswer` in cursor-runtime applies to the
         // live stream. Two independent expressions stood here before and came out opposite on
-        // an `error` run -- see the note in terminal.ts for what that cost. A failed turn's
-        // reason is still in the panel as a `response` item; it is the relay's warning, not a
-        // final answer, that tells chat the turn failed.
+        // an `error` run -- see the note in terminal.ts for what that cost. A failed turn then
+        // ends with its own `final_answer` item saying so (`failureItemId`, below).
         // `runTerminal` returns undefined for a run that has not ENDED as well as for one whose
         // status this host cannot name, and both default to `completed` here, matching
         // `turnStatus` above: a turn this host cannot name must not swallow what the worker
@@ -724,6 +729,9 @@ async function readAgentHistory(store, agentId, options = {}) {
       });
     });
     for (const message of later) pushLater(message);
+    if (endedBadly(run.status)) {
+      items.push({ type: "agentMessage", id: failureItemId(run.runId), text: runFailureText(run), phase: "final_answer" });
+    }
     const startedAt = epochMs(run.startedAt) ?? epochMs(run.createdAt);
     const completedAt = epochMs(run.endedAt) ?? epochMs(run.updatedAt) ?? startedAt;
     turns.push({
@@ -895,6 +903,7 @@ var CursorSession = class {
   async consume(run, uuid) {
     let status = "failed";
     let result;
+    let failure;
     try {
       for await (const event of run.stream()) {
         this.project(event);
@@ -902,6 +911,13 @@ var CursorSession = class {
       const outcome = await run.wait();
       result = outcome;
       status = terminalStatus(outcome.status);
+      if (status === "failed") {
+        const message = outcome.error?.message;
+        failure = {
+          ...typeof message === "string" && message.length > 0 ? { reason: message } : {},
+          ...typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}
+        };
+      }
     } catch (error) {
       status = this.closed ? "interrupted" : "failed";
       this.emit({
@@ -924,7 +940,8 @@ var CursorSession = class {
         uuid,
         status,
         ...run.id ? { runId: run.id } : {},
-        ...result === void 0 ? {} : { result }
+        ...result === void 0 ? {} : { result },
+        ...failure === void 0 ? {} : { failure }
       });
     }
   }
@@ -1073,6 +1090,9 @@ var LocalCursorHost = class _LocalCursorHost {
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
+      if (event.type === "session/error") {
+        this.options.report?.(`session ${request.sessionId}: run ended in an exception: ${event.message}`);
+      }
       for (const listener of this.listeners) listener(event);
     }));
     if (request.agentId !== void 0) await this.releaseCreateReservation(request.agentId, request.cwd);
@@ -1482,6 +1502,11 @@ async function loadCursorSdk(importer) {
   }
   return sdk;
 }
+function enableCursorDiagnostics(sdk) {
+  if (typeof sdk.configureCursorSdk !== "function") return false;
+  sdk.configureCursorSdk({ local: { diagnosticLogs: true } });
+  return true;
+}
 async function readCursorApiKey(path = CURSOR_SDK_AUTH_PATH, env = process.env) {
   const fromEnv = env.CURSOR_API_KEY;
   if (fromEnv) return { apiKey: fromEnv };
@@ -1553,6 +1578,9 @@ function parseCursorHostArgs(argv) {
 }
 async function serveCursorHost(options, io) {
   const sdk = await loadCursorSdk(() => importCursorModule(options.sdkPath));
+  if (!enableCursorDiagnostics(sdk)) {
+    process.stderr.write("qiyan-cursor-host: this @cursor/sdk has no configureCursorSdk; its diagnostic logs stay off\n");
+  }
   const sqlitePath = cursorSqliteSpecifier(options.sdkPath);
   const { apiKey } = await readCursorApiKey();
   const host = new LocalCursorHost(sdk, {
