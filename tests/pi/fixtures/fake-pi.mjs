@@ -69,6 +69,12 @@ function handle(cmd) {
       const message = cmd.message;
       if (message === "hang") return;
       if (message === "die") process.exit(3);
+      // Its last records written, then gone at once: they reach the parent after (or with) its exit.
+      if (message === "last-words") {
+        out({ type: "agent_settled", aborted: false });
+        respond(cmd, { disposition: "started" });
+        process.exit(4);
+      }
       if (message === "refuse") return respond(cmd, undefined, false, "nope");
       if (message.startsWith("/")) {
         const [name, ...rest] = message.slice(1).split(" ");

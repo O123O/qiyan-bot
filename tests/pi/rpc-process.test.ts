@@ -113,6 +113,27 @@ test("an unanswered command times out as uncertain, not as refused", async () =>
   await pi.close();
 });
 
+test("a command can wait longer than the process default", async () => {
+  const { pi } = harness({ requestTimeoutMs: 50 });
+  await pi.start();
+  const slow = pi.request({ type: "prompt", message: "hang" }, { timeoutMs: 400 });
+  const started = Date.now();
+  await assert.rejects(slow, (error: unknown) => error instanceof AppError && error.code === "OPERATION_UNCERTAIN");
+  assert.ok(Date.now() - started >= 350, "the per-command timeout applied");
+  await pi.close();
+});
+
+test("records written just before the child exits still arrive, before the exit is reported", async () => {
+  const { pi, events, exits } = harness();
+  await pi.start();
+  const answer = await pi.request<{ disposition: string }>({ type: "prompt", message: "last-words" });
+  assert.equal(answer.disposition, "started");
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.ok(events.some((event) => event.type === "agent_settled"));
+  assert.deepEqual(exits, ["exit_4"]);
+  await pi.close();
+});
+
 test("a command that cannot be spawned is reported as unavailable", async () => {
   const pi = new PiProcess({
     command: "/nonexistent/pi-binary", args: [], cwd: process.cwd(), env: process.env,

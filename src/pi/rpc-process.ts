@@ -33,6 +33,7 @@ export interface PiProcessOptions {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const CLOSE_GRACE_MS = 5_000;
+const EXIT_DRAIN_MS = 500;
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 
 interface Pending {
@@ -50,10 +51,12 @@ export class PiProcess {
   private stderrBuffer = "";
   private closing = false;
   private exited = false;
+  // Set at `exit`, before stdout has drained: nothing more may be written, though records still arrive.
+  private dead = false;
 
   constructor(private readonly options: PiProcessOptions) {}
 
-  get running(): boolean { return this.child !== undefined && !this.exited; }
+  get running(): boolean { return this.child !== undefined && !this.exited && !this.dead; }
   get pid(): number | undefined { return this.child?.pid; }
 
   async start(): Promise<void> {
@@ -76,19 +79,32 @@ export class PiProcess {
         reject(new AppError("ENDPOINT_UNAVAILABLE", `could not start pi (${this.options.command}): ${error.message}`));
       });
     });
+    // The last records Pi wrote (a settle, a response) can still be in the pipe when `exit` fires, so
+    // the process is declared gone only once stdout has drained -- or shortly after, since a
+    // grandchild that inherited the pipe could otherwise hold it open indefinitely.
+    const drained = new Promise<void>((resolve) => {
+      child.stdout!.once("end", () => resolve());
+      child.stdout!.once("close", () => resolve());
+    });
     child.on("exit", (code, signal) => {
-      this.finish(signal ? `signal_${signal}` : `exit_${code ?? "unknown"}`);
+      this.dead = true;
+      const reason = signal ? `signal_${signal}` : `exit_${code ?? "unknown"}`;
+      const grace = setTimeout(() => this.finish(reason), EXIT_DRAIN_MS);
+      grace.unref?.();
+      void drained.then(() => { clearTimeout(grace); this.finish(reason); });
     });
   }
 
   // Sends one command and resolves with its `data`. A `success: false` response is the command
   // refused -- nothing happened -- and is thrown as OPERATION_FAILED with Pi's own reason.
-  async request<T = unknown>(command: Record<string, unknown> & { type: string }): Promise<T> {
+  // `timeoutMs` overrides the process default for commands Pi answers only after real work: a
+  // `prompt` is answered after the pre-run compaction check, a `compact` after the whole summary.
+  async request<T = unknown>(command: Record<string, unknown> & { type: string }, options: { timeoutMs?: number } = {}): Promise<T> {
     if (!this.running || this.closing) {
       throw new AppError("ENDPOINT_UNAVAILABLE", `pi process is not running (${command.type})`);
     }
     const id = `q${++this.sequence}`;
-    const timeoutMs = this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    const timeoutMs = options.timeoutMs ?? this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     return await new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -105,7 +121,7 @@ export class PiProcess {
   // the grace period, SIGKILL after another. Resolves once the child is gone.
   async close(graceMs = CLOSE_GRACE_MS): Promise<void> {
     const child = this.child;
-    if (!child || this.exited) return;
+    if (!child || this.exited || this.dead) return;
     this.closing = true;
     const gone = new Promise<void>((resolve) => child.once("exit", () => resolve()));
     child.stdin!.end();
