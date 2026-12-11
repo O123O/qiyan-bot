@@ -4073,6 +4073,8 @@ export async function buildProductionApp(
           ...(piRulesFile === undefined ? {} : { rulesFile: piRulesFile }),
           onStderr: (line) => {
             piLog?.write(line);
+            // Expected: QiYan names each new worker's session, and Pi says so when it first opens it.
+            if (/No project session found with id .*creating a new session/u.test(line)) return;
             const now = Date.now();
             if (now - piStderrReportedAt < 60_000) return;
             piStderrReportedAt = now;
