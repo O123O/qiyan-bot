@@ -273,7 +273,8 @@ test("a run that fails still settles the turn, as failed", async () => {
 // well record that run as finished, which the owner's panel would then contradict.
 test("a failed run result carries its reason with the terminal; a lost stream claims no failure", async () => {
   const fake = sdk();
-  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  const said: string[] = [];
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", report: (line) => said.push(line) });
   const events: CursorSessionEvent[] = [];
   cursor.subscribe((event) => events.push(event));
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
@@ -308,6 +309,9 @@ test("a failed run result carries its reason with the terminal; a lost stream cl
       ["turn-4", "failed", { expired: true }],
     ],
   );
+  // The lost stream's text is not claimed as the turn's failure, but it is not lost either: it
+  // goes to the host's diagnostics, which the parent keeps in its private log.
+  assert.deepEqual(said, ["session s1: run ended in an exception: socket hang up"]);
 });
 
 test("closing a session cancels its run and settles the turn as interrupted", async () => {

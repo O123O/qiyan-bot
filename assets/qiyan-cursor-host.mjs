@@ -1090,6 +1090,9 @@ var LocalCursorHost = class _LocalCursorHost {
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
+      if (event.type === "session/error") {
+        this.options.report?.(`session ${request.sessionId}: run ended in an exception: ${event.message}`);
+      }
       for (const listener of this.listeners) listener(event);
     }));
     if (request.agentId !== void 0) await this.releaseCreateReservation(request.agentId, request.cwd);

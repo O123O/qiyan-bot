@@ -193,6 +193,12 @@ export class LocalCursorHost {
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
+      // A run that ended in an exception rather than a result: the turn settles failed without
+      // claiming why (the run itself may have finished), so its text is kept here, in the host's
+      // diagnostics, rather than nowhere.
+      if (event.type === "session/error") {
+        this.options.report?.(`session ${request.sessionId}: run ended in an exception: ${event.message}`);
+      }
       for (const listener of this.listeners) listener(event);
     }));
     // Only on a RESUME. A create makes its own reservation and holds the handle to it.
