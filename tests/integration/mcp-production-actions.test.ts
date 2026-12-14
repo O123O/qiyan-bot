@@ -815,6 +815,10 @@ test("the exact production MCP map succeeds for every local and remote manager a
     await call("pause_goal", { nickname }, endpoint);
     assert.equal((await call("get_goal", { nickname }, endpoint)).goal.status, "paused");
     await call("interrupt_session", { nickname }, endpoint).catch(() => undefined);
+    await waitUntilIdle(60_000, "the paused goal's turn did not end");
+    const pausedFinals = allFinals().length;
+    await new Promise((resolve) => setTimeout(resolve, 20_000));
+    assert.equal(allFinals().length, pausedFinals, "a paused goal started another lap");
     await call("resume_goal", { nickname }, endpoint);
     assert.equal((await call("get_goal", { nickname }, endpoint)).goal.status, "active");
     await call("cancel_goal", { nickname, interrupt_active_turn: true }, endpoint);
@@ -822,25 +826,50 @@ test("the exact production MCP map succeeds for every local and remote manager a
 
     // A background command's end starts a turn of its own, delivered.
     const beforeBackground = allFinals().length;
-    await send("Run the command `sleep 8; echo BG-DONE` with bash in the background (run_in_background true), then reply STARTED and stop. When it finishes, reply with what it printed.");
-    await finalMatching(/BG-DONE/u, beforeBackground, "the background command's own turn");
+    const background = await send("Run the command `sleep 8; echo BG-DONE` with bash in the background (run_in_background true), then reply STARTED and stop. When it finishes, reply with what it printed.");
+    await waitForValue(() => allFinals().slice(beforeBackground).find((row) => row.turn_id !== background.turnId && /BG-DONE/u.test(row.body)),
+      workerTimeoutMs, "the background command's own turn");
+
+    // Background work with no turn reads active; the owner's interrupt stops it, and no turn follows.
+    const longBackground = await send("Run the command `sleep 300` with bash in the background (run_in_background true), then reply STARTED and stop.");
+    await finalOf(longBackground.turnId, "the long background command's turn");
+    // Its turn has ended (its final is in), so "active" now is the background work alone.
+    const activeBy = Date.now() + 30_000;
+    while ((await nativeStatus()) !== "active") {
+      assert.ok(Date.now() < activeBy, "a worker idle with background work does not read active");
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+    const beforeStop = allFinals().length;
+    const stopped = await call("interrupt_session", { nickname }, endpoint);
+    assert.ok(stopped.stoppedBackgroundWork >= 1, `the interrupt stopped no background work: ${JSON.stringify(stopped)}`);
+    await waitUntilIdle(30_000, "the worker did not read idle after its background work stopped");
+    assert.ok((await sessionEntries()).some((entry) => entry.type === "custom" && entry.customType === "mypi-shell" && entry.data?.status === "stopped"),
+      "the session file does not show the command stopped");
+    await new Promise((resolve) => setTimeout(resolve, 10_000));
+    assert.equal(allFinals().length, beforeStop, "the stop started a turn");
 
     // A schedule due a few minutes out: the owner is told it was made; it survives an endpoint
     // restart (the worker is warmed because of it) and fires in its own turn, delivered.
-    const due = new Date(Date.now() + 3 * 60_000);
+    // Due at the start of a minute 4-5 minutes out, so the restart below comes well before it.
+    const due = new Date(Date.now() + 5 * 60_000);
+    due.setSeconds(0, 0);
     const cron = `${due.getMinutes()} ${due.getHours()} * * *`;
     const messagesBeforeSchedule = adapter.messages.length;
     const beforeSchedule = allFinals().length;
-    await send(`Call schedule_create with cron "${cron}", recurring false, and prompt "Reply with exactly the word SCHEDULED-PING." Then reply OK.`);
-    await waitFor(() => adapter.messages.slice(messagesBeforeSchedule).some((message) => message.body.includes(`[${nickname}]`) && /SCHEDULED-PING/u.test(message.body)),
+    const scheduling = await send(`Call schedule_create with cron "${cron}", recurring false, and prompt "Reply with exactly the word SCHEDULED-PING." Then reply OK.`);
+    await finalOf(scheduling.turnId, "the turn that made the schedule");
+    await waitFor(() => adapter.messages.slice(messagesBeforeSchedule).some((message) => message.body.includes(`[${nickname}]`) && /The model scheduled s\d+/u.test(message.body)),
       workerTimeoutMs, "the owner is told of the schedule");
-    await waitUntilIdle(60_000, "the schedule turn did not end");
-    await call("compact_session", { nickname }, endpoint);
+    const fired = () => allFinals().slice(beforeSchedule).find((row) => row.turn_id !== scheduling.turnId && /SCHEDULED-PING/u.test(row.body));
+    assert.ok(due.getTime() - Date.now() > 60_000, "the schedule is due too soon to prove the restart warms its worker; the model was slow");
     const beforeRestart = (await registryDocument(config.sessionRegistryPath)).sessions[nickname];
     await call("restart_endpoint", { endpoint }, endpoint);
+    assert.equal(fired(), undefined, "the schedule fired before the restart, so the warm-up is unproven");
     assert.deepEqual((await registryDocument(config.sessionRegistryPath)).sessions[nickname], beforeRestart, "pi restart changed the mapping");
-    assert.equal(await nativeStatus(), "idle");
-    await waitForValue(() => allFinals().slice(beforeSchedule).find((row) => /SCHEDULED-PING/u.test(row.body)), 6 * 60_000, "the schedule fired after the restart");
+    assert.ok(due.getTime() - Date.now() > 10_000, "the restart took until the schedule was due");
+    await waitForValue(fired, 7 * 60_000, "the schedule fired, after the restart, in a turn of its own");
+    await waitUntilIdle(60_000, "the schedule's turn did not end");
+    await call("compact_session", { nickname }, endpoint);
 
     await call("disconnect_endpoint", { endpoint }, endpoint);
     await call("restart_endpoint", { endpoint }, endpoint);

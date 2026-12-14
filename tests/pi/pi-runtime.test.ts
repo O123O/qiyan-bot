@@ -802,6 +802,21 @@ test("a worker with background work and no turn reads active, and the owner's st
   assert.equal((await runtime.request<any>("thread/read", { threadId })).thread.status.type, "idle");
   assert.deepEqual(notifications.at(-1), ["thread/status/changed", { threadId, status: { type: "idle" } }]);
   assert.deepEqual(await runtime.request<any>("thread/tasks/stop", { threadId }), { stopped: 0, remaining: 0 });
+  assert.ok(!pi.sent().some((sent) => sent.startsWith("prompt:/goal")), "no goal, nothing paused");
+  await runtime.closeConnection();
+});
+
+test("stopping background work pauses an active goal waiting on it", async () => {
+  const { runtime, started } = await setup();
+  const { threadId, pi } = await started();
+  pi.emit({ type: "entry_appended", entry: { type: "custom", customType: "mypi-goal", data: { goalId: "g", objective: "o", status: "active", laps: 1 } } });
+  pi.emit({ type: "extension_ui_request", id: "t", method: "setStatus", statusKey: "tasks", statusText: "1 background command" });
+  pi.answers.prompt = (command) => {
+    if (command.message === "/tasks stop all") pi.emit({ type: "extension_ui_request", id: "t", method: "setStatus", statusKey: "tasks" });
+    return { disposition: "handled" };
+  };
+  assert.deepEqual(await runtime.request<any>("thread/tasks/stop", { threadId }), { stopped: 1, remaining: 0 });
+  assert.equal(pi.sent().at(-1), "prompt:/goal pause stopped by the owner");
   await runtime.closeConnection();
 });
 

@@ -345,6 +345,8 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     // into a turn of its own under its id -- is that turn, not a second one.
     if (state.running === turnId) return { turn: { id: turnId, status: "inProgress" } };
     if (state.running) throw busy(threadId, state.running);
+    // A turn revives an archived thread (Codex parity).
+    this.options.archives?.remove(this.id, threadId);
     const settings = {
       ...(typeof params.model === "string" ? { model: params.model } : {}),
       ...(typeof params.effort === "string" ? { effort: params.effort } : {}),
@@ -716,6 +718,15 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     const deadline = this.now() + STOP_DRAIN_MS;
     while (activityTotal(state) > 0 && this.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
     const remaining = activityTotal(state);
+    // A goal waiting on that work has nothing left to wake it: the owner's stop pauses it, as an
+    // interrupt does, rather than leaving it to resume silently at the next message.
+    const goal = await this.readGoal(threadId).catch(() => null);
+    if (goal?.status === "active") {
+      await this.goalCommand(threadId, state, "pause stopped by the owner").catch((error: unknown) => {
+        this.options.onWorkerNotice?.(threadId,
+          `background work was stopped, but its goal could not be paused (${error instanceof Error ? error.message : String(error)}); it may continue`, "warning");
+      });
+    }
     return { stopped: Math.max(0, before - remaining), remaining };
   }
 
