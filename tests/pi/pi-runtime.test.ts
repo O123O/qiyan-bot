@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { AppError } from "../../src/core/errors.ts";
+import { AppError, observedOutcome } from "../../src/core/errors.ts";
 import { PiRuntime, splitModel, thinkingLevels, type PiProcessLike } from "../../src/endpoints/pi-runtime.ts";
 import type { PiEvent, PiProcessOptions } from "../../src/pi/rpc-process.ts";
 import { sessionDir, turnsOf, type PiEntry } from "../../src/pi/session-file.ts";
@@ -586,6 +586,16 @@ test("a prompt refused by a compaction that then ends with no run starts after a
   const answer = await runtime.request<any>("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
   assert.equal(answer.turn.id, "t-1");
   assert.deepEqual(notifications.filter(([method]) => method === "turn/started").map(([, params]) => params.turn.id), ["t-1"]);
+  await runtime.closeConnection();
+});
+
+test("a compaction Pi refuses failed outright: nothing happened", async () => {
+  const { runtime, started } = await setup();
+  const { threadId, pi } = await started();
+  pi.answers.compact = () => { throw new AppError("OPERATION_FAILED", "pi compact: Nothing to compact (session too small)"); };
+  const error = await runtime.request("thread/compact/start", { threadId }).then(() => undefined, (caught: unknown) => caught);
+  assert.ok(error instanceof AppError && /Nothing to compact/u.test(error.message));
+  assert.equal(observedOutcome(error), "no_effect");
   await runtime.closeConnection();
 });
 

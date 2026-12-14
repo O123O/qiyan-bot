@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { extname, join } from "node:path";
-import { AppError } from "../core/errors.ts";
+import { AppError, tagObservedOutcome } from "../core/errors.ts";
 import type { PermissionBlockedEvent } from "../app-server/managed-endpoint.ts";
 import { PiProcess, type PiEvent, type PiProcessOptions } from "../pi/rpc-process.ts";
 import {
@@ -523,7 +523,13 @@ export class PiRuntime implements ManagedAppServerEndpoint {
   private async compactStart(params: Record<string, unknown>): Promise<Record<string, never>> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
-    await this.withProcess(threadId, state, async (pi) => { await pi.request({ type: "compact" }, { timeoutMs: COMPACT_TIMEOUT_MS }); });
+    await this.withProcess(threadId, state, async (pi) => {
+      // Pi answers an error only for a compaction it did not do ("Nothing to compact", failed,
+      // aborted), and those write no entry: the session is as it was, so the call failed outright.
+      await pi.request({ type: "compact" }, { timeoutMs: COMPACT_TIMEOUT_MS }).catch((error: unknown) => {
+        throw error instanceof AppError && error.code === "OPERATION_FAILED" ? tagObservedOutcome(error, "no_effect") : error;
+      });
+    });
     return {};
   }
 
