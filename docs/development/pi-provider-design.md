@@ -1,14 +1,49 @@
 # Design: Pi as a worker provider
 
-Status: draft (revision 2: review findings H1-H2, M1-M5 and the Lows folded in; see §13)
+Status: draft (revision 3: Pi workers run mypi, whose goals, schedules and background tasks replace
+QiYan's own goal loop; see §0. Revision 2 answered review findings H1-H2, M1-M5 and the Lows, §13)
 
 Goal: QiYan manages [Pi](https://pi.dev) (`@earendil-works/pi-coding-agent`, measured on 1.9.1) workers the
 way it manages Codex, Claude and Cursor ones: create, resume, send, steer, interrupt, compact, set model
 and effort, read history, and run a goal — from chat and from the web UI.
 
-Non-goals for this revision: remote (ssh) Pi endpoints; keeping a Pi turn alive across a QiYan
-restart (the detached relay, §10); giving Pi workers QiYan's worker MCP tools (no provider receives
-them today, see `scheduling-service.ts`); subagents (Pi has none built in).
+## 0. Revision 3: the worker runs mypi
+
+Pi workers now run [mypi](https://github.com/mxinO/mypi), the owner's Pi harness (v0.3.0 or later),
+installed as a Pi package in the agentDir QiYan's `pi` reads. mypi already gives Pi what revision 2
+had QiYan add, plus what Codex and Claude workers have and revision 2 left out:
+
+- **Goals:** `/goal` and the `goal_update` tool, with laps, failure and no-progress limits, and
+  waiting for background work. QiYan's own goal loop (`qiyan.goal`, `qiyan_goal_update`, the
+  `agent_before_settle` handler) is removed; QiYan drives mypi's `/goal` (§7).
+- **Scheduled prompts** (`schedule_create`, cron, once or recurring, 30-day expiry), which fire in
+  RPC when the host sets `MYPI_SCHEDULES=1`. QiYan's own scheduler is NOT used for Pi workers (owner
+  decision, 2026-12-13): the worker schedules itself, as Claude Code does with its own cron.
+- **Goal laps as runs:** with `MYPI_GOAL_LAP_RUNS=1` (mypi 0.3.0) each goal lap is a run of its own,
+  so QiYan reports and delivers it as a turn without splitting anything.
+- **Background commands and subagents** (`bash` runs long commands in the background; `agent`), whose
+  end starts a turn.
+
+What QiYan must do in return (mypi's `docs/scheduled-prompts.md`, "a host that sets the variable"):
+run one process per session file (it does), **keep the process running while the session has
+schedules or running background work, start it again after a QiYan restart, and handle runs it did
+not start** (§4.1, §5). QiYan's extension keeps only the turn, steer and settle markers.
+
+Pi 1.10.0 facts this revision relies on (re-measured by the contract test, §12):
+- `before_agent_start` carries `messageType: "user" | "custom"`: a run started by a client `prompt`
+  is `user`; one an extension starts (`sendMessage(..., {triggerTurn: true})`) is `custom`.
+- Entries an extension returns from a settle boundary are committed with an `entry_appended` event
+  each, so a goal lap's continuation message is visible live as well as in the file.
+- `ctx.ui.setStatus` and `ctx.ui.notify` reach an RPC client as fire-and-forget
+  `extension_ui_request`s (`setStatus` with `statusKey`/`statusText`). mypi sets `schedule` (the
+  count and next run) and `tasks` (running background work) this way.
+- Extensions given with `-e` load before package extensions, so their handlers run first.
+- An extension command runs at once even mid-run; a `prompt` while a run is going (or a compaction
+  is) is refused ("already processing"). `_prepareRun` may compact before `before_agent_start`.
+
+Non-goals for this revision: remote (ssh) Pi endpoints (the next step, once local is done); keeping a Pi turn alive across a QiYan
+restart (the detached relay, §10); giving Pi workers QiYan's worker MCP tools (mypi's own schedules,
+goals and background tasks cover what those tools do for Claude).
 
 ## 1. Decision: one `pi --mode rpc` process per worker
 
@@ -68,7 +103,8 @@ EndpointManager ── PiRuntime (src/endpoints/pi-runtime.ts)        one per pi
                      │               `pi --mode rpc --approve --session-dir D --session-id T
                      │                    -e <qiyan-pi-extension> [--append-system-prompt RULES]`
                      └─ history / goal / list read from the session FILE (src/pi/session-file.ts)
-assets/qiyan-pi-extension.ts   the goal loop + turn marker, loaded into every worker's pi
+assets/qiyan-pi-extension.ts   turn, steer and settle markers, loaded into every worker's pi
+mypi (the owner's Pi package)  goals, schedules, background tasks, subagents
 ```
 
 - **Thread id = Pi session id**, chosen by QiYan (`randomUUID()`) and passed as `--session-id`. QiYan
@@ -93,11 +129,12 @@ assets/qiyan-pi-extension.ts   the goal loop + turn marker, loaded into every wo
   on restart (Cursor's `runTurnIds` problem does not exist here).
 - Every run QiYan causes is started by the runtime with a marker — including goal turns (§7), which
   the runtime starts itself and announces with `turn/started` as Codex announces its own goal turns.
-  QiYan's extension never starts a run. A run nobody asked for (a third-party extension) is still
-  reported: `agent_start` with no pending turn allocates an id and emits `turn/started`, but it has
-  no marker, so its stored view is keyed `pi:<entryId>` and the panel may show it twice until
-  reopened. Defensive only; nothing QiYan ships produces one.
-- `turn/start` on a busy thread is refused `SESSION_BUSY` (one run per session), as Cursor.
+  QiYan's extension never starts a run. Runs mypi starts by itself are marked and reported as turns
+  (§4.1). A run with no marker at all is still reported: `agent_start` with no pending turn
+  allocates an id and emits `turn/started`, and its stored view is keyed `pi:<entryId>`. Defensive
+  only.
+- `turn/start` on a busy thread is refused `SESSION_BUSY` (one run per session), as Cursor. An owner
+  message on a busy thread is steered by `SessionService.send` (mode `auto`), whoever started the run.
 - **Settings before the marker.** `set_model` / `set_thinking_level` write entries of their own, so
   they are sent BEFORE `/qiyan-turn`; turns are grouped by marker, never by adjacency (Pi or another
   extension may still write entries between a marker and its user message).
@@ -110,10 +147,13 @@ assets/qiyan-pi-extension.ts   the goal loop + turn marker, loaded into every wo
   with a non-empty steering queue it `clear_queue`s and runs the leftovers as a new turn it starts
   itself (first as the prompt, the rest steered in), so the owner's words are never stranded. Steering
   mode is `all` so several steers sent during one tool call arrive together.
-- **Interrupt** → `/qiyan-goal interrupt` (pauses an active goal: the owner said stop) then `abort`;
-  the turn settles `interrupted`. The pause is QiYan's, NOT the extension's reading of an abort:
-  Pi aborts its own run when it shuts down (`dispose()` → `abort()`), so "abort means pause" would
-  pause every goal on every bot restart.
+- **Interrupt** → `abort`, then `/goal pause interrupted by the owner` when a goal is active (any
+  turn of the session: steer and interrupt act on whatever run is going); the
+  turn settles `interrupted`. The pause is QiYan's, NOT a reading of the abort: Pi aborts its own run
+  when it shuts down, and mypi leaves a goal active on an RPC abort for that reason. The abort comes
+  first: mypi tells a running model about a pause with a steer, which Pi would deliver in a new run
+  after the abort; paused while idle, the note is only appended. Background work keeps running and
+  its end still starts a turn, as in a terminal.
 - **Settle** on `agent_settled`: `aborted` → interrupted; the last assistant message
   `stopReason: "error"` → failed (with the shared failure sentence, now in
   `endpoints/turn-terminal.ts`); otherwise completed. The extension also records
@@ -131,12 +171,50 @@ assets/qiyan-pi-extension.ts   the goal loop + turn marker, loaded into every wo
   thinking deltas → the current thinking text, throttled. Never stored.
 - **Token usage**: each assistant `message_end` → `thread/tokenUsage/updated` from its `usage`
   (`last`) and the running sum (`total`), with `modelContextWindow` from the model.
-- **Compaction**: `compaction_end` → a `contextCompaction` item on the running or last turn;
+- **Compaction**: `compaction_end` → a `contextCompaction` item on the running or last turn; one that
+  ends before the running turn's `agent_start` (Pi compacting in `_prepareRun`, before the marker is
+  written) goes on the last turn, as the file has it;
   `thread/compact/start` → Pi `compact`.
 - **Extension UI**: `confirm` → declined, `select/input/editor` → cancelled, each reported once as a
   status line and an operational warning (`pi_extension_ui_declined`). There is no owner on the
   other end of an RPC dialog today; declining is the safe default (e.g. pi-google-workspace's write
-  confirmation fails closed). `notify` → status line.
+  confirmation fails closed). `notify` → delivered to the owner as a worker notice (mypi uses it for
+  what the user must see: each schedule the model creates, a schedule missed or expired), except
+  while one of QiYan's `/goal` commands is in flight (mypi reports "no active goal" and the like that
+  way; that is the command's answer, not news). `setStatus` → kept per thread (§5),
+  not shown.
+
+### 4.1 Runs QiYan did not start (revision 3)
+
+mypi starts runs by itself: a schedule that comes due, a background command or subagent that ends
+while the worker is idle, and each goal lap (`MYPI_GOAL_LAP_RUNS=1`). Each is reported and
+delivered as a turn of its own, with ids the file agrees with:
+
+- **Every marker is written in `before_agent_start`.** `/qiyan-turn <id>` now only stores a pending
+  id. The extension's `before_agent_start` writes `qiyan.turn {turnId: pending}` for a `user` run and
+  `qiyan.turn {turnId: <uuid>, self: true, customType, lap?}` for a `custom` run (the trigger's
+  type, and `details.lap` for a goal lap), and always clears the pending id. So a run mypi starts
+  between QiYan's `/qiyan-turn` and its `prompt` is marked as mypi's, never under QiYan's id. Its
+  settle is recorded the same way (`qiyan.settled {turnId}`).
+- **QiYan's prompt refused** because a run (or a compaction) started first ("already processing" is
+  definite: Pi did nothing with it): the runtime clears the pending id (`/qiyan-turn` with no id),
+  replays the events it buffered, and waits, bounded, for either a self marker (then answers
+  `SESSION_BUSY` carrying that turn's id) or the compaction to end with no run (then starts the turn
+  itself). `SessionService.send` in mode `auto`, on that definite `SESSION_BUSY` only, re-checkpoints
+  the operation as a steer and steers once into the named turn; a flag stops the steer's own
+  fall-back-to-start from looping back. Mode `start` is unchanged (restart recovery reads
+  `SESSION_BUSY` as "already running").
+- **Live:** the runtime takes the id from the self marker's `entry_appended`, which arrives before the
+  run's `agent_start`, and emits `turn/started`; the rest is the ordinary projection and settle. The
+  relay delivers its final message to the owner like any other (it has no notion of who started a
+  turn); the assistant is not woken, as for a Codex goal turn.
+- **Stored:** a self turn's request item is its starting custom message when that is meant to be seen
+  (`display: true`: a scheduled prompt, a task's end), as a user item without a clientId; a goal lap
+  has none. Every user message in a self turn is a steer. A self turn is kept if it holds any
+  message; a QiYan-marked turn still needs its user message (a marker whose prompt never followed is
+  not a turn).
+- A schedule that fires between the owner's interrupt and the pause that follows it (§4) runs, and a
+  goal still active then gets a lap from it. Accepted: the window is one command long.
 
 ## 5. Processes
 
@@ -145,26 +223,21 @@ assets/qiyan-pi-extension.ts   the goal loop + turn marker, loaded into every wo
   (`<DATA_DIR>/logs/pi.<host>.log`, the Cursor host log's helper and throttled journal line).
 - **Lazy and reaped.** `thread/start` / `thread/resume` record the thread; the process starts on
   first need (a send, a setting, a goal command, a live read). A process idle for 15 minutes with no
-  running turn is closed (stdin EOF, then SIGTERM after 5 s). The thread stays "loaded" to QiYan, so
-  nothing above sees the reaping.
-- **Exit while a turn runs** settles it `interrupted` and drops the process; the next use starts a
-  new one on the same session. This is per thread: one worker's crash is not an endpoint loss — so the
-  endpoint-level `RuntimeRestartRecovery` never hears of it. The runtime takes an
-  `onThreadRuntimeLost(threadId)` hook instead, which production-app wires to the same
-  `enqueueRuntimeRecovery(…, RUNTIME_RESTART_RESUME_MESSAGE)`, bounded to 3 per thread per 30 minutes
-  so a `pi` that dies on every start cannot loop.
-- **Current settings are reported without a process.** `thread/start` starts the process eagerly (a
-  deliberate act; it returns Pi's real model and thinking level). `thread/resume` reads the file's last
-  `model_change` / `thinking_level_change`, falling back to the endpoint's configured model; it
-  reports `reasoningEffort` only when known. That is what `currentSessionSettings` observes, and the
-  effort option needs a model to project against.
-- **`model/list`** comes from a short-lived catalogue process (`pi --mode rpc --no-session`), cached
-  for 10 minutes; nothing at startup waits on it.
-- Settings are applied when the process starts and before each prompt: `set_model` (QiYan's model id
-  is `<provider>/<modelId>`, split at the first `/`) and `set_thinking_level`. Pi persists both, so
-  `settingsPersistNatively: true`.
-- Environment: the bot's environment minus QiYan's own secrets (an allowlist like Cursor's would
-  break provider credentials the owner set for Pi; a denylist of `QIYAN_*`, Slack/Telegram tokens).
+  running turn is closed (stdin EOF, then SIGTERM after 5 s), **unless mypi's last `schedule` or
+  `tasks` status for it is non-empty**: a schedule only fires in a live process, and background work
+  dies with it. The thread stays "loaded" to QiYan, so nothing above sees the reaping.
+- **Started again** when it should be running and is not:
+  - after a QiYan restart, by `thread/resume` (which the restore path already calls for every managed
+    session), when the file holds a live schedule: over all entries (not just the branch, as mypi
+    reads them), the latest `mypi-schedule` record per id, owned by this session, not `removed`, and
+    for a recurring one not past `expiresAt` (a past-due one-shot counts: mypi must run to report it). In the background,
+    one process at a time, so restore is not slowed. mypi then restores the schedules, moves recurring
+    ones to their next run and reports one-shots that passed; if none is left the status says so and
+    the process is reaped as usual;
+  - after the process exits while its last `schedule` or `tasks` status was non-empty (a crash), in
+    the background, within the existing loss bound (3 per 30 minutes).
+  Background commands and subagents end with the old process, as they do when a terminal `pi` exits.
+- **Environment:** `MYPI_SCHEDULES=1` and `MYPI_GOAL_LAP_RUNS=1`.
 
 ## 6. History, read from the session file
 
@@ -172,7 +245,8 @@ assets/qiyan-pi-extension.ts   the goal loop + turn marker, loaded into every wo
 never a process: they work for idle (reaped) workers and after a restart. The reader takes the
 active branch (walk `parentId` from the last entry), groups entries into turns at each
 `qiyan.turn` marker (a user message without one — a session started in a terminal — opens a turn
-keyed `pi:<entryId>`), and maps messages to items by the shared split rule. A failed run ends with
+keyed `pi:<entryId>`), reads self markers as §4.1 says, drops a QiYan marker whose prompt never followed,
+and maps messages to items by the shared split rule. A failed run ends with
 the failure sentence under `<turnId>:failure`, as Cursor's does. Reads are cached by (size, mtime)
 — `~/.pi` is on NFS here — and served with the same id-cursor paging as Cursor.
 
@@ -188,34 +262,30 @@ item of a marked turn carries `clientId = turnId`; steered user messages carry t
 A running turn's live items and its stored ones share ids by construction (§4), so the panel's
 merge-by-id folds them.
 
-## 7. Goals: the loop runs in Pi, QiYan controls it
+## 7. Goals: mypi's loop, QiYan's commands (revision 3)
 
-`assets/qiyan-pi-extension.ts` (loaded with `-e`) owns the goal:
+The goal is mypi's: state in `mypi-goal` custom entries (`goalId`, `objective`, `status` active |
+paused | blocked | complete, `laps`, `reason`), the loop at Pi's settle boundary, `goal_update` for the
+model, failure and no-progress limits, and waiting while background work or the model's schedules
+are pending. QiYan only issues commands and reads the state:
 
-- State is a `custom{customType:"qiyan.goal"}` entry `{goalId, objective, status, continuations,
-  failures, reason?, updatedAt}`; the latest one is current. Restored on `session_start`.
-- Commands (handled, never model turns): `/qiyan-goal set <objective>`, `pause`, `resume`, `clear`.
-- Tool `qiyan_goal_update({status: "complete" | "paused", summary})` — how the model ends or parks it.
-- **Continuation** in `agent_before_settle`: when the goal is active, return `continue: true` with a
-  hidden `custom_message` restating the objective and how to finish (call the tool). Counted in
-  `continuations`.
-- **Failures**: an `outcome` of error still continues (Pi already ran its own retries); three
-  consecutive failed laps pause the goal with the error as `reason`.
-- **No progress**: three consecutive laps with no tool call and no goal update pause it.
-- **Abort** does NOT pause by itself (Pi aborts on its own shutdown, §4). QiYan's interrupt sends
-  `/qiyan-goal interrupt` first, which pauses an active goal with reason "interrupted by the owner".
-- A `tokenBudget` is refused (`UNSUPPORTED_CAPABILITY`), as Cursor does. Clear is recorded as
-  `{cleared: true}`; `goal/get` then answers `null`.
-
-QiYan side: `thread/goal/get` reads the latest `qiyan.goal` entry (the live one from
-`entry_appended` when newer); each `entry_appended` of that type emits `thread/goal/updated` /
-`cleared` at once — no polling. `set` on an idle worker sends the command and then starts a turn
-(`Work toward your goal: …`) carrying pending settings; `resume` likewise; `clear`/`pause` are the
-command alone (they take effect at the next boundary of a running turn). An idle set/resume is
-therefore a TURN, carrying the pending settings: `goalCommandsAreTurns: true`. After a QiYan restart
-an `active` goal has no process: `goalNeedsRestartResume: true` makes `resumeGoalDrivenClaudeWorker`
-enqueue `RUNTIME_RESTART_RESUME_MESSAGE` as an ordinary turn, and the extension continues the goal
-from inside it.
+- **Set:** `/goal set <objective>` (`/goal <objective>` when the objective starts with the word `up`,
+  which mypi reads as "set up …"), then, if idle, a turn carrying the pending settings; mypi restates
+  the goal to the model as that run starts (in RPC, `/goal` itself starts no run).
+  `goalCommandsAreTurns` stays true.
+- **Pause:** `/goal pause <reason>`; **resume:** `/goal resume`, then a turn if idle; **clear:**
+  `/goal clear`. Interrupt pauses after the abort (§4).
+- **Read:** `thread/goal/get` takes the latest `mypi-goal` entry (the live one from `entry_appended`
+  when newer); each such entry emits `thread/goal/updated` / `cleared`. `laps` is reported as
+  `continuationCount`. `blocked` is a QiYan goal status already.
+- **After a QiYan restart** an active goal has no process: `goalNeedsRestartResume` stays true, and the
+  resume turn lets mypi continue it. (If the goal was only waiting for the model's own schedule, that
+  turn is an early lap; mypi counts it toward its no-progress limit. Accepted: rare, and bounded.)
+- **Laps:** each is a self-started turn (§4.1); `laps` is reported as `continuationCount`.
+- A `tokenBudget` is refused (`UNSUPPORTED_CAPABILITY`): mypi goals have none (owner decision).
+- **mypi is required.** The process's `get_commands` must list `goal`; otherwise every goal call is
+  refused with "this pi worker does not have mypi installed", instead of the command reaching the
+  model as a prompt.
 
 ## 8. Configuration
 
@@ -225,7 +295,7 @@ from inside it.
         "command": "pi" }
 ```
 
-`model` optional (Pi's own default otherwise); `rules_file` → `--append-system-prompt <file>` (Pi
+Pi must have mypi installed (§0); QiYan checks for its `/goal` command. `model` optional (Pi's own default otherwise); `rules_file` → `--append-system-prompt <file>` (Pi
 reads project `AGENTS.md`/`CLAUDE.md` itself; this carries the owner's global rules without writing
 into the repo); `command` defaults to `pi` on PATH. Local only, at most one, as Cursor. Projects are
 trusted (`--approve`): the owner chose the project.
@@ -266,7 +336,24 @@ implementation replaces spawn with connect. Out of scope here.
 - **Lazy file** (§2): a goal set on a never-used worker exists only in memory until the turn that
   starts right after it writes the first message; the runtime reads the live value meanwhile.
 
+- **mypi drift.** QiYan reads mypi's entry kinds (`mypi-goal`, `mypi-schedule`), its `/goal`
+  grammar, its `schedule`/`tasks` status keys and its two environment switches. The
+  contract test runs against the installed mypi and fails loudly when one changes.
+
 ## 13. Review record
+
+Revision 3's review: H1 (a send racing a run mypi starts lost that run and could mislabel a steer)
+→ markers written in `before_agent_start`, refusal → `SESSION_BUSY` with events replayed, `auto`
+retries as a steer; H2 (self turns dropped by the reader, steer ids shifted) → self-turn rules; H3
+and M1 (lap turns read as interrupted; owner races at a split) → no split at all: mypi's
+`MYPI_GOAL_LAP_RUNS` (M2); M3 → restart after a crash while busy; M4 → no notices during QiYan's
+commands; M5 → warm only on a live schedule, in `thread/resume`, in the background (the
+`warmOnRestore` capability is dropped). Re-review: N1 (a lap started from `agent_settled` held back
+other settle work and nested) → mypi starts it from a timer, only if idle; N2 (a send during a
+compaction found nothing to steer) → the bounded wait above; N3 → the retry's exact rules; N4 → mute
+only `/goal`; N5 → clear the pending id on a refusal; Lows → the predicate reads all entries; a
+pre-run compaction is placed by `agent_start`, with a test. Lows: interrupt/schedule window and the restart lap
+accepted and stated; pre-run compaction placement; the trigger's type in the self marker.
 
 Revision 2 answers the design review: H1 (shutdown abort paused goals) → explicit
 `/qiyan-goal interrupt`; H2 (no turn end in the file; steers split turns) → `qiyan.settled` and
@@ -278,7 +365,26 @@ every text-bearing message, derivable compaction ids, `tokenBudget` refused, cac
 
 ## 12. Implementation plan
 
-Each step lands as its own commit with its tests; `npm run check` green at every step.
+Revision 2's steps 1-7 are done (on `mxin/pi-provider`). Revision 3, each step a commit with its tests:
+
+1. **Extension:** drop the goal loop, `qiyan.goal`, the goal command and tool; write every marker in
+   `before_agent_start` (pending id for `user`, self marker for `custom`); record each run's settle.
+2. **Session file:** goal from `mypi-goal`; self turns (request item, steers, kept with any message);
+   a live-schedule predicate for warming.
+3. **Runtime:** self-turn ids from the marker's `entry_appended`; busy/compacting refusal →
+   `SESSION_BUSY` with the buffered events replayed; goal commands as mypi `/goal`; interrupt = abort
+   then pause; `notify` → worker-notice hook (not during QiYan's commands); `setStatus` honoured by
+   the reaper; restart after a crash while busy; warm on resume; both environment switches; mypi
+   presence check.
+4. **Service + wiring:** `SessionService.send` (`auto`) retries a `SESSION_BUSY` start once as a steer;
+   the notice hook to `deliveries.prepare` for the owner binding; README and the example config say
+   mypi is required.
+5. **Contract + live:** contract tests against the installed Pi 1.10 + mypi (self marker, lap runs,
+   status keys, `/goal` handled); a live acceptance on a scratch worker through a test bot instance
+   (not the live service, no existing workers): send, steer, interrupt, goal with two laps delivered,
+   a schedule firing and delivered, a background command's end delivered, restart warm-up.
+
+Revision 2's plan, for the record. Each step landed as its own commit with its tests; `npm run check` green at every step.
 
 1. **Neutral terminal module.** Move `failureText` / `failureItemId` / `carriesFinalAnswer` from
    `cursor-host/terminal.ts` to `src/endpoints/turn-terminal.ts` (Cursor re-imports). No behaviour change.
