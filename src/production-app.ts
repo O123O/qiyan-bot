@@ -4069,6 +4069,8 @@ export async function buildProductionApp(
           extensionPath: piExtensionAsset,
           agentDir: piAgentDir(process.env),
           env: piWorkerEnv(process.env),
+          // The same endpoint-keyed tombstones as Claude's: Pi has no archive either.
+          archives: claudeArchives!,
           ...(localPiDef.model === undefined ? {} : { model: localPiDef.model }),
           ...(piRulesFile === undefined ? {} : { rulesFile: piRulesFile }),
           onStderr: (line) => {

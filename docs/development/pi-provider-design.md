@@ -318,7 +318,9 @@ trusted (`--approve`): the owner chose the project.
 | threadsDiscoverableBySource | false | `threadSource` is not persisted; like Cursor, a resume after restart echoes `threadSource: null`, so adoption by creation nonce only works within the creating process |
 | goalNeedsRestartResume | true | the process dies with QiYan |
 
-`thread/archive` and `thread/tasks/stop` are refused by name (`UNSUPPORTED_CAPABILITY`);
+`thread/archive` closes the worker's `pi` and tombstones the thread in the same endpoint-keyed
+store Claude uses, so discovery lists it as archived; a resume revives it. `thread/tasks/stop` is
+refused by name (`UNSUPPORTED_CAPABILITY`);
 `thread/name/set` → `set_session_name`.
 
 ## 10. Later: surviving a restart

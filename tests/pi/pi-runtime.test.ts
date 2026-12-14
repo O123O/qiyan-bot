@@ -751,3 +751,31 @@ test("a stranded steer refused by a compaction that ends with no run still start
   assert.ok(notifications.some(([method, params]) => method === "turn/started" && params.turn.id === "c-1"));
   await runtime.closeConnection();
 });
+
+test("an archived worker's pi is closed and discovery lists it only as archived, until a resume revives it", async () => {
+  const tombstones = new Set<string>();
+  const archives = {
+    add: (endpointId: string, threadId: string) => { tombstones.add(`${endpointId}/${threadId}`); },
+    has: (endpointId: string, threadId: string) => tombstones.has(`${endpointId}/${threadId}`),
+    remove: (endpointId: string, threadId: string) => { tombstones.delete(`${endpointId}/${threadId}`); },
+  };
+  const { runtime, agentDir } = await setup({ archives });
+  await writeSession(agentDir, "/proj", "s-1", [{ type: "message", message: { role: "user", content: "hi" } }]);
+  await runtime.request("thread/resume", { threadId: "s-1", cwd: "/proj" });
+  await runtime.request("thread/archive", { threadId: "s-1" });
+  assert.deepEqual((await runtime.request<any>("thread/list", { cwd: "/proj" })).data, []);
+  assert.deepEqual((await runtime.request<any>("thread/list", { cwd: "/proj", archived: true })).data.map((row: any) => row.id), ["s-1"]);
+  await assert.rejects(runtime.request("turn/start", { threadId: "s-1", clientUserMessageId: "t-1", input: "go" }));
+  await runtime.request("thread/resume", { threadId: "s-1", cwd: "/proj" });
+  assert.deepEqual((await runtime.request<any>("thread/list", { cwd: "/proj" })).data.map((row: any) => row.id), ["s-1"]);
+  await runtime.closeConnection();
+});
+
+test("a worker running a turn is not archived", async () => {
+  const { runtime, started } = await setup({ archives: { add: () => assert.fail("tombstoned"), has: () => false, remove: () => undefined } });
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  await assert.rejects(runtime.request("thread/archive", { threadId }), (error: unknown) => error instanceof AppError && error.code === "SESSION_BUSY");
+  assert.equal(pi.closed, false);
+  await runtime.closeConnection();
+});

@@ -61,6 +61,13 @@ export interface PiRuntimeOptions {
   // A notice mypi raised for the user (a schedule the model created, one that was missed or expired),
   // to be delivered to the owner. Not called for the answers to QiYan's own `/goal` commands.
   readonly onWorkerNotice?: (threadId: string, text: string, level: string) => void;
+  // Emulated archive (Pi has none): an archived thread is tombstoned here and hidden from discovery,
+  // as for Claude. A turn or a resume revives it.
+  readonly archives?: {
+    add(endpointId: string, threadId: string, now?: number): void;
+    has(endpointId: string, threadId: string): boolean;
+    remove(endpointId: string, threadId: string): void;
+  };
   readonly now?: () => number;
   readonly idleReapMs?: number;
   readonly catalogTtlMs?: number;
@@ -228,9 +235,12 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       case "thread/goal/get": return { goal: wireGoal(await this.readGoal(requireString(args.threadId, "threadId"))), known: true } as T;
       case "thread/goal/set": return await this.goalSet(args) as T;
       case "thread/goal/clear": return await this.goalClear(args) as T;
-      // Pi has no archive and no per-task stop: refused by name, so nothing reads a gap as a fact.
-      case "thread/archive":
-      case "thread/unarchive":
+      case "thread/archive": return await this.threadArchive(args) as T;
+      case "thread/unarchive": {
+        this.options.archives?.remove(this.id, requireString(args.threadId, "threadId"));
+        return {} as T;
+      }
+      // No per-task stop: refused by name, so nothing reads a gap as a fact.
       case "thread/tasks/stop":
       default:
         throw new AppError("UNSUPPORTED_CAPABILITY", `pi endpoint does not implement ${method}`);
@@ -264,6 +274,8 @@ export class PiRuntime implements ManagedAppServerEndpoint {
   private async threadResume(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const threadId = requireString(params.threadId, "threadId");
     const cwd = requireString(params.cwd, "cwd");
+    // Resuming an archived thread revives it (Codex parity).
+    this.options.archives?.remove(this.id, threadId);
     if (this.threads.has(threadId)) return this.threadView(threadId);
     const state = this.newState(cwd, undefined);
     this.threads.set(threadId, state);
@@ -278,6 +290,16 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     // one at a time, so restoring many workers is not slowed (design §5).
     if (hasLiveSchedule(entries, threadId, this.now())) this.warm(threadId, state);
     return this.threadView(threadId);
+  }
+
+  // Pi has no archive: the thread's process is closed and the thread tombstoned, so discovery lists it
+  // as archived. Its session file stays, as Codex's rollout does.
+  private async threadArchive(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const threadId = requireString(params.threadId, "threadId");
+    if (this.threads.get(threadId)?.running) throw busy(threadId, this.threads.get(threadId)!.running);
+    await this.threadUnsubscribe({ threadId });
+    this.options.archives?.add(this.id, threadId, this.now());
+    return {};
   }
 
   private async threadUnsubscribe(params: Record<string, unknown>): Promise<Record<string, never>> {
@@ -537,7 +559,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
 
   // The sessions Pi holds, for adoption: one project's when a cwd is given, every project's otherwise.
   private async threadList(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (params.archived === true) return { data: [], nextCursor: null };
+    const wantArchived = params.archived === true;
     let rows: PiSessionSummary[];
     if (typeof params.cwd === "string" && params.cwd.length > 0) {
       rows = await listSessions(sessionDir(this.options.agentDir, params.cwd));
@@ -547,6 +569,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       rows = (await Promise.all(dirs.map((dir) => listSessions(join(root, dir))))).flat()
         .sort((left, right) => right.updatedAt - left.updatedAt);
     }
+    rows = rows.filter((row) => (this.options.archives?.has(this.id, row.sessionId) ?? false) === wantArchived);
     const offset = typeof params.cursor === "string" && params.cursor.length > 0 ? Number.parseInt(params.cursor, 10) || 0 : 0;
     const limit = typeof params.limit === "number" && params.limit > 0 ? Math.trunc(params.limit) : rows.length;
     const page = rows.slice(offset, offset + limit);
