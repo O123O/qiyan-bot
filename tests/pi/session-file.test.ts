@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  activeBranch, findSessionFile, goalOf, listSessions, parseSessionText, readSessionEntries, sessionDir, traceOf, turnsOf,
+  activeBranch, findSessionFile, goalOf, hasLiveSchedule, listSessions, parseSessionText, readSessionEntries, sessionDir, traceOf, turnsOf,
   type PiEntry,
 } from "../../src/pi/session-file.ts";
 
@@ -140,12 +140,12 @@ test("only the active branch is read", () => {
   assert.deepEqual(turnsOf(entries)[0]!.items.map((item) => item.text), ["q", "kept"]);
 });
 
-test("the goal is the latest record, and a cleared goal reads as none", () => {
-  const goal = (data: Record<string, unknown>) => ({ type: "custom", customType: "qiyan.goal", data });
+test("the goal is mypi's latest record, and a cleared goal reads as none", () => {
+  const goal = (data: Record<string, unknown>) => ({ type: "custom", customType: "mypi-goal", data });
   assert.equal(goalOf(session(marker("t1"))), null);
-  const set = goalOf(session(goal({ goalId: "g1", objective: "ship it", status: "active", continuations: 0 }),
-    goal({ goalId: "g1", objective: "ship it", status: "paused", continuations: 3, reason: "stuck" })));
-  assert.deepEqual(set, { goalId: "g1", objective: "ship it", status: "paused", continuations: 3, reason: "stuck" });
+  const set = goalOf(session(goal({ goalId: "g1", objective: "ship it", status: "active", laps: 0 }),
+    goal({ goalId: "g1", objective: "ship it", status: "blocked", laps: 3, reason: "stuck" })));
+  assert.deepEqual(set, { goalId: "g1", objective: "ship it", status: "blocked", continuations: 3, reason: "stuck" });
   assert.equal(goalOf(session(goal({ goalId: "g1", objective: "x", status: "active" }), goal({ cleared: true }))), null);
 });
 
@@ -177,4 +177,44 @@ test("files are found by id, read with a cache, and listed newest first", async 
   assert.equal((await readSessionEntries(path!)).length, 1);
   const listed = await listSessions(dir);
   assert.deepEqual(listed.map((row) => [row.sessionId, row.cwd, row.preview]), [["s-new", "/p", ""], ["s-old", "/p", "first prompt"]]);
+});
+
+const selfMarker = (turnId: string, customType: string, lap?: number) =>
+  ({ type: "custom", customType: "qiyan.turn", data: { turnId, self: true, customType, ...(lap === undefined ? {} : { lap }) } });
+const mypiMessage = (customType: string, content: string, display: boolean) => ({ type: "custom_message", customType, content, display });
+
+test("a run mypi started is a turn: its visible starting message is the request, and owner messages in it are steers", () => {
+  const turns = turnsOf(session(
+    marker("t1"), user("set a reminder"), said("done"), settled("t1"),
+    selfMarker("s1", "mypi-scheduled-prompt"), mypiMessage("other-note", "patch", false),
+    mypiMessage("mypi-scheduled-prompt", "[Scheduled prompt s1] check CI", true), said("CI is green"),
+    steerId("c-9"), user("also check lint"), said("lint is clean"), settled("s1"),
+    selfMarker("s2", "mypi-goal-message", 1), mypiMessage("mypi-goal-message", "[Goal, lap 1]", false), said("lap work"), settled("s2"),
+  ));
+  assert.deepEqual(turns.map((turn) => [turn.id, turn.status]), [["t1", "completed"], ["s1", "completed"], ["s2", "completed"]]);
+  const [, scheduled, lap] = turns;
+  assert.deepEqual(scheduled!.items.map((item) => [item.id, item.type, item.text, item.clientId]), [
+    ["s1:request", "userMessage", "[Scheduled prompt s1] check CI", undefined],
+    ["s1:0", "agentMessage", "CI is green", undefined],
+    ["s1:request:1", "userMessage", "also check lint", "c-9"],
+    ["s1:1", "agentMessage", "lint is clean", undefined],
+  ]);
+  assert.deepEqual(lap!.items.map((item) => [item.id, item.text]), [["s2:0", "lap work"]], "a goal lap has no request item");
+});
+
+test("a self marker with nothing after it is not a turn; with only its message it is", () => {
+  const turns = turnsOf(session(
+    selfMarker("s1", "mypi-task-note"), selfMarker("s2", "mypi-task-note"), mypiMessage("mypi-task-note", "[Command b1 finished]", true),
+  ));
+  assert.deepEqual(turns.map((turn) => [turn.id, turn.status]), [["s2", "interrupted"]]);
+});
+
+test("a live schedule is the latest record per id, this session's, not removed and not expired", () => {
+  const record = (data: Record<string, unknown>) => ({ type: "custom", customType: "mypi-schedule", data: { owner: "me", ...data } });
+  const now = 10_000;
+  assert.equal(hasLiveSchedule(session(), "me", now), false);
+  assert.equal(hasLiveSchedule(session(record({ id: "s1", recurring: false, next: 5 })), "me", now), true, "a past-due one-shot still counts");
+  assert.equal(hasLiveSchedule(session(record({ id: "s1", recurring: true }), record({ id: "s1", recurring: true, removed: true })), "me", now), false);
+  assert.equal(hasLiveSchedule(session(record({ id: "s1", recurring: true, expiresAt: 9_000 })), "me", now), false);
+  assert.equal(hasLiveSchedule(session(record({ id: "s1", recurring: true, owner: "a-fork-parent" })), "me", now), false);
 });

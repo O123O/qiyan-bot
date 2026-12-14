@@ -12,14 +12,18 @@ import { carriesFinalAnswer, failureItemId, failureText, type TurnTerminal } fro
 //
 // Turn boundaries are QiYan's own markers. Pi records messages, not runs, and a steer is a user
 // message in the middle of a run, so "a user message starts a turn" would split one turn at every
-// steer. Before each prompt the runtime has the extension append `custom{customType: TURN_MARKER}`
-// carrying QiYan's turn id; a turn is everything from one marker to the next. That makes a stored
-// turn's id the SAME id its live twin used, durably -- no run-to-turn map that dies with the process.
+// steer. The extension appends `custom{customType: TURN_MARKER}` as each run starts: under QiYan's
+// turn id for a run QiYan prompted, and under a fresh id with `self: true` for a run mypi started by
+// itself (a schedule, a task's end, a goal lap). A turn is everything from one marker to the next.
+// That makes a stored turn's id the SAME id its live twin used, durably -- no run-to-turn map that
+// dies with the process.
 
 export const TURN_MARKER = "qiyan.turn";
 export const SETTLED_ENTRY = "qiyan.settled";
 export const STEER_ENTRY = "qiyan.steer";
-export const GOAL_ENTRY = "qiyan.goal";
+// mypi's own records (the owner's Pi harness, design §0): its goal, and its scheduled prompts.
+export const GOAL_ENTRY = "mypi-goal";
+export const SCHEDULE_ENTRY = "mypi-schedule";
 
 export interface PiEntry {
   readonly type: string;
@@ -65,7 +69,8 @@ export interface PiHistoryTurn {
 export interface PiGoal {
   goalId: string;
   objective: string;
-  status: "active" | "paused" | "complete";
+  status: "active" | "paused" | "blocked" | "complete";
+  // mypi's `laps`: the continuation runs so far.
   continuations: number;
   reason?: string;
   updatedAt?: number;
@@ -224,7 +229,11 @@ export function turnsOf(entries: readonly PiEntry[], options: TurnsOptions = {})
         // And nothing is carried into a new turn: a turn cut off by a crash writes no settled entry,
         // and a steer record from it would otherwise name this turn's first steer.
         steerIds = [];
-        current = { id: turnId, entries: [], marked: true, settled: undefined, clientIds: new Map() };
+        const marker = entry.data as { self?: unknown; customType?: unknown };
+        current = {
+          id: turnId, entries: [], marked: true, settled: undefined, clientIds: new Map(),
+          ...(marker.self === true ? { self: { customType: typeof marker.customType === "string" ? marker.customType : undefined } } : {}),
+        };
         turns.push(current);
       }
       continue;
@@ -251,7 +260,8 @@ export function turnsOf(entries: readonly PiEntry[], options: TurnsOptions = {})
       turns.push(current);
     }
     if (!current) continue;
-    if (entry.type === "message" && entry.message?.role === "user" && current.entries.some(isUserMessage)) {
+    // In a self turn every user message is a steer: the run began with mypi's message, not the owner's.
+    if (entry.type === "message" && entry.message?.role === "user" && (current.self || current.entries.some(isUserMessage))) {
       const clientId = steerIds.shift();
       if (clientId !== undefined) current.clientIds.set(entry, clientId);
     }
@@ -260,8 +270,10 @@ export function turnsOf(entries: readonly PiEntry[], options: TurnsOptions = {})
   // A marker whose prompt never followed -- the prompt failed, or was an extension command handled
   // without a run -- is not a turn. Read as one, it would be an empty interrupted turn under the
   // caller's id, and recovery of an uncertain send would find it and conclude the send had landed.
+  // A self turn has no prompt of the owner's; it is a turn once anything of its run is written.
   return turns
-    .filter((turn) => !turn.marked || turn.id === options.runningTurnId || turn.entries.some(isUserMessage))
+    .filter((turn) => !turn.marked || turn.id === options.runningTurnId
+      || (turn.self ? turn.entries.some(isMessage) : turn.entries.some(isUserMessage)))
     .map((turn) => buildTurn(turn, turn.id === options.runningTurnId));
 }
 
@@ -271,6 +283,12 @@ interface RawTurn {
   marked: boolean;
   settled: { aborted: boolean } | undefined;
   clientIds: Map<PiEntry, string>;
+  // A run mypi started by itself, and the type of the message that started it.
+  self?: { customType: string | undefined };
+}
+
+function isMessage(entry: PiEntry): boolean {
+  return entry.type === "message" || entry.type === "custom_message";
 }
 
 function isUserMessage(entry: PiEntry): boolean {
@@ -284,7 +302,23 @@ function buildTurn(turn: RawTurn, running: boolean): PiHistoryTurn {
   let compactions = 0;
   let requests = 0;
   let lastAssistant: PiMessage | undefined;
+  let started = false;
   for (const entry of turn.entries) {
+    // A self turn's request is the message mypi started it with, when that is meant to be seen (a
+    // scheduled prompt, a task's end); a goal lap's is hidden, and it has none.
+    // Matched by type: Pi may put a prompt-update message of its own before it.
+    if (turn.self && !started && entry.type === "custom_message" && entry.customType === turn.self.customType) {
+      started = true;
+      const text = messageText(entry as { content?: unknown });
+      if (entry.display === true && text.length > 0) {
+        const at = atMs(entry);
+        items.push({
+          type: "userMessage", id: `${turnId}:request`, text, phase: "request", content: [{ type: "text", text }],
+          ...(at === undefined ? {} : { atMs: at }),
+        });
+      }
+      continue;
+    }
     if (entry.type === "compaction") {
       items.push({ type: "contextCompaction", id: compactionItemId(turnId, compactions), text: "", phase: "response" });
       compactions += 1;
@@ -295,8 +329,10 @@ function buildTurn(turn: RawTurn, running: boolean): PiHistoryTurn {
     if (message.role === "user") {
       const text = messageText(message);
       if (text.length === 0) continue;
-      const id = requests === 0 ? `${turnId}:request` : `${turnId}:request:${requests}`;
-      const clientId = requests === 0 ? (turn.marked ? turnId : undefined) : turn.clientIds.get(entry);
+      // A self turn's owner messages are all steers, numbered after its own request.
+      const ordinal = turn.self ? requests + 1 : requests;
+      const id = ordinal === 0 ? `${turnId}:request` : `${turnId}:request:${ordinal}`;
+      const clientId = ordinal === 0 ? (turn.marked ? turnId : undefined) : turn.clientIds.get(entry);
       requests += 1;
       const at = atMs(entry);
       // `content` as typed parts: the transcript reader reads a user message's `content`, and drops
@@ -374,8 +410,8 @@ function turnEntries(entries: readonly PiEntry[], turnId: string): PiEntry[] {
   return branch.slice(start, end < 0 ? undefined : end);
 }
 
-// The goal as the extension last recorded it, or null when it never had one. A goal is never deleted,
-// only ended, so "cleared" is a recorded state too (`status` complete).
+// The goal as mypi last recorded it on this branch (mypi reads it from the branch too), or null when
+// there is none: a cleared goal is recorded as `{cleared: true}`.
 export function goalOf(entries: readonly PiEntry[]): PiGoal | null {
   let goal: PiGoal | null = null;
   for (const entry of activeBranch(entries)) {
@@ -391,15 +427,35 @@ export function parseGoal(data: unknown): PiGoal | null {
   const value = data as Record<string, unknown>;
   if (value.cleared === true) return null;
   if (typeof value.goalId !== "string" || typeof value.objective !== "string") return null;
-  if (value.status !== "active" && value.status !== "paused" && value.status !== "complete") return null;
+  if (value.status !== "active" && value.status !== "paused" && value.status !== "blocked" && value.status !== "complete") return null;
   return {
     goalId: value.goalId,
     objective: value.objective,
     status: value.status,
-    continuations: typeof value.continuations === "number" ? value.continuations : 0,
+    continuations: typeof value.laps === "number" ? value.laps : 0,
     ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
     ...(typeof value.updatedAt === "number" ? { updatedAt: value.updatedAt } : {}),
   };
+}
+
+// Whether the session has a schedule mypi would still act on, so its process must run (design §5).
+// Over every entry, as mypi reads them (a schedule belongs to the session, not a branch): the latest
+// record per id, made by this session, not removed, and for a recurring one not expired. A one-shot
+// that is past due counts: mypi has to run to report that it was missed.
+export function hasLiveSchedule(entries: readonly PiEntry[], sessionId: string, now: number): boolean {
+  const latest = new Map<string, Record<string, unknown>>();
+  for (const entry of entries) {
+    if (entry.type !== "custom" || entry.customType !== SCHEDULE_ENTRY) continue;
+    const data = entry.data as Record<string, unknown> | undefined;
+    if (!data || data.owner !== sessionId || typeof data.id !== "string") continue;
+    latest.set(data.id, data);
+  }
+  for (const record of latest.values()) {
+    if (record.removed === true) continue;
+    if (record.recurring === true && typeof record.expiresAt === "number" && record.expiresAt <= now) continue;
+    return true;
+  }
+  return false;
 }
 
 export interface PiSessionSummary {
