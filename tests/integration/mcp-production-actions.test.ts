@@ -840,7 +840,9 @@ test("the exact production MCP map succeeds for every local and remote manager a
 
     // A background command's end starts a turn of its own, delivered.
     const beforeBackground = allFinals().length;
-    const background = await send("Run the command `sleep 8; echo BG-DONE` with bash in the background (run_in_background true), then reply STARTED and stop. When it finishes, reply with what it printed.");
+    // The command outlasts the turn that starts it: one that ends while that turn still runs is
+    // reported into it (correctly), and the model can take 10 s to reply.
+    const background = await send("Run the command `sleep 30; echo BG-DONE` with bash in the background (run_in_background true), then reply STARTED and stop. When it finishes, reply with what it printed.");
     await waitForValue(() => allFinals().slice(beforeBackground).find((row) => row.turn_id !== background.turnId && /BG-DONE/u.test(row.body)),
       workerTimeoutMs, "the background command's own turn");
 

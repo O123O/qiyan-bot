@@ -137,9 +137,11 @@ test("a real background command's end starts a turn of its own", { skip: notLive
   const { runtime, cwd, completed, waitFor, close } = await harness();
   try {
     const { thread } = await runtime.request<any>("thread/start", { cwd });
+    // The command outlasts the turn that starts it: one that ends while that turn still runs is
+    // reported into it (correctly), and the model can take 10 s to reply.
     await runtime.request("turn/start", {
       threadId: thread.id, clientUserMessageId: "contract-b",
-      input: "Run the command `sleep 8; echo BG-DONE` with bash in the background (run_in_background true), then reply STARTED and stop. When it finishes, reply with what it printed.",
+      input: "Run the command `sleep 30; echo BG-DONE` with bash in the background (run_in_background true), then reply STARTED and stop. When it finishes, reply with what it printed.",
     });
     await waitFor(() => completed().some((turn: any) => turn.id !== "contract-b"), 180_000, "the turn the command's end started");
     const after = completed().find((turn: any) => turn.id !== "contract-b");
