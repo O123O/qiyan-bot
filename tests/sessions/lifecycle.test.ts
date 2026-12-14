@@ -264,6 +264,12 @@ test("adopt reserves before resume and promotes from the immediate resume respon
   assert.equal(epochs.current("local", "thread-1", session.mapping_id)?.baselineTurnId, undefined);
 });
 
+test("adopt resumes into the thread's project for a provider whose resume needs one", async () => {
+  const { dir, endpoint, lifecycle } = await fixture({ provider: () => "claude" });
+  await lifecycle.adopt("payments", "local", "thread-1");
+  assert.deepEqual(endpoint.calls.find((call) => call.method === "thread/resume")?.params, { threadId: "thread-1", excludeTurns: true, cwd: dir });
+});
+
 test("adopt does not read turn history", async () => {
   const { registry, endpoint, lifecycle } = await fixture();
   endpoint.failTurnsList = true;
