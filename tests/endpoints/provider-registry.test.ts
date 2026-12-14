@@ -6,6 +6,7 @@ import {
   CLAUDE_PROVIDER,
   CODEX_PROVIDER,
   CURSOR_PROVIDER,
+  PI_PROVIDER,
   ProviderRegistry,
   UNKNOWN_PROVIDER_ID,
 } from "../../src/endpoints/provider-registry.ts";
@@ -24,6 +25,7 @@ test("the built-in providers answer every capability question", () => {
     supportsGoals: true,
     goalObjectiveRestated: false,
     goalCommandsAreTurns: false,
+    compactionJoinsLastTurn: false,
     settingsPersistNatively: true,
     settingsSettablePerSession: true,
     settableOptions: ["model", "effort"] as const,
@@ -39,6 +41,7 @@ test("the built-in providers answer every capability question", () => {
     supportsGoals: true,
     goalObjectiveRestated: false,
     goalCommandsAreTurns: true,
+    compactionJoinsLastTurn: false,
     settingsPersistNatively: false,
     settingsSettablePerSession: true,
     settableOptions: ["model", "effort"] as const,
@@ -56,6 +59,7 @@ test("the built-in providers answer every capability question", () => {
     // The model writes the goal, so the objective is its restatement of the request.
     goalObjectiveRestated: true,
     goalCommandsAreTurns: true,
+    compactionJoinsLastTurn: false,
     settingsPersistNatively: false,
     // True: `send({ model })` applies a model to the next turn and the agent keeps it.
     settingsSettablePerSession: true,
@@ -74,7 +78,28 @@ test("the built-in providers answer every capability question", () => {
     // The SDK continues a goal inside the host process, which dies with QiYan.
     goalNeedsRestartResume: true,
   });
-  assert.deepEqual(BUILT_IN_PROVIDERS.map((provider) => provider.id), ["codex", "claude", "cursor"]);
+  assert.deepEqual(PI_PROVIDER.capabilities, {
+    // Read from Pi's own session file, which outlives both processes.
+    historySource: "plugin",
+    // QiYan's extension inside Pi holds the goal and continues it; set and clear are commands.
+    supportsGoals: true,
+    goalObjectiveRestated: false,
+    goalCommandsAreTurns: true,
+    // Pi files a compaction run while idle under the turn before it: it records entries, not runs.
+    compactionJoinsLastTurn: true,
+    // Pi writes every model and thinking-level change into the session and restores it on reopen.
+    settingsPersistNatively: true,
+    settingsSettablePerSession: true,
+    settableOptions: ["model", "effort"] as const,
+    threadsDiscoverableBySource: false,
+    requiresThreadMaterialization: false,
+    resumeNeedsCwd: true,
+    recoveryNeedsBaselineTurn: true,
+    turnIdIsClientMessageId: true,
+    // The goal loop runs in the worker's pi, a child of QiYan.
+    goalNeedsRestartResume: true,
+  });
+  assert.deepEqual(BUILT_IN_PROVIDERS.map((provider) => provider.id), ["codex", "claude", "cursor", "pi"]);
 });
 
 test("a configured endpoint resolves to its provider's capabilities", () => {

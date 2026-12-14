@@ -38,6 +38,16 @@
       "transport": "local",
       "model": "composer-1",
       "projects_root": "~/qiyan-projects"
+    },
+    // Pi (`@earendil-works/pi-coding-agent`): one `pi --mode rpc` per worker, using your own ~/.pi/agent setup.
+    // Requires mypi in that Pi (`pi install git:github.com/mxinO/mypi@v0.3.2`): goals, schedules, background work.
+    // `model` is optional, as `<provider>/<modelId>`; without it Pi uses its configured default.
+    // `rules_file` is appended to the system prompt of every worker; `command` defaults to `pi`.
+    // Local only, and at most one.
+    "pi-local": {
+      "provider": "pi",
+      "transport": "local",
+      "projects_root": "~/qiyan-projects"
     }
   }
 }

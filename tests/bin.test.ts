@@ -31,6 +31,7 @@ test("packed qiyan-bot runs without source files or installed dependencies", asy
     "package/assets/assistant/session-status.example.json",
     "package/assets/endpoints.example.jsonc",
     "package/assets/qiyan-cursor-host.mjs",
+    "package/assets/qiyan-pi-extension.mjs",
     "package/assets/slack/manifest.yaml",
     "package/assets/webui/index.html",
     "package/docs/chat-apps/wechat.md",

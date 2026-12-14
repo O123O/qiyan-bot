@@ -20,7 +20,8 @@ test("production Codex paths never request thread/read", async () => {
     // is what this guard is about. A string scan cannot tell the two apart, so each one that
     // serves the method is named here.
     && path !== join("src", "endpoints", "claude-runtime.ts")
-    && path !== join("src", "endpoints", "cursor-runtime.ts"));
+    && path !== join("src", "endpoints", "cursor-runtime.ts")
+    && path !== join("src", "endpoints", "pi-runtime.ts"));
   const offenders: string[] = [];
   for (const path of files) {
     const source = await readFile(path, "utf8");

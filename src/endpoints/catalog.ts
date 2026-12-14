@@ -8,7 +8,7 @@ const MAX_CATALOG_BYTES = 1024 * 1024;
 const endpointId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/u).refine((value) => value !== "assistant-local", "reserved endpoint id");
 const projectRoot = z.string().refine((value) => value.startsWith("~/") || isAbsolute(value), "must be absolute or begin with ~/");
 const sshAlias = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u, "invalid ssh host alias");
-// An endpoint has an orthogonal PROVIDER (codex | claude | cursor) and TRANSPORT (local | ssh). Codex/local
+// An endpoint has an orthogonal PROVIDER (codex | claude | cursor | pi) and TRANSPORT (local | ssh). Codex/local
 // configures the built-in `local` endpoint and is therefore valid only under that exact id.
 // A claude worker runs on a ClaudeHost either in QiYan's own process or inside qiyan-claude-host
 // on the worker's machine. `host` is the ssh alias (required for ssh, forbidden for local).
@@ -43,8 +43,19 @@ const entry = z.discriminatedUnion("provider", [
     // are additive. The file needs `alwaysApply: true` in its frontmatter or Cursor ignores it.
     rules_file: projectRoot.optional(),
   }).strict(),
+  // Pi runs as one `pi --mode rpc` child per worker, beside QiYan, so -- like Cursor -- it is
+  // local only. `model` is optional (`<provider>/<modelId>`): without it Pi uses its own default.
+  // `rules_file` is passed as `--append-system-prompt`, Pi's way to add standing instructions on
+  // top of the AGENTS.md files it reads itself. `command` is the pi binary (default `pi`).
+  z.object({
+    provider: z.literal("pi"), transport: z.literal("local"),
+    projects_root: projectRoot.optional(),
+    model: z.string().regex(/^[^/\s]+\/\S+$/u, "must be <provider>/<modelId>").optional(),
+    rules_file: projectRoot.optional(),
+    command: z.string().min(1).optional(),
+  }).strict(),
 ]).superRefine((value, ctx) => {
-  // `cursor` has no `host` field at all (it is local only), so this reads it off the union
+  // `cursor` and `pi` have no `host` field at all (it is local only), so this reads it off the union
   // defensively rather than narrowing per arm.
   const host = (value as { host?: string }).host;
   if ((value.transport === "ssh") !== (host !== undefined)) {
@@ -60,7 +71,7 @@ const documentSchema = z.object({ version: z.literal(1), endpoints: z.record(end
   }
 });
 
-export type EndpointProvider = "codex" | "claude" | "cursor";
+export type EndpointProvider = "codex" | "claude" | "cursor" | "pi";
 export type EndpointTransport = "local" | "ssh";
 type RawEntry = z.infer<typeof entry>;
 
@@ -89,6 +100,14 @@ function resolve(id: string, value: RawEntry): EndpointDefinition {
     return {
       id, provider: "codex", transport: value.transport, projectsRoot,
       ...(value.host === undefined ? {} : { host: value.host }),
+    };
+  }
+  if (value.provider === "pi") {
+    return {
+      id, provider: "pi", transport: value.transport, projectsRoot,
+      ...(value.model === undefined ? {} : { model: value.model }),
+      ...(value.rules_file === undefined ? {} : { rulesFile: value.rules_file }),
+      ...(value.command === undefined ? {} : { command: value.command }),
     };
   }
   if (value.provider === "cursor") {

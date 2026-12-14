@@ -139,7 +139,10 @@ export class SessionService {
         ? await options.prepareInput({ session, projectRoot: cwd, ...(lease ? { lease } : {}) })
         : options.input ?? [{ type: "text", text, text_elements: [] }];
       this.assertExactManaged(nickname, session.mapping_id);
-      if (activeTurn) {
+      // Steers into a running turn. `fallBack`: when that turn has moved on, the message is sent as a
+      // turn of its own instead (see below); off for the one retry after a refused start, so the two
+      // can never chase each other.
+      const steerInto = async (activeTurn: string, fallBack: boolean): Promise<{ mode: "steer"; turnId: string } | undefined> => {
         await options.onBeforeNativeDispatch?.({ session, mode: "steer", activeTurnId: activeTurn, ...(lease ? { lease } : {}) });
         this.assertExactManaged(nickname, session.mapping_id);
         try {
@@ -179,8 +182,13 @@ export class SessionService {
           // Safe to retry with the same id: the endpoint drops a duplicate message uuid rather
           // than starting a second turn, so if the steer did land after all, this reconciles
           // against it instead of doubling it.
-          if (mode === "steer" || !turnNoLongerSteerable(error)) throw error;
+          if (!fallBack || mode === "steer" || !turnNoLongerSteerable(error)) throw error;
+          return undefined;
         }
+      };
+      if (activeTurn) {
+        const steered = await steerInto(activeTurn, true);
+        if (steered) return steered;
       }
       const pending = options.settings ?? this.controls.settings(session.endpoint, session.thread_id, session.mapping_id);
       // `options` is DELIBERATELY NOT spread into the turn parameters below. The spread reaches
@@ -203,12 +211,25 @@ export class SessionService {
       this.assertExactManaged(nickname, session.mapping_id);
       const generation = this.endpointGeneration(session.endpoint, lease);
       const startToken = this.native.captureStart(this.nativeIdentity(session), generation);
-      const response = await this.pool.startTurn<{
-        turn: { id: string; status?: string; queued?: boolean };
-        runningTurnId?: string;
-      }>(session.endpoint, {
-        threadId: session.thread_id, cwd, ...(options.clientUserMessageId ? { clientUserMessageId: options.clientUserMessageId } : {}), input, ...settings,
-      }, undefined, lease);
+      let response: { turn: { id: string; status?: string; queued?: boolean }; runningTurnId?: string };
+      try {
+        response = await this.pool.startTurn<{
+          turn: { id: string; status?: string; queued?: boolean };
+          runningTurnId?: string;
+        }>(session.endpoint, {
+          threadId: session.thread_id, cwd, ...(options.clientUserMessageId ? { clientUserMessageId: options.clientUserMessageId } : {}), input, ...settings,
+        }, undefined, lease);
+      } catch (error) {
+        // The worker began a turn of its own between the check above and this start (a Pi worker's
+        // schedule, say), and the endpoint names it and says the message was not taken. What the
+        // sender wanted is what an `auto` send does with a running turn: steer into it. Once, and only
+        // on that definite answer; `start` callers rely on SESSION_BUSY meaning "already running".
+        const running = definitelyBusyWith(error);
+        if (mode !== "auto" || running === undefined) throw error;
+        const steered = await steerInto(running, false);
+        if (!steered) throw error;
+        return steered;
+      }
       options.onTurnAccepted?.({ session, mode: "start", turnId: response.turn.id });
       this.onTurnAccepted(session, response.turn.id);
       // The PENDING shape, not the projected one: `consumeSettings` clears the JSON column by
@@ -269,7 +290,7 @@ export class SessionService {
         // able to end it. The endpoint decides which of the two it is and acts accordingly;
         // from here they are the same request.
         //
-        // Only a Claude endpoint ever reports background work, so this is not a capability
+        // Only a Claude or Pi endpoint ever reports background work, so this is not a capability
         // probe and a failure here is a real failure — reported as OPERATION_UNCERTAIN
         // rather than a "busy" code, because those are all classified as proving no effect
         // and would discard the checkpoint written a line above. Tasks may well have been
@@ -331,7 +352,10 @@ export class SessionService {
       mappingId: string;
       baselineCompactionItemIds: string[];
       baselineTurnId: string | null;
+      baselineTurnCompactionItemIds?: string[];
     }): void;
+    // The endpoint files an idle compaction under the turn before it (a provider capability).
+    compactionJoinsLastTurn?(endpointId: string): boolean;
   } = {}): Promise<{ compactionItemId: string; baselineCompactionItemIds: string[] }> {
     return this.runVerifiedExecution(nickname, async (session, _cwd, lease) => {
       const before = await this.readWithTurns(session.endpoint, session.thread_id, lease);
@@ -340,27 +364,36 @@ export class SessionService {
       }
       const baselineTurnId = before.thread.turns.at(-1)?.id ?? null;
       const baselineCompactionItemIds: string[] = [];
+      // A provider that files an idle compaction under the turn before it has the baseline turn's
+      // own compactions recorded: a new one there is the evidence too.
+      const baselineTurnCompactionItemIds = baselineTurnId === null || options.compactionJoinsLastTurn?.(session.endpoint) !== true
+        ? undefined
+        : await this.turnCompactionItemIds(session.endpoint, session.thread_id, baselineTurnId, lease);
       options.onBeforeNativeDispatch?.({
         endpointId: session.endpoint,
         threadId: session.thread_id,
         mappingId: session.mapping_id,
         baselineCompactionItemIds,
         baselineTurnId,
+        ...(baselineTurnCompactionItemIds === undefined ? {} : { baselineTurnCompactionItemIds }),
       });
       await this.pool.request(session.endpoint, "thread/compact/start", { threadId: session.thread_id }, undefined, lease);
       const compactionItemId = await waitForCompactionEvidence(async () => (
-        await this.compactionItemIdsAfter(session.endpoint, session.thread_id, baselineTurnId, lease)
+        await this.compactionItemIdsAfter(session.endpoint, session.thread_id, baselineTurnId, lease, baselineTurnCompactionItemIds)
       )[0]);
       if (!compactionItemId) throw new AppError("OPERATION_UNCERTAIN", `compaction completion is not yet visible for ${nickname}`);
       return { compactionItemId, baselineCompactionItemIds };
     });
   }
 
+  // The compactions after the baseline turn and, given the ones the baseline turn held before the
+  // dispatch, any new one in it.
   async compactionItemIdsAfter(
     endpointId: string,
     threadId: string,
     baselineTurnId: string | null,
     lease?: EndpointWorkLease,
+    baselineTurnCompactionItemIds?: readonly string[],
   ): Promise<string[]> {
     const reader = this.pool.historyReader(endpointId, lease);
     const budget = createHistoryScanBudget();
@@ -369,11 +402,26 @@ export class SessionService {
       throw new AppError("OPERATION_UNCERTAIN", "compaction baseline turn is absent from authoritative history");
     }
     const ids: string[] = [];
+    if (baselineTurnId && baselineTurnCompactionItemIds) {
+      const known = new Set(baselineTurnCompactionItemIds);
+      ids.push(...(await this.turnCompactionItemIds(endpointId, threadId, baselineTurnId, lease, budget)).filter((id) => !known.has(id)));
+    }
     for (const turn of [...suffix.turns].reverse()) {
       const exact = await reader.exactTurnItems(threadId, turn.id, { budget });
       ids.push(...exact.items.filter((item) => item.type === "contextCompaction").map((item) => item.id));
     }
     return ids;
+  }
+
+  private async turnCompactionItemIds(
+    endpointId: string,
+    threadId: string,
+    turnId: string,
+    lease?: EndpointWorkLease,
+    budget = createHistoryScanBudget(),
+  ): Promise<string[]> {
+    const exact = await this.pool.historyReader(endpointId, lease).exactTurnItems(threadId, turnId, { budget });
+    return exact.items.filter((item) => item.type === "contextCompaction").map((item) => item.id);
   }
 
   activeTurnId(nickname: string): string {
@@ -1245,4 +1293,14 @@ function isAuthoritativeGoalResponse(value: unknown): boolean {
   return !!goal && typeof goal === "object" && !Array.isArray(goal)
     && typeof (goal as { status?: unknown }).status === "string"
     && goalStatuses.has((goal as { status: string }).status);
+}
+
+// The turn a start was refused for, when the endpoint says so and that nothing was taken. The pool
+// reports every failed start as uncertain, carrying the endpoint's own answer as `cause`: only the
+// endpoint can say it took nothing, and here it did.
+function definitelyBusyWith(error: unknown): string | undefined {
+  const answer = error instanceof AppError && error.code === "OPERATION_UNCERTAIN" ? (error as { cause?: unknown }).cause : error;
+  if (!(answer instanceof AppError) || answer.code !== "SESSION_BUSY" || answer.details?.definite !== true) return undefined;
+  const running = answer.details.runningTurnId;
+  return typeof running === "string" && running.length > 0 ? running : undefined;
 }

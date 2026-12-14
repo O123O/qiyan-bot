@@ -16,6 +16,9 @@ const claudeHostOutfile = resolve(root, "assets/remote/qiyan-claude-host.mjs");
 // digest-pinned for remote installation. Putting it there would add it to that pinning for no
 // reason and make every ssh endpoint's activation depend on a file no remote host ever receives.
 const cursorHostOutfile = resolve(root, "assets/qiyan-cursor-host.mjs");
+// QiYan's Pi extension is loaded INTO each worker's `pi` (`pi -e <path>`), not run by QiYan. It runs
+// beside QiYan like the Cursor host, so it is a local asset, committed for the same reason.
+const piExtensionOutfile = resolve(root, "assets/qiyan-pi-extension.mjs");
 
 // `--claude-host <path>` builds only that asset, so the drift test can reproduce it without
 // racing the main bundle (this script deletes dist/ wholesale).
@@ -49,6 +52,28 @@ async function buildClaudeHost(target) {
   await writeFile(temporary, built);
   // Left non-executable like the other remote assets: the launcher runs it as `node <path>`,
   // and bootstrap installs it mode 0700 on the worker's machine regardless.
+  await chmod(temporary, 0o644);
+  await rename(temporary, target);
+}
+
+async function buildPiExtension(target) {
+  const result = await build({
+    absWorkingDir: root,
+    entryPoints: ["src/pi/extension.ts"],
+    outfile: target,
+    bundle: true,
+    packages: "bundle",
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    legalComments: "eof",
+    logLevel: "info",
+    write: false,
+  });
+  const built = Buffer.from(result.outputFiles[0].contents);
+  if (built.equals(await readFile(target).catch(() => Buffer.alloc(0)))) return;
+  const temporary = `${target}.${process.pid}.tmp`;
+  await writeFile(temporary, built);
   await chmod(temporary, 0o644);
   await rename(temporary, target);
 }
@@ -116,6 +141,7 @@ if (claudeHostOnly) {
   // digests that already describe the assets shipped beside it.
   await buildClaudeHost(claudeHostOutfile);
   await buildCursorHost(cursorHostOutfile);
+  await buildPiExtension(piExtensionOutfile);
   await syncRemoteAssetDigests();
   await rm(dist, { recursive: true, force: true });
   await build({

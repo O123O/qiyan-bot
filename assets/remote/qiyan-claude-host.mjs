@@ -32,6 +32,7 @@ var package_default = {
     "assets/assistant/session-status.example.json",
     "assets/endpoints.example.jsonc",
     "assets/qiyan-cursor-host.mjs",
+    "assets/qiyan-pi-extension.mjs",
     "assets/remote/qiyan-app-server-launcher.sh",
     "assets/remote/qiyan-claude-host.mjs",
     "assets/remote/qiyan-claude-host-launcher.sh",

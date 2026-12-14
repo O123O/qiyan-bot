@@ -16,6 +16,7 @@ import { LoopbackMcpServer } from "../../src/mcp/server.ts";
 import { buildProductionApp } from "../../src/production-app.ts";
 import { openDatabase } from "../../src/storage/database.ts";
 import { OperationStore } from "../../src/storage/operation-store.ts";
+import { findSessionFile, piAgentDir, sessionDir } from "../../src/pi/session-file.ts";
 
 const enabled = process.env.RUN_QIYAN_MCP_ACCEPTANCE === "1";
 const operationTimeoutMs = 600_000;
@@ -83,7 +84,9 @@ class AcceptanceAdapter implements ChatAdapter {
 }
 
 test("the exact production MCP map succeeds for every local and remote manager action", { skip: !enabled, timeout: 3_600_000 }, async (t) => {
-  assertExclusiveAcceptanceEnvironment();
+  // A Pi-only run declares nothing but its own Pi endpoint in a temporary home, so it shares no
+  // state with a live QiYan (whose Codex/Claude namespaces need the exclusive environment).
+  if (process.env.QIYAN_ACCEPTANCE_ONLY_PI !== "1") assertExclusiveAcceptanceEnvironment();
   const userHome = process.env.HOME;
   if (!userHome) throw new Error("HOME is required for acceptance testing");
   const root = await mkdtemp(join(tmpdir(), "qiyan-production-actions-"));
@@ -98,14 +101,22 @@ test("the exact production MCP map succeeds for every local and remote manager a
   await copyFile(join(userHome, ".qiyan-bot", "data", "assistant-profile", "codex", "auth.json"), authTarget);
   await chmod(authTarget, 0o600);
   const claudeRemoteAlias = process.env.QIYAN_ACCEPTANCE_CLAUDE_REMOTE; // e.g. dfw-claude
+  // A Pi worker (needs `pi` with mypi installed): QIYAN_ACCEPTANCE_PI=1 adds it to the run;
+  // QIYAN_ACCEPTANCE_ONLY_PI=1 runs it alone, skipping Codex and Claude.
+  const onlyPi = process.env.QIYAN_ACCEPTANCE_ONLY_PI === "1";
+  const includePi = onlyPi || process.env.QIYAN_ACCEPTANCE_PI === "1";
+  const localPiProjectsRoot = join(root, "local-pi-projects");
   await writeFile(join(qiyanHome, "endpoints.json"), `${JSON.stringify({
     version: 1,
-    endpoints: {
+    endpoints: onlyPi ? {
+      "pi-local": { provider: "pi", transport: "local", projects_root: localPiProjectsRoot },
+    } : {
       local: { provider: "codex", transport: "local", projects_root: localCodexProjectsRoot },
       // The local Claude endpoint is now an endpoints.json entry (was config.claudeCode / env).
       "claude-local": { provider: "claude", transport: "local", projects_root: localClaudeProjectsRoot },
       "dfw-vscode": { provider: "codex", transport: "ssh", host: "dfw-vscode", projects_root: "~/qiyan-projects" },
       ...(claudeRemoteAlias ? { [claudeRemoteAlias]: { provider: "claude", transport: "ssh", host: claudeRemoteAlias, projects_root: "~/qiyan-projects" } } : {}),
+      ...(includePi ? { "pi-local": { provider: "pi", transport: "local", projects_root: localPiProjectsRoot } } : {}),
     },
   }, null, 2)}\n`, { mode: 0o600 });
 
@@ -133,7 +144,7 @@ test("the exact production MCP map succeeds for every local and remote manager a
   };
   const adapter = new AcceptanceAdapter();
   let tools: Readonly<Record<AssistantToolName, ToolHandler>> | undefined;
-  let toolActivity: { registerTool(attemptId: string): number; finishTool(attemptId: string): void } | undefined;
+  let toolActivity: { registerTool(attemptId: string): number; finishTool(attemptId: string): void; activateAttempt(attemptId: string): void } | undefined;
   let acceptanceStage = "startup";
   const operationalFailures: Array<{ code: string; component?: string; stage: string }> = [];
   const createdProjects: Array<{ endpoint: string; nickname: string; path: string }> = [];
@@ -176,6 +187,11 @@ test("the exact production MCP map succeeds for every local and remote manager a
     dbCleanup?.close();
     await app.stop().catch(() => undefined);
     for (const project of new Map(createdProjects.map((value) => [`${value.endpoint}\0${value.path}`, value])).values()) {
+      // A Pi worker's session lives in Pi's own agent directory, keyed by its (temporary) project.
+      if (project.endpoint === "pi-local") {
+        await rm(sessionDir(piAgentDir(process.env), project.path), { recursive: true, force: true });
+        continue;
+      }
       if (project.endpoint === "local" || project.endpoint === "claude-local") {
         if (project.path === join(userHome, "qiyan-projects", project.nickname)) {
           await rm(project.path, { recursive: true, force: true });
@@ -241,10 +257,12 @@ test("the exact production MCP map succeeds for every local and remote manager a
       .run(attemptId, contextId, `acceptance-client:${sequence}`, turnId, now, now);
     db.prepare("UPDATE source_contexts SET state = 'active' WHERE id = ?").run(contextId);
     active = { contextId, attemptId, turnId };
+    toolActivity!.activateAttempt(attemptId);
     return {
       async call(name: AssistantToolName, args: Record<string, unknown>, endpoint?: string): Promise<any> {
         acceptanceStage = `${name}:${endpoint ?? "chat"}`;
         active = { contextId, attemptId, turnId };
+        toolActivity!.activateAttempt(attemptId);
         let response;
         try {
           response = await client.callTool({ name, arguments: args }, undefined, { timeout: operationTimeoutMs });
@@ -304,7 +322,7 @@ test("the exact production MCP map succeeds for every local and remote manager a
   const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
   // Codex coverage is the default; a focused Claude run can skip it to keep a maintenance
   // window short (QIYAN_ACCEPTANCE_SKIP_CODEX=1). The committed default exercises both.
-  const includeCodex = process.env.QIYAN_ACCEPTANCE_SKIP_CODEX !== "1";
+  const includeCodex = process.env.QIYAN_ACCEPTANCE_SKIP_CODEX !== "1" && !onlyPi;
   const fixtures: ReadonlyArray<{ endpoint: string; nickname: string }> = includeCodex ? [
     { endpoint: "local", nickname: `mcp-local-${suffix}` },
     { endpoint: "dfw-vscode", nickname: `mcp-dfw-${suffix}` },
@@ -510,7 +528,7 @@ test("the exact production MCP map succeeds for every local and remote manager a
   // Drives the exact path that shipped bugs live: create (workspace routing) → send (unstarted
   // first-turn dispatch) → deliver → collect →
   // unadopt → adopt → archive, plus a never-materialized archive and a daemonless restart.
-  const claudeFixtures = [
+  const claudeFixtures = onlyPi ? [] : [
     { endpoint: "claude-local", nickname: `mcp-claude-local-${suffix}` },
     ...(claudeRemoteAlias ? [{ endpoint: claudeRemoteAlias, nickname: `mcp-claude-remote-${suffix}` }] : []),
   ] as const;
@@ -690,6 +708,207 @@ test("the exact production MCP map succeeds for every local and remote manager a
     assert.equal((await registryDocument(config.sessionRegistryPath)).sessions[ephemeral], undefined, `${ephemeral} never-materialized archive`);
   }
 
+  // ---- Pi worker lifecycle (pi-local, mypi): every manager tool, and the runs mypi starts by
+  // itself -- goal laps, a schedule, a background command's end -- each delivered as its own turn.
+  // Asserted on effect: finals in the DB, messages the owner received, the session file. ----
+  if (includePi) {
+    const endpoint = "pi-local";
+    const nickname = `mcp-pi-${suffix}`;
+    const created = await call("create_session", { nickname, endpoint }, endpoint);
+    assert.equal(created.nickname, nickname);
+    const session = (await registryDocument(config.sessionRegistryPath)).sessions[nickname];
+    assert.ok(session, `${nickname} was not committed`);
+    assert.equal(session.project_dir, join(localPiProjectsRoot, nickname));
+    createdProjects.push({ endpoint, nickname, path: session.project_dir });
+    await writeFile(join(session.project_dir, "acceptance-worker.txt"), "worker attachment acceptance\n");
+    // Pi keeps the last 20k tokens of a session out of a compaction, so this short session would
+    // have nothing to compact. A project setting keeps less, for the real compaction asserted below;
+    // the endpoint restart for the schedule loads it into the worker's pi.
+    await mkdir(join(session.project_dir, ".pi"), { recursive: true });
+    await writeFile(join(session.project_dir, ".pi", "settings.json"), `${JSON.stringify({ compaction: { keepRecentTokens: 200 } })}\n`);
+    const managed = await call("list_managed_sessions", {}, endpoint);
+    assert.equal(managed.sessions[nickname]?.provider, "pi");
+
+    const finals = db.prepare(`SELECT turn_id, body FROM logical_final_messages WHERE endpoint_id = ? AND thread_id = ? ORDER BY rowid`);
+    const allFinals = (): Array<{ turn_id: string; body: string }> => finals.all(endpoint, session.thread_id) as Array<{ turn_id: string; body: string }>;
+    const finalOf = (turnId: string, label: string) => waitForValue(() => allFinals().find((row) => row.turn_id === turnId), workerTimeoutMs, label);
+    const finalMatching = (pattern: RegExp, after: number, label: string) =>
+      waitForValue(() => allFinals().slice(after).find((row) => pattern.test(row.body)), workerTimeoutMs, label);
+    const nativeStatus = async (): Promise<string> =>
+      (await call("get_session_status", { nickname }, endpoint)).auto_session_info.native_status;
+    const waitUntilIdle = async (timeoutMs: number, label: string): Promise<void> => {
+      const by = Date.now() + timeoutMs;
+      while ((await nativeStatus()) !== "idle") {
+        assert.ok(Date.now() < by, label);
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+      }
+    };
+    const sessionEntries = async (): Promise<Array<Record<string, any>>> => {
+      const file = await findSessionFile(sessionDir(piAgentDir(process.env), session.project_dir), session.thread_id);
+      if (!file) return [];
+      return (await readFile(file, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    };
+    const send = (content: string, mode: "start" | "steer" | "auto" = "start") =>
+      call("send_to_session", { nickname, content, attachment_ids: [], mode }, endpoint, mode === "start" ? `/pass ${content}` : undefined);
+
+    // Settings, then a turn that carries them: the effort must reach the session file.
+    const models = await call("list_models", { endpoint }, endpoint);
+    assert.ok(models.data.length > 0, "pi list_models is empty");
+    const status = await call("get_session_status", { nickname }, endpoint);
+    const currentModel = status.auto_session_info.model.current;
+    assert.ok(currentModel, "a new Pi worker reports its model");
+    await call("set_session_model", { nickname, model: currentModel }, endpoint);
+    const efforts = (models.data.find((model: any) => (model.id ?? model.model) === currentModel)?.supportedReasoningEfforts ?? [])
+      .map((item: any) => item.reasoningEffort ?? item);
+    const effort = efforts.includes("low") ? "low" : efforts[0];
+    if (effort) await call("set_reasoning_effort", { nickname, effort }, endpoint);
+    await call("update_session_notes", { nickname, project_summary: "MCP acceptance fixture" }, endpoint);
+
+    const marker = "QIYAN_PI_MCP_OK";
+    const first = await send(`Reply with exactly ${marker}`);
+    assert.equal(first.mode, "start");
+    const firstFinal = await finalOf(first.turnId, "pi first final");
+    assert.match(firstFinal.body, new RegExp(marker, "u"));
+    if (effort) {
+      assert.ok((await sessionEntries()).some((entry) => entry.type === "thinking_level_change" && entry.thinkingLevel === effort),
+        "set_reasoning_effort did not reach the Pi session");
+    }
+    const firstId = (db.prepare(`SELECT id FROM logical_final_messages WHERE endpoint_id = ? AND thread_id = ? AND turn_id = ? LIMIT 1`)
+      .get(endpoint, session.thread_id, first.turnId) as { id: string }).id;
+    const read = await call("read_worker_message", { nickname, message_id: firstId }, endpoint);
+    assert.match(read.body, new RegExp(marker, "u"));
+    const history = await call("inspect_worker_conversation", { nickname, count: 20 }, endpoint);
+    assert.ok(history.messages.some((message: any) => message.role === "worker" && new RegExp(marker, "u").test(message.body)));
+    assert.equal((await call("collect_messages", { nickname, count: 1 }, endpoint)).length, 1);
+    const discovered = await call("discover_sessions", { endpoint, cwd: session.project_dir, limit: 10 }, endpoint);
+    assert.ok(discovered.sessions.some((item: any) => item.id === session.thread_id), "discover misses the Pi worker");
+    const workerAttachmentScope = await createScope();
+    try {
+      const prepared = await workerAttachmentScope.call("prepare_chat_attachment", { owner: nickname, relative_path: "acceptance-worker.txt" }, endpoint);
+      const documentsBefore = adapter.documents.length;
+      await workerAttachmentScope.call("send_chat_attachment", { file_handle: prepared.file_handle, caption: endpoint }, endpoint);
+      await waitFor(() => adapter.documents.length > documentsBefore, operationTimeoutMs, "pi attachment delivery");
+    } finally { workerAttachmentScope.close(); }
+
+    // A steer joins the running turn and changes its answer.
+    const long = await send("Run the command `sleep 20` with bash (in the foreground, not in the background), then reply DONE.");
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    const steered = await send("Also put the word STEERED in your final reply.", "steer");
+    assert.equal(steered.mode, "steer");
+    assert.equal(steered.turnId, long.turnId);
+    assert.ok(db.prepare(`SELECT 1 FROM assistant_delegated_turns WHERE endpoint_id = ? AND thread_id = ? AND turn_id = ?`)
+      .get(endpoint, session.thread_id, steered.turnId), "a steered Pi turn must be recorded as delegated");
+    assert.match((await finalOf(long.turnId, "pi steered final")).body, /STEERED/u);
+
+    // The owner's interrupt ends a running turn.
+    await send("Run the command `sleep 120` with bash (in the foreground, not in the background), then reply DONE.");
+    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    await call("interrupt_session", { nickname }, endpoint);
+    await waitUntilIdle(60_000, "the interrupted Pi turn did not end");
+
+    // mypi's goal: each lap is a turn of its own, delivered, until the model marks it complete.
+    const beforeGoal = allFinals().length;
+    await call("set_goal", {
+      nickname,
+      objective: "This goal takes exactly two replies. If you have not yet replied ONE in this conversation, reply "
+        + "with only the word ONE and do NOT call any tool. Otherwise reply TWO and then mark this goal complete.",
+    }, endpoint);
+    const goalBy = Date.now() + workerTimeoutMs;
+    while ((await call("get_goal", { nickname }, endpoint)).goal?.status !== "complete") {
+      assert.ok(Date.now() < goalBy, "the Pi goal did not complete");
+      await new Promise((resolve) => setTimeout(resolve, 5_000));
+    }
+    await waitFor(() => allFinals().slice(beforeGoal).some((row) => /\bTWO\b/u.test(row.body)), workerTimeoutMs, "the goal's second lap delivered");
+    assert.ok(allFinals().length - beforeGoal >= 2, "each goal lap is delivered as its own turn");
+
+    // Goal controls on a goal that keeps running: pause stops the laps, resume restarts them.
+    await call("set_goal", { nickname, objective: "Run the command `sleep 15` with bash, then reply WAITED. Repeat; never mark this goal complete." }, endpoint);
+    await call("pause_goal", { nickname }, endpoint);
+    assert.equal((await call("get_goal", { nickname }, endpoint)).goal.status, "paused");
+    // The lap running at the pause may still write its own final as it ends; only another turn's
+    // final would be a new lap.
+    const pausedLap = (await call("get_session_status", { nickname }, endpoint)).auto_session_info.active_turn_id as string | null;
+    await call("interrupt_session", { nickname }, endpoint).catch(() => undefined);
+    await waitUntilIdle(60_000, "the paused goal's turn did not end");
+    const lapsBefore = new Set(allFinals().map((row) => row.turn_id));
+    await new Promise((resolve) => setTimeout(resolve, 20_000));
+    assert.deepEqual(allFinals().filter((row) => row.turn_id !== pausedLap && !lapsBefore.has(row.turn_id)), [], "a paused goal started another lap");
+    await call("resume_goal", { nickname }, endpoint);
+    assert.equal((await call("get_goal", { nickname }, endpoint)).goal.status, "active");
+    await call("cancel_goal", { nickname, interrupt_active_turn: true }, endpoint);
+    await waitUntilIdle(60_000, "the cancelled goal's turn did not end");
+
+    // A background command's end starts a turn of its own, delivered.
+    const beforeBackground = allFinals().length;
+    // The command outlasts the turn that starts it: one that ends while that turn still runs is
+    // reported into it (correctly), and the model can take 10 s to reply.
+    const background = await send("Run the command `sleep 30; echo BG-DONE` with bash in the background (run_in_background true), then reply STARTED and stop. When it finishes, reply with what it printed.");
+    await waitForValue(() => allFinals().slice(beforeBackground).find((row) => row.turn_id !== background.turnId && /BG-DONE/u.test(row.body)),
+      workerTimeoutMs, "the background command's own turn");
+
+    // Background work with no turn reads active; the owner's interrupt stops it, and no turn follows.
+    const longBackground = await send("Run the command `sleep 300` with bash in the background (run_in_background true), then reply STARTED and stop.");
+    await finalOf(longBackground.turnId, "the long background command's turn");
+    // Its turn has ended (its final is in), so "active" now is the background work alone.
+    const activeBy = Date.now() + 30_000;
+    while ((await nativeStatus()) !== "active") {
+      assert.ok(Date.now() < activeBy, "a worker idle with background work does not read active");
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+    const beforeStop = allFinals().length;
+    const stopped = await call("interrupt_session", { nickname }, endpoint);
+    assert.ok(stopped.stoppedBackgroundWork >= 1, `the interrupt stopped no background work: ${JSON.stringify(stopped)}`);
+    await waitUntilIdle(30_000, "the worker did not read idle after its background work stopped");
+    assert.ok((await sessionEntries()).some((entry) => entry.type === "custom" && entry.customType === "mypi-shell" && entry.data?.status === "stopped"
+      && String(entry.data?.command ?? "").includes("sleep 300")),
+      "the session file does not show the command stopped");
+    await new Promise((resolve) => setTimeout(resolve, 10_000));
+    assert.equal(allFinals().length, beforeStop, "the stop started a turn");
+
+    // A schedule due a few minutes out: the owner is told it was made; it survives an endpoint
+    // restart (the worker is warmed because of it) and fires in its own turn, delivered.
+    // Due at the start of a minute 4-5 minutes out, so the restart below comes well before it.
+    const due = new Date(Date.now() + 5 * 60_000);
+    due.setSeconds(0, 0);
+    const cron = `${due.getMinutes()} ${due.getHours()} * * *`;
+    const messagesBeforeSchedule = adapter.messages.length;
+    const beforeSchedule = allFinals().length;
+    const scheduling = await send(`Call schedule_create with cron "${cron}", recurring false, and prompt "Reply with exactly the word SCHEDULED-PING." Then reply OK.`);
+    await finalOf(scheduling.turnId, "the turn that made the schedule");
+    await waitFor(() => adapter.messages.slice(messagesBeforeSchedule).some((message) => message.body.includes(`[${nickname}]`) && /The model scheduled s\d+/u.test(message.body)),
+      workerTimeoutMs, "the owner is told of the schedule");
+    const fired = () => allFinals().slice(beforeSchedule).find((row) => row.turn_id !== scheduling.turnId && /SCHEDULED-PING/u.test(row.body));
+    assert.ok(due.getTime() - Date.now() > 60_000, "the schedule is due too soon to prove the restart warms its worker; the model was slow");
+    const beforeRestart = (await registryDocument(config.sessionRegistryPath)).sessions[nickname];
+    await call("restart_endpoint", { endpoint }, endpoint);
+    assert.equal(fired(), undefined, "the schedule fired before the restart, so the warm-up is unproven");
+    assert.deepEqual((await registryDocument(config.sessionRegistryPath)).sessions[nickname], beforeRestart, "pi restart changed the mapping");
+    assert.ok(due.getTime() - Date.now() > 10_000, "the restart took until the schedule was due");
+    await waitForValue(fired, 7 * 60_000, "the schedule fired, after the restart, in a turn of its own");
+    await waitUntilIdle(60_000, "the schedule's turn did not end");
+    const compactions = async () => (await sessionEntries()).filter((entry) => entry.type === "compaction").length;
+    const compactionsBefore = await compactions();
+    const compacted = await call("compact_session", { nickname }, endpoint);
+    assert.ok(compacted.compactionItemId, "compact_session named no compaction");
+    assert.equal(await compactions(), compactionsBefore + 1, "compact_session wrote no compaction to the Pi session");
+
+    await call("disconnect_endpoint", { endpoint }, endpoint);
+    await call("restart_endpoint", { endpoint }, endpoint);
+    assert.equal((await call("get_session_status", { nickname }, endpoint)).identity.thread_id, session.thread_id);
+
+    const renamed = `${nickname}-r`;
+    await call("rename_session", { old_nickname: nickname, new_nickname: renamed }, endpoint);
+    await call("unadopt_session", { nickname: renamed }, endpoint);
+    assert.equal((await registryDocument(config.sessionRegistryPath)).sessions[renamed], undefined);
+    const preserved = await call("discover_sessions", { endpoint, cwd: session.project_dir, limit: 10 }, endpoint);
+    assert.ok(preserved.sessions.some((item: any) => item.id === session.thread_id), "unadopt removed the Pi session");
+    await call("adopt_session", { nickname: renamed, thread_id: session.thread_id, endpoint }, endpoint);
+    await call("archive_session", { nickname: renamed }, endpoint);
+    assert.equal((await registryDocument(config.sessionRegistryPath)).sessions[renamed], undefined);
+    const archived = await call("discover_sessions", { endpoint, cwd: session.project_dir, limit: 10 }, endpoint);
+    assert.ok(archived.sessions.some((item: any) => item.id === session.thread_id && item.archived === true), "the Pi session was not archived");
+  }
+
   const messagesBefore = adapter.messages.length;
   await call("send_chat_message", { content: "QIYAN_CHAT_MCP_OK" });
   await waitFor(() => adapter.messages.length > messagesBefore, operationTimeoutMs, "chat delivery");
@@ -719,8 +938,11 @@ test("the exact production MCP map succeeds for every local and remote manager a
   }
   // The Claude lifecycle must have exercised the create/send/deliver/adopt/unadopt/archive/restart
   // path on the local Claude endpoint (the coverage that was previously missing entirely).
-  for (const name of ["create_session", "send_to_session", "read_worker_message", "inspect_worker_conversation", "collect_messages", "unadopt_session", "adopt_session", "archive_session", "restart_endpoint"] as const) {
+  if (!onlyPi) for (const name of ["create_session", "send_to_session", "read_worker_message", "inspect_worker_conversation", "collect_messages", "unadopt_session", "adopt_session", "archive_session", "restart_endpoint"] as const) {
     assert.ok((endpointCoverage.get(name) ?? new Set()).has("claude-local"), `${name} lacks Claude evidence`);
+  }
+  if (includePi) for (const name of endpointScoped) {
+    assert.ok((endpointCoverage.get(name) ?? new Set()).has("pi-local"), `${name} lacks Pi evidence`);
   }
   if (includeCodex) assert.deepEqual([...coverage].sort(), [...TOOL_NAMES].sort());
   assert.deepEqual(operationalFailures, []);

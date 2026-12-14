@@ -163,7 +163,8 @@ export class SessionLifecycle {
         let after = before;
         resumeAttempted = true;
         try {
-          const response = await this.pool.request<ThreadResponse>(endpointId, "thread/resume", this.resumeParams(threadId), undefined, lease);
+          // With the project for a provider that resumes into one (Pi): the thread was read above.
+          const response = await this.pool.request<ThreadResponse>(endpointId, "thread/resume", this.managedResumeParams(reserved), undefined, lease);
           resumed = true;
           this.requireThreadIdentity(response.thread, threadId);
           settings = currentSessionSettings(response);

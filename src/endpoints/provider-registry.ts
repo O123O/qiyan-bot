@@ -82,6 +82,10 @@ export interface ProviderCapabilities {
   // Such a turn takes the session's pending settings like any other turn does; a goal API's
   // parameters are closed and must not be sent them.
   readonly goalCommandsAreTurns: boolean;
+  // Whether a compaction run while the session is idle is filed under the turn before it rather
+  // than in a turn of its own (Pi: it records entries, not runs). compact_session then also looks
+  // for its compaction in that turn, at the cost of reading it in full.
+  readonly compactionJoinsLastTurn: boolean;
 }
 
 export type OptionName = "model" | "effort" | "context_len";
@@ -101,6 +105,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
     supportsGoals: true,
     goalObjectiveRestated: false,
     goalCommandsAreTurns: false,
+    compactionJoinsLastTurn: false,
     settingsPersistNatively: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
@@ -120,6 +125,7 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
     supportsGoals: true,
     goalObjectiveRestated: false,
     goalCommandsAreTurns: true,
+    compactionJoinsLastTurn: false,
     settingsPersistNatively: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
@@ -151,6 +157,7 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     supportsGoals: true,
     goalObjectiveRestated: true,
     goalCommandsAreTurns: true,
+    compactionJoinsLastTurn: false,
     // Nothing on the far side remembers a setting QiYan asked for and has not yet applied; the
     // runtime applies it on the next send or reports that it could not.
     settingsPersistNatively: false,
@@ -200,7 +207,40 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
   },
 };
 
-export const BUILT_IN_PROVIDERS: readonly ProviderDescriptor[] = [CODEX_PROVIDER, CLAUDE_PROVIDER, CURSOR_PROVIDER];
+// Pi runs as one `pi --mode rpc` child per worker (docs/development/pi-provider-design.md), with
+// QiYan's extension loaded into it for turn markers and the goal loop.
+export const PI_PROVIDER: ProviderDescriptor = {
+  id: "pi",
+  capabilities: {
+    // Served by the endpoint from Pi's own session file, which outlives both processes.
+    historySource: "plugin",
+    // Goals live in QiYan's extension inside Pi: set/clear/resume are extension commands, and the
+    // extension continues an active goal at the end of each run (`agent_before_settle`).
+    supportsGoals: true,
+    goalObjectiveRestated: false,
+    // A goal set on an idle worker starts a run; the runtime reports it as a turn.
+    goalCommandsAreTurns: true,
+    compactionJoinsLastTurn: true,
+    // Pi records every model and thinking-level change in the session file and restores them on
+    // reopen, so a setting applied once stays applied.
+    settingsPersistNatively: true,
+    // The session id is QiYan's (`--session-id`); there is no unnamed window to close.
+    requiresThreadMaterialization: false,
+    // The session file lives under a directory derived from the cwd, so resume needs it.
+    resumeNeedsCwd: true,
+    // The turn id is the caller's clientUserMessageId, written into the session as a marker.
+    recoveryNeedsBaselineTurn: true,
+    turnIdIsClientMessageId: true,
+    settingsSettablePerSession: true,
+    settableOptions: ["model", "effort"],
+    // Pi's session header has no slot for a creation source.
+    threadsDiscoverableBySource: false,
+    // The goal loop runs inside the worker's pi, which dies with QiYan; one message restarts it.
+    goalNeedsRestartResume: true,
+  },
+};
+
+export const BUILT_IN_PROVIDERS: readonly ProviderDescriptor[] = [CODEX_PROVIDER, CLAUDE_PROVIDER, CURSOR_PROVIDER, PI_PROVIDER];
 
 // Runtime-only. Config parsing stays closed: the catalog remains a central discriminated union,
 // and a provider registered here that the catalog cannot name is simply never resolved.

@@ -132,6 +132,32 @@ test("a cursor endpoint must name its model and is local only", async (t) => {
   await assert.rejects(() => EndpointCatalog.open(second), /invalid endpoint catalog/u);
 });
 
+// Pi's model is optional and must name its provider; Pi is local only like Cursor.
+test("a pi endpoint may name a model, rules and command, and is local only", async (t) => {
+  const root = await privateTemp(t);
+  const path = join(root, "endpoints.json");
+  await writeFile(path, JSON.stringify({ version: 1, endpoints: {
+    "pi-box": { provider: "pi", transport: "local", model: "nvidia-inference/gcp/google/x", rules_file: "~/rules.md", command: "/opt/pi" },
+    "pi-bare": { provider: "pi", transport: "local" },
+  } }), { mode: 0o600 });
+  const catalog = await EndpointCatalog.open(path);
+  assert.deepEqual(catalog.require("pi-box"), {
+    id: "pi-box", provider: "pi", transport: "local", projectsRoot: "~/qiyan-projects",
+    model: "nvidia-inference/gcp/google/x", rulesFile: "~/rules.md", command: "/opt/pi",
+  });
+  assert.deepEqual(catalog.require("pi-bare"), { id: "pi-bare", provider: "pi", transport: "local", projectsRoot: "~/qiyan-projects" });
+
+  for (const [name, value] of Object.entries({
+    "no-provider-in-model": { provider: "pi", transport: "local", model: "gemini" },
+    "ssh": { provider: "pi", transport: "ssh", host: "box" },
+    "effort": { provider: "pi", transport: "local", effort: "high" },
+  })) {
+    const bad = join(root, `${name}.json`);
+    await writeFile(bad, JSON.stringify({ version: 1, endpoints: { "pi-box": value } }), { mode: 0o600 });
+    await assert.rejects(() => EndpointCatalog.open(bad), /invalid endpoint catalog/u, name);
+  }
+});
+
 // Cursor reads rules from the PROJECT and nowhere above it, so the owner's standing instructions
 // reach a worker only as a file inside its project directory. `rules_file` names what to copy.
 test("a cursor endpoint can name the rules file copied into each new project", async (t) => {

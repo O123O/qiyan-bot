@@ -287,7 +287,7 @@ function declaredParameterIds(parameters) {
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 
-// src/cursor-host/terminal.ts
+// src/endpoints/turn-terminal.ts
 function carriesFinalAnswer(terminal) {
   return terminal !== "interrupted";
 }
@@ -302,6 +302,8 @@ var MAX_REASON_CHARS = 500;
 function failureItemId(turnId) {
   return `${turnId}:failure`;
 }
+
+// src/cursor-host/terminal.ts
 function runTerminal(status) {
   const value = status.toLowerCase();
   if (value === "finished" || value === "completed" || value === "success") return "completed";
