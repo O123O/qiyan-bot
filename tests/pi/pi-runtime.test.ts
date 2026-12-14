@@ -596,6 +596,11 @@ test("a compaction Pi refuses failed outright: nothing happened", async () => {
   const error = await runtime.request("thread/compact/start", { threadId }).then(() => undefined, (caught: unknown) => caught);
   assert.ok(error instanceof AppError && /Nothing to compact/u.test(error.message));
   assert.equal(observedOutcome(error), "no_effect");
+  // A failure that may come after the entry's write is left uncertain.
+  pi.answers.compact = () => { throw new AppError("OPERATION_FAILED", "pi compact: Compaction failed: provider error"); };
+  const later = await runtime.request("thread/compact/start", { threadId }).then(() => undefined, (caught: unknown) => caught);
+  assert.ok(later instanceof AppError);
+  assert.equal(observedOutcome(later), undefined);
   await runtime.closeConnection();
 });
 

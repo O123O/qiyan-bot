@@ -524,10 +524,11 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
     await this.withProcess(threadId, state, async (pi) => {
-      // Pi answers an error only for a compaction it did not do ("Nothing to compact", failed,
-      // aborted), and those write no entry: the session is as it was, so the call failed outright.
+      // Pi's refusals write no entry: the session is as it was, so the call failed outright. Any
+      // other error may follow the entry's write, and is left for reconciliation to settle.
       await pi.request({ type: "compact" }, { timeoutMs: COMPACT_TIMEOUT_MS }).catch((error: unknown) => {
-        throw error instanceof AppError && error.code === "OPERATION_FAILED" ? tagObservedOutcome(error, "no_effect") : error;
+        throw error instanceof AppError && error.code === "OPERATION_FAILED" && COMPACT_REFUSAL.test(error.message)
+          ? tagObservedOutcome(error, "no_effect") : error;
       });
     });
     return {};
@@ -1421,6 +1422,9 @@ function removeSteer(state: { steers: Array<{ text: string; clientId: string }> 
   const index = state.steers.indexOf(steer);
   if (index >= 0) state.steers.splice(index, 1);
 }
+
+// What Pi answers to a `compact` it refused before doing anything (agent-session.js `compact()`).
+const COMPACT_REFUSAL = /Nothing to compact|Already compacted|Compaction cancelled|No model selected/u;
 
 // Pi refused QiYan's prompt because a run or a compaction was already under way: definite, Pi did
 // nothing with it.
