@@ -352,7 +352,10 @@ export class SessionService {
       mappingId: string;
       baselineCompactionItemIds: string[];
       baselineTurnId: string | null;
+      baselineTurnCompactionItemIds?: string[];
     }): void;
+    // The endpoint files an idle compaction under the turn before it (a provider capability).
+    compactionJoinsLastTurn?(endpointId: string): boolean;
   } = {}): Promise<{ compactionItemId: string; baselineCompactionItemIds: string[] }> {
     return this.runVerifiedExecution(nickname, async (session, _cwd, lease) => {
       const before = await this.readWithTurns(session.endpoint, session.thread_id, lease);
@@ -361,27 +364,36 @@ export class SessionService {
       }
       const baselineTurnId = before.thread.turns.at(-1)?.id ?? null;
       const baselineCompactionItemIds: string[] = [];
+      // A provider that files an idle compaction under the turn before it has the baseline turn's
+      // own compactions recorded: a new one there is the evidence too.
+      const baselineTurnCompactionItemIds = baselineTurnId === null || options.compactionJoinsLastTurn?.(session.endpoint) !== true
+        ? undefined
+        : await this.turnCompactionItemIds(session.endpoint, session.thread_id, baselineTurnId, lease);
       options.onBeforeNativeDispatch?.({
         endpointId: session.endpoint,
         threadId: session.thread_id,
         mappingId: session.mapping_id,
         baselineCompactionItemIds,
         baselineTurnId,
+        ...(baselineTurnCompactionItemIds === undefined ? {} : { baselineTurnCompactionItemIds }),
       });
       await this.pool.request(session.endpoint, "thread/compact/start", { threadId: session.thread_id }, undefined, lease);
       const compactionItemId = await waitForCompactionEvidence(async () => (
-        await this.compactionItemIdsAfter(session.endpoint, session.thread_id, baselineTurnId, lease)
+        await this.compactionItemIdsAfter(session.endpoint, session.thread_id, baselineTurnId, lease, baselineTurnCompactionItemIds)
       )[0]);
       if (!compactionItemId) throw new AppError("OPERATION_UNCERTAIN", `compaction completion is not yet visible for ${nickname}`);
       return { compactionItemId, baselineCompactionItemIds };
     });
   }
 
+  // The compactions after the baseline turn and, given the ones the baseline turn held before the
+  // dispatch, any new one in it.
   async compactionItemIdsAfter(
     endpointId: string,
     threadId: string,
     baselineTurnId: string | null,
     lease?: EndpointWorkLease,
+    baselineTurnCompactionItemIds?: readonly string[],
   ): Promise<string[]> {
     const reader = this.pool.historyReader(endpointId, lease);
     const budget = createHistoryScanBudget();
@@ -390,11 +402,26 @@ export class SessionService {
       throw new AppError("OPERATION_UNCERTAIN", "compaction baseline turn is absent from authoritative history");
     }
     const ids: string[] = [];
+    if (baselineTurnId && baselineTurnCompactionItemIds) {
+      const known = new Set(baselineTurnCompactionItemIds);
+      ids.push(...(await this.turnCompactionItemIds(endpointId, threadId, baselineTurnId, lease, budget)).filter((id) => !known.has(id)));
+    }
     for (const turn of [...suffix.turns].reverse()) {
       const exact = await reader.exactTurnItems(threadId, turn.id, { budget });
       ids.push(...exact.items.filter((item) => item.type === "contextCompaction").map((item) => item.id));
     }
     return ids;
+  }
+
+  private async turnCompactionItemIds(
+    endpointId: string,
+    threadId: string,
+    turnId: string,
+    lease?: EndpointWorkLease,
+    budget = createHistoryScanBudget(),
+  ): Promise<string[]> {
+    const exact = await this.pool.historyReader(endpointId, lease).exactTurnItems(threadId, turnId, { budget });
+    return exact.items.filter((item) => item.type === "contextCompaction").map((item) => item.id);
   }
 
   activeTurnId(nickname: string): string {

@@ -5294,6 +5294,7 @@ export async function buildProductionApp(
         }
         const result = await sessions.compact(args.nickname, {
           onBeforeNativeDispatch: (evidence) => context.checkpoint(evidence),
+          compactionJoinsLastTurn: (endpointId) => providerRegistry.require(endpointId).capabilities.compactionJoinsLastTurn,
         });
         const body = `${args.nickname} session compacted`;
         recordCompletedSystemAction(
@@ -6658,6 +6659,7 @@ export async function buildProductionApp(
               mappingId?: string;
               baselineCompactionItemIds?: string[];
               baselineTurnId?: string | null;
+              baselineTurnCompactionItemIds?: string[];
             } | undefined;
             if (!checkpoint?.endpointId || !checkpoint.threadId || !checkpoint.mappingId
               || !checkpoint.baselineCompactionItemIds) {
@@ -6669,6 +6671,7 @@ export async function buildProductionApp(
             } else {
               const observed = await sessions.compactionItemIdsAfter(
                 checkpoint.endpointId, checkpoint.threadId, checkpoint.baselineTurnId ?? null, recoveryLease,
+                checkpoint.baselineTurnCompactionItemIds,
               );
               const compactionItemId = observed[0];
               if (compactionItemId) await succeedRecovered(operation, {

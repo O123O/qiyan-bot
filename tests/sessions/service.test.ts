@@ -49,6 +49,8 @@ class ServiceEndpoint implements AppServerEndpoint {
   rejectNextGoalSetBeforeEffect = false;
   rejectNextGoalGet = false;
   compactDelayMs = 0;
+  // Files the compaction under the last turn instead of a turn of its own, as Pi does when idle.
+  compactIntoLastTurn = false;
   failSteer: Error | undefined;
   failTurnsList = false;
   // What this endpoint answers for thread/tasks/stop. Undefined models a provider that does
@@ -110,6 +112,11 @@ class ServiceEndpoint implements AppServerEndpoint {
     if (method === "thread/compact/start") {
       const complete = () => {
         const turns = this.threadTurns ?? (this.threadTurns = []);
+        const last = turns.at(-1);
+        if (this.compactIntoLastTurn && last) {
+          last.items = [...(last.items ?? []), { type: "contextCompaction", id: `${last.id}:compaction:${(last.items ?? []).length}` }];
+          return;
+        }
         turns.push({
           id: `compact-turn-${turns.length + 1}`,
           status: "completed",
@@ -748,6 +755,26 @@ test("compaction requires an idle managed worker and observes a new native compa
   await assert.rejects(value.service.compact("payments"), (error: unknown) => (
     error instanceof AppError && error.code === "SESSION_BUSY"
   ));
+});
+
+test("a compaction filed under the baseline turn is the evidence, and the turn's earlier one is not", async () => {
+  const value = await fixture();
+  value.endpoint.threadTurns = [{
+    id: "finished", status: "completed", itemsView: "full",
+    items: [{ type: "contextCompaction", id: "finished:compaction:0" }],
+  }];
+  value.endpoint.compactIntoLastTurn = true;
+  let checkpoint: any;
+
+  const result = await value.service.compact("payments", {
+    onBeforeNativeDispatch: (evidence) => { checkpoint = evidence; },
+    compactionJoinsLastTurn: (endpointId) => endpointId === "local",
+  });
+
+  assert.deepEqual(checkpoint.baselineTurnCompactionItemIds, ["finished:compaction:0"]);
+  assert.equal(result.compactionItemId, "finished:compaction:1");
+  assert.deepEqual(await value.service.compactionItemIdsAfter("local", "thread", "finished", undefined, checkpoint.baselineTurnCompactionItemIds),
+    ["finished:compaction:1"]);
 });
 
 test("compaction waits for native completion after the start response", async () => {

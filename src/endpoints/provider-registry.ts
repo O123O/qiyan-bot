@@ -82,6 +82,10 @@ export interface ProviderCapabilities {
   // Such a turn takes the session's pending settings like any other turn does; a goal API's
   // parameters are closed and must not be sent them.
   readonly goalCommandsAreTurns: boolean;
+  // Whether a compaction run while the session is idle is filed under the turn before it rather
+  // than in a turn of its own (Pi: it records entries, not runs). compact_session then also looks
+  // for its compaction in that turn, at the cost of reading it in full.
+  readonly compactionJoinsLastTurn: boolean;
 }
 
 export type OptionName = "model" | "effort" | "context_len";
@@ -101,6 +105,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
     supportsGoals: true,
     goalObjectiveRestated: false,
     goalCommandsAreTurns: false,
+    compactionJoinsLastTurn: false,
     settingsPersistNatively: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
@@ -120,6 +125,7 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
     supportsGoals: true,
     goalObjectiveRestated: false,
     goalCommandsAreTurns: true,
+    compactionJoinsLastTurn: false,
     settingsPersistNatively: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
@@ -151,6 +157,7 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     supportsGoals: true,
     goalObjectiveRestated: true,
     goalCommandsAreTurns: true,
+    compactionJoinsLastTurn: false,
     // Nothing on the far side remembers a setting QiYan asked for and has not yet applied; the
     // runtime applies it on the next send or reports that it could not.
     settingsPersistNatively: false,
@@ -213,6 +220,7 @@ export const PI_PROVIDER: ProviderDescriptor = {
     goalObjectiveRestated: false,
     // A goal set on an idle worker starts a run; the runtime reports it as a turn.
     goalCommandsAreTurns: true,
+    compactionJoinsLastTurn: true,
     // Pi records every model and thinking-level change in the session file and restores them on
     // reopen, so a setting applied once stays applied.
     settingsPersistNatively: true,

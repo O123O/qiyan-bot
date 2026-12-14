@@ -25,6 +25,7 @@ test("the built-in providers answer every capability question", () => {
     supportsGoals: true,
     goalObjectiveRestated: false,
     goalCommandsAreTurns: false,
+    compactionJoinsLastTurn: false,
     settingsPersistNatively: true,
     settingsSettablePerSession: true,
     settableOptions: ["model", "effort"] as const,
@@ -40,6 +41,7 @@ test("the built-in providers answer every capability question", () => {
     supportsGoals: true,
     goalObjectiveRestated: false,
     goalCommandsAreTurns: true,
+    compactionJoinsLastTurn: false,
     settingsPersistNatively: false,
     settingsSettablePerSession: true,
     settableOptions: ["model", "effort"] as const,
@@ -57,6 +59,7 @@ test("the built-in providers answer every capability question", () => {
     // The model writes the goal, so the objective is its restatement of the request.
     goalObjectiveRestated: true,
     goalCommandsAreTurns: true,
+    compactionJoinsLastTurn: false,
     settingsPersistNatively: false,
     // True: `send({ model })` applies a model to the next turn and the agent keeps it.
     settingsSettablePerSession: true,
@@ -82,6 +85,8 @@ test("the built-in providers answer every capability question", () => {
     supportsGoals: true,
     goalObjectiveRestated: false,
     goalCommandsAreTurns: true,
+    // Pi files a compaction run while idle under the turn before it: it records entries, not runs.
+    compactionJoinsLastTurn: true,
     // Pi writes every model and thinking-level change into the session and restores it on reopen.
     settingsPersistNatively: true,
     settingsSettablePerSession: true,
