@@ -34,6 +34,9 @@ class ServiceEndpoint implements AppServerEndpoint {
   historyTurnStatus: string | undefined;
   threadTurns: any[] | undefined;
   failNextStart = false;
+  // Thrown by the next turn/start, once: what a Pi endpoint answers when its worker began a turn of
+  // its own first.
+  failStartWith: Error | undefined;
   // What a Claude endpoint answers when it ACCEPTS a send but has not begun it: the turn is
   // real and behind one that is still running.
   queuedStart = false;
@@ -71,6 +74,7 @@ class ServiceEndpoint implements AppServerEndpoint {
     this.calls.push({ method, params });
     if (method === "turn/start") {
       if (this.failNextStart) { this.failNextStart = false; throw new Error("start failed"); }
+      if (this.failStartWith) { const error = this.failStartWith; this.failStartWith = undefined; throw error; }
       this.onTurnStart?.();
       this.lastClientId = params.clientUserMessageId;
       this.status = "active";
@@ -601,6 +605,37 @@ test("a turn-identity conflict is not mistaken for a steer refusal", async () =>
 
   await assert.rejects(value.service.send("payments", "another thought", { clientUserMessageId: "web:3" }),
     (error: unknown) => error instanceof TurnIdentityConflictError);
+});
+
+// A Pi worker can begin a turn of its own (a schedule firing) between the idle check and the start.
+// The endpoint names that turn and says the message was not taken, so an ordinary send steers into
+// it -- what it would have done had it seen the turn start. Once, and never for a `start` caller.
+test("a start refused because the worker began a turn of its own steers into that turn", async () => {
+  const value = await fixture();
+  value.endpoint.failStartWith = new AppError("SESSION_BUSY", "busy", { definite: true, runningTurnId: "self-1" });
+  const result = await value.service.send("payments", "another thought", { clientUserMessageId: "web:7" });
+  assert.deepEqual(result, { mode: "steer", turnId: "self-1" });
+  const steer = value.endpoint.calls.find((call) => call.method === "turn/steer");
+  assert.equal(steer?.params.expectedTurnId, "self-1");
+  assert.equal(steer?.params.clientUserMessageId, "web:7");
+});
+
+test("a refused start is not retried as a steer for a start caller, nor without a named turn", async () => {
+  const value = await fixture();
+  value.endpoint.failStartWith = new AppError("SESSION_BUSY", "busy", { definite: true, runningTurnId: "self-1" });
+  await assert.rejects(value.service.send("payments", "x", { mode: "start", clientUserMessageId: "web:8" }), /busy/u);
+  value.endpoint.failStartWith = new AppError("SESSION_BUSY", "busy");
+  await assert.rejects(value.service.send("payments", "x", { clientUserMessageId: "web:9" }), /busy/u);
+  assert.equal(value.endpoint.calls.some((call) => call.method === "turn/steer"), false);
+});
+
+test("the steer after a refused start does not fall back to another start", async () => {
+  const value = await fixture();
+  value.endpoint.failStartWith = new AppError("SESSION_BUSY", "busy", { definite: true, runningTurnId: "self-1" });
+  value.endpoint.failSteer = new AppError("OPERATION_CONFLICT", "turn self-1 is no longer running");
+  await assert.rejects(value.service.send("payments", "x", { clientUserMessageId: "web:10" }),
+    (error: unknown) => (error as { code?: string }).code === "OPERATION_CONFLICT");
+  assert.equal(value.endpoint.calls.filter((call) => call.method === "turn/start").length, 1);
 });
 
 // An explicit steer names one turn on purpose. Redirecting THAT into a different turn is the
