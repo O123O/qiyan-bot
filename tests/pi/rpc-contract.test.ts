@@ -146,3 +146,23 @@ test("a real background command's end starts a turn of its own", { skip: notLive
     assert.ok(after.items.some((item: any) => /BG-DONE/u.test(item.text)), JSON.stringify(after.items));
   } finally { await close(); }
 });
+
+test("a real worker idle with a background command reads active, and the owner's stop ends it without a run", { skip: notLive, timeout: 300_000 }, async () => {
+  const { runtime, cwd, completed, notifications, waitFor, close } = await harness();
+  try {
+    const { thread } = await runtime.request<any>("thread/start", { cwd });
+    await runtime.request("turn/start", {
+      threadId: thread.id, clientUserMessageId: "contract-s",
+      input: "Run the command `sleep 120` with bash in the background (run_in_background true), then reply STARTED and stop.",
+    });
+    await waitFor(() => completed().some((turn: any) => turn.id === "contract-s"), 180_000, "the turn that started it");
+    const view = await runtime.request<any>("thread/read", { threadId: thread.id });
+    assert.equal(view.thread.status.type, "active");
+    assert.equal(view.thread.nativeActivity?.backgroundTasks, 1);
+    assert.deepEqual(await runtime.request<any>("thread/tasks/stop", { threadId: thread.id }), { stopped: 1, remaining: 0 });
+    assert.equal((await runtime.request<any>("thread/read", { threadId: thread.id })).thread.status.type, "idle");
+    const turns = notifications.filter(([method]) => method === "turn/started").length;
+    await new Promise((done) => setTimeout(done, 5_000));
+    assert.equal(notifications.filter(([method]) => method === "turn/started").length, turns, "the stop started no turn");
+  } finally { await close(); }
+});

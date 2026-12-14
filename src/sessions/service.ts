@@ -290,7 +290,7 @@ export class SessionService {
         // able to end it. The endpoint decides which of the two it is and acts accordingly;
         // from here they are the same request.
         //
-        // Only a Claude endpoint ever reports background work, so this is not a capability
+        // Only a Claude or Pi endpoint ever reports background work, so this is not a capability
         // probe and a failure here is a real failure — reported as OPERATION_UNCERTAIN
         // rather than a "busy" code, because those are all classified as proving no effect
         // and would discard the checkpoint written a line above. Tasks may well have been

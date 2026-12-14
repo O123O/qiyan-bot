@@ -9,7 +9,7 @@ and effort, read history, and run a goal — from chat and from the web UI.
 
 ## 0. Revision 3: the worker runs mypi
 
-Pi workers now run [mypi](https://github.com/mxinO/mypi), the owner's Pi harness (v0.3.0 or later),
+Pi workers now run [mypi](https://github.com/mxinO/mypi), the owner's Pi harness (v0.3.1 or later),
 installed as a Pi package in the agentDir QiYan's `pi` reads. mypi already gives Pi what revision 2
 had QiYan add, plus what Codex and Claude workers have and revision 2 left out:
 
@@ -319,8 +319,15 @@ trusted (`--approve`): the owner chose the project.
 | goalNeedsRestartResume | true | the process dies with QiYan |
 
 `thread/archive` closes the worker's `pi` and tombstones the thread in the same endpoint-keyed
-store Claude uses, so discovery lists it as archived; a resume revives it. `thread/tasks/stop` is
-refused by name (`UNSUPPORTED_CAPABILITY`);
+store Claude uses, so discovery lists it as archived; a resume revives it.
+
+Background work, as Claude's: while mypi's `tasks` status line names running background commands
+or subagents and no turn runs, the thread reads `active` with `nativeActivity`
+(`{backgroundTasks, subagents}`), so archive and restart refuse it. `thread/tasks/stop` (the
+owner's interrupt of such a worker) sends mypi's `/tasks stop all` (mypi ≥ 0.3.1), whose ends the
+model is shown with its next message rather than in runs of their own, and is proven by the status
+line emptying. An interrupt of a turn aborts the turn only; background work outlives it, as in
+mypi's terminal.
 `thread/name/set` → `set_session_name`.
 
 ## 10. Later: surviving a restart

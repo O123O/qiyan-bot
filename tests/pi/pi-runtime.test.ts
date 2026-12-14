@@ -779,3 +779,42 @@ test("a worker running a turn is not archived", async () => {
   assert.equal(pi.closed, false);
   await runtime.closeConnection();
 });
+
+test("a worker with background work and no turn reads active, and the owner's stop ends it through mypi", async () => {
+  const { runtime, started, notifications } = await setup();
+  const { threadId, pi } = await started();
+  pi.emit({ type: "extension_ui_request", id: "t", method: "setStatus", statusKey: "tasks", statusText: "1 subagent running, 2 background commands" });
+  const view = await runtime.request<any>("thread/read", { threadId });
+  assert.equal(view.thread.status.type, "active");
+  assert.deepEqual(view.thread.nativeActivity, { backgroundTasks: 2, subagents: 1 });
+  assert.deepEqual(notifications.at(-1), ["thread/status/changed", { threadId, status: { type: "active" }, nativeActivity: { backgroundTasks: 2, subagents: 1 } }]);
+  const notices: string[] = [];
+  pi.answers.prompt = (command) => {
+    if (command.message === "/tasks stop all") {
+      pi.emit({ type: "extension_ui_request", id: "n", method: "notify", message: "Stopped b1, b2, a1." });
+      setTimeout(() => pi.emit({ type: "extension_ui_request", id: "t", method: "setStatus", statusKey: "tasks" }), 20);
+    }
+    return { disposition: "handled" };
+  };
+  const stopped = await runtime.request<any>("thread/tasks/stop", { threadId });
+  assert.deepEqual(stopped, { stopped: 3, remaining: 0 });
+  assert.deepEqual(notices, []);
+  assert.equal((await runtime.request<any>("thread/read", { threadId })).thread.status.type, "idle");
+  assert.deepEqual(notifications.at(-1), ["thread/status/changed", { threadId, status: { type: "idle" } }]);
+  assert.deepEqual(await runtime.request<any>("thread/tasks/stop", { threadId }), { stopped: 0, remaining: 0 });
+  await runtime.closeConnection();
+});
+
+test("background work beside a running turn is the turn's, and a turn's end leaves the worker active while it runs", async () => {
+  const { runtime, started, notifications } = await setup();
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  pi.emit({ type: "agent_start" });
+  pi.emit({ type: "extension_ui_request", id: "t", method: "setStatus", statusKey: "tasks", statusText: "1 background command" });
+  assert.equal((await runtime.request<any>("thread/read", { threadId })).thread.nativeActivity, undefined);
+  pi.emit({ type: "agent_settled", aborted: false });
+  assert.deepEqual(notifications.at(-1), ["thread/status/changed", { threadId, status: { type: "active" }, nativeActivity: { backgroundTasks: 1, subagents: 0 } }]);
+  pi.die();
+  assert.deepEqual(notifications.filter(([method]) => method === "thread/status/changed").at(-1), ["thread/status/changed", { threadId, status: { type: "idle" } }]);
+  await runtime.closeConnection();
+});

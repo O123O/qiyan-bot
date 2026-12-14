@@ -135,7 +135,7 @@ interface ThreadState {
   // mypi's status lines (`schedule`, `tasks`), as last set: non-empty ones keep the process running.
   statuses: Map<string, string>;
   // QiYan `/goal` commands in flight: what mypi notifies meanwhile is their answer, not news.
-  goalCommands: number;
+  ownCommands: number;
   // Whether this process has mypi (its `/goal` command), learned when it starts.
   mypi?: boolean | undefined;
 }
@@ -152,6 +152,8 @@ const COMPACT_TIMEOUT_MS = 30 * 60_000;
 const MAX_LOSSES = 3;
 const BUSY_WAIT_MS = 120_000;
 const BUSY_POLL_MS = 250;
+// How long a stop of background work waits for mypi to report it ended.
+const STOP_DRAIN_MS = 15_000;
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
 
 export class PiRuntime implements ManagedAppServerEndpoint {
@@ -240,8 +242,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
         this.options.archives?.remove(this.id, requireString(args.threadId, "threadId"));
         return {} as T;
       }
-      // No per-task stop: refused by name, so nothing reads a gap as a fact.
-      case "thread/tasks/stop":
+      case "thread/tasks/stop": return await this.stopBackgroundWork(requireString(args.threadId, "threadId")) as T;
       default:
         throw new AppError("UNSUPPORTED_CAPABILITY", `pi endpoint does not implement ${method}`);
     }
@@ -315,13 +316,17 @@ export class PiRuntime implements ManagedAppServerEndpoint {
 
   private threadView(threadId: string): Record<string, unknown> {
     const state = this.requireThread(threadId);
+    // Activity only when no turn owns the session, as Claude's view: beside a running turn it would
+    // read as activity instead of one.
+    const activity = state.running ? undefined : activityOf(state);
     return {
       thread: {
         id: threadId,
         cwd: state.cwd,
         threadSource: state.threadSource ?? null,
         itemsView: "full",
-        status: { type: state.running ? "active" : "idle" },
+        status: { type: state.running || activity ? "active" : "idle" },
+        ...(activity ? { nativeActivity: activity } : {}),
         turns: [],
       },
       ...(state.model ? { model: joinModel(state.model) } : {}),
@@ -684,16 +689,41 @@ export class PiRuntime implements ManagedAppServerEndpoint {
   // is current by the time this returns. Without mypi, `/goal …` is no command and Pi would hand it to
   // the model as a prompt, so it is refused before it is sent.
   private async goalCommand(threadId: string, state: ThreadState, command: string): Promise<void> {
-    await this.withProcess(threadId, state, async (pi) => {
-      if (!state.mypi) throw new AppError("UNSUPPORTED_CAPABILITY", "this pi worker does not have mypi installed (its /goal command is missing)");
-      state.goalCommands += 1;
-      try {
-        const answer = await pi.request<{ disposition?: string }>({ type: "prompt", message: `/goal ${command}` });
-        if (answer?.disposition !== "handled") throw new AppError("OPERATION_FAILED", "pi did not run mypi's /goal command");
-      } finally {
-        state.goalCommands -= 1;
-      }
-    });
+    await this.withProcess(threadId, state, async (pi) => { await this.mypiCommand(pi, state, `/goal ${command}`); });
+  }
+
+  // One of mypi's commands, sent for QiYan. What it answers with a notice is QiYan's, not the owner's.
+  private async mypiCommand(pi: PiProcessLike, state: ThreadState, message: string): Promise<void> {
+    if (!state.mypi) throw new AppError("UNSUPPORTED_CAPABILITY", "this pi worker does not have mypi installed (its /goal command is missing)");
+    state.ownCommands += 1;
+    try {
+      const answer = await pi.request<{ disposition?: string }>({ type: "prompt", message });
+      if (answer?.disposition !== "handled") throw new AppError("OPERATION_FAILED", `pi did not run mypi's ${message.split(" ")[0]} command`);
+    } finally {
+      state.ownCommands -= 1;
+    }
+  }
+
+  // Background commands and subagents still running with no turn: the worker is not idle (it will
+  // speak again unprompted), and this is the owner's way to stop them -- mypi's `/tasks stop all`,
+  // whose ends the model is shown with its next message rather than in runs of their own. Proven by
+  // mypi's `tasks` status line emptying, as Claude's stop is by its task set draining.
+  private async stopBackgroundWork(threadId: string): Promise<{ stopped: number; remaining: number }> {
+    const state = this.requireThread(threadId);
+    const before = activityTotal(state);
+    if (before === 0 || !state.process?.running) return { stopped: 0, remaining: 0 };
+    await this.withProcess(threadId, state, async (pi) => { await this.mypiCommand(pi, state, "/tasks stop all"); });
+    const deadline = this.now() + STOP_DRAIN_MS;
+    while (activityTotal(state) > 0 && this.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+    const remaining = activityTotal(state);
+    return { stopped: Math.max(0, before - remaining), remaining };
+  }
+
+  // Idle, or active with the background work that keeps it so; a running turn says it itself.
+  private publishActivity(threadId: string, state: ThreadState): void {
+    if (state.running) return;
+    const activity = activityOf(state);
+    this.emit("thread/status/changed", { threadId, status: { type: activity ? "active" : "idle" }, ...(activity ? { nativeActivity: activity } : {}) });
   }
 
   private noteGoal(threadId: string, state: ThreadState, goal: PiGoal | null): void {
@@ -878,6 +908,8 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     const ownedTurn = state.running !== undefined && state.runProcess === pi;
     // What mypi last said it was keeping: schedules only fire in a live process.
     const wasKept = state.process === pi && keptAlive(state);
+    // Background work dies with the process: the worker reads idle again.
+    const hadActivity = state.process === pi && activityTotal(state) > 0;
     if (state.process === pi) {
       state.process = undefined;
       // Pi's queue died with it.
@@ -888,6 +920,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       return;
     }
     if (this.threads.get(threadId) !== state) return;
+    if (hadActivity) this.publishActivity(threadId, state);
     if (wasKept && !ownedTurn && state.buffered === undefined) {
       // Idle when it died: started again in the background, within the same bound as a turn's loss.
       const now = this.now();
@@ -1034,10 +1067,12 @@ export class PiRuntime implements ManagedAppServerEndpoint {
         const method = event.method;
         if (method === "setStatus" && typeof event.statusKey === "string") {
           const text = typeof event.statusText === "string" ? event.statusText : "";
+          const before = state.statuses.get(event.statusKey) ?? "";
           if (text.length > 0) state.statuses.set(event.statusKey, text); else state.statuses.delete(event.statusKey);
+          if (event.statusKey === "tasks" && before !== text) this.publishActivity(threadId, state);
           if (!keptAlive(state)) this.scheduleReap(threadId, state);
           else if (state.reapTimer) { clearTimeout(state.reapTimer); state.reapTimer = undefined; }
-        } else if (method === "notify" && typeof event.message === "string" && state.goalCommands === 0) {
+        } else if (method === "notify" && typeof event.message === "string" && state.ownCommands === 0) {
           this.options.onWorkerNotice?.(threadId, event.message, typeof event.notifyType === "string" ? event.notifyType : "info");
         }
         return;
@@ -1174,7 +1209,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       turn: phased.length > 0 ? { id: turnId, status, itemsView: "full", items: phased } : { id: turnId, status },
     });
     if (interruptedBecause) this.status(threadId, state, interruptedBecause, true, turnId);
-    this.emit("thread/status/changed", { threadId, status: { type: "idle" } });
+    this.publishActivity(threadId, state);
     this.scheduleReap(threadId, state);
   }
 
@@ -1236,7 +1271,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     return {
       cwd, busy: 0, items: [], ordinal: 0, userMessages: 0, compactions: new Map(), steers: [], steeringQueued: 0,
       thinking: "", statusAt: Number.NEGATIVE_INFINITY, losses: [], goalVersion: 0, placed: new Map(),
-      selfTurn: false, agentStarted: false, statuses: new Map(), goalCommands: 0,
+      selfTurn: false, agentStarted: false, statuses: new Map(), ownCommands: 0,
       usage: { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0 },
       ...(threadSource === undefined ? {} : { threadSource }),
     };
@@ -1387,6 +1422,21 @@ function busy(threadId: string, runningTurnId: string | undefined): AppError {
   return new AppError("SESSION_BUSY", `${threadId} already has a turn in flight`, {
     definite: true, ...(runningTurnId === undefined ? {} : { runningTurnId }),
   });
+}
+
+// mypi's `tasks` status line, "2 subagents running, 1 background command": what is still running.
+function activityOf(state: { statuses: Map<string, string> }): { backgroundTasks: number; subagents: number } | undefined {
+  const text = state.statuses.get("tasks") ?? "";
+  const count = (pattern: RegExp): number => Number(pattern.exec(text)?.[1] ?? 0);
+  const activity = { backgroundTasks: count(/(\d+) background command/u), subagents: count(/(\d+) subagent/u) };
+  if (activity.backgroundTasks + activity.subagents > 0) return activity;
+  // A line mypi words differently is still work running, so the worker is not reported idle over it.
+  return text.length > 0 ? { backgroundTasks: 1, subagents: 0 } : undefined;
+}
+
+function activityTotal(state: { statuses: Map<string, string> }): number {
+  const activity = activityOf(state);
+  return activity ? activity.backgroundTasks + activity.subagents : 0;
 }
 
 // mypi's `schedule` and `tasks` status lines: while either says something, the process must run.
