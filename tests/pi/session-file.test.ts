@@ -97,6 +97,12 @@ test("a marker whose prompt never followed is not a turn, unless it is the one r
   assert.deepEqual(turnsOf(entries, { runningTurnId: "t3" }).map((turn) => turn.id), ["t1", "t3"]);
 });
 
+test("a compaction under a marker that is not a turn goes to the turn kept before it", () => {
+  const turns = turnsOf(session(marker("t1"), user("go"), said("ok"), settled("t1"), marker("t2"), { type: "compaction", summary: "s" }));
+  assert.deepEqual(turns.map((turn) => turn.id), ["t1"]);
+  assert.deepEqual(turns[0]!.items.filter((item) => item.type === "contextCompaction").map((item) => item.id), ["t1:compaction:0"]);
+});
+
 test("a session begun in a terminal has turns keyed by their first entry", () => {
   const turns = turnsOf(session(user("from a terminal"), said("ok"), user("second"), said("ok2"), marker("t9"), user("via qiyan"), said("ok3"), settled("t9")));
   assert.deepEqual(turns.map((turn) => turn.id), ["pi:e0", "pi:e2", "t9"]);

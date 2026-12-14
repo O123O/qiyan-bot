@@ -271,10 +271,18 @@ export function turnsOf(entries: readonly PiEntry[], options: TurnsOptions = {})
   // without a run -- is not a turn. Read as one, it would be an empty interrupted turn under the
   // caller's id, and recovery of an uncertain send would find it and conclude the send had landed.
   // A self turn has no prompt of the owner's; it is a turn once anything of its run is written.
-  return turns
-    .filter((turn) => !turn.marked || turn.id === options.runningTurnId
-      || (turn.self ? turn.entries.some(isMessage) : turn.entries.some(isUserMessage)))
-    .map((turn) => buildTurn(turn, turn.id === options.runningTurnId));
+  // A compaction written while such a marker was current still happened: it goes to the turn kept
+  // before it, where compact_session looks for it.
+  const kept: RawTurn[] = [];
+  for (const turn of turns) {
+    if (!turn.marked || turn.id === options.runningTurnId
+      || (turn.self ? turn.entries.some(isMessage) : turn.entries.some(isUserMessage))) {
+      kept.push(turn);
+      continue;
+    }
+    kept.at(-1)?.entries.push(...turn.entries.filter((entry) => entry.type === "compaction"));
+  }
+  return kept.map((turn) => buildTurn(turn, turn.id === options.runningTurnId));
 }
 
 interface RawTurn {
