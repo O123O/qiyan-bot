@@ -84,7 +84,9 @@ class AcceptanceAdapter implements ChatAdapter {
 }
 
 test("the exact production MCP map succeeds for every local and remote manager action", { skip: !enabled, timeout: 3_600_000 }, async (t) => {
-  assertExclusiveAcceptanceEnvironment();
+  // A Pi-only run declares nothing but its own Pi endpoint in a temporary home, so it shares no
+  // state with a live QiYan (whose Codex/Claude namespaces need the exclusive environment).
+  if (process.env.QIYAN_ACCEPTANCE_ONLY_PI !== "1") assertExclusiveAcceptanceEnvironment();
   const userHome = process.env.HOME;
   if (!userHome) throw new Error("HOME is required for acceptance testing");
   const root = await mkdtemp(join(tmpdir(), "qiyan-production-actions-"));
@@ -106,7 +108,9 @@ test("the exact production MCP map succeeds for every local and remote manager a
   const localPiProjectsRoot = join(root, "local-pi-projects");
   await writeFile(join(qiyanHome, "endpoints.json"), `${JSON.stringify({
     version: 1,
-    endpoints: {
+    endpoints: onlyPi ? {
+      "pi-local": { provider: "pi", transport: "local", projects_root: localPiProjectsRoot },
+    } : {
       local: { provider: "codex", transport: "local", projects_root: localCodexProjectsRoot },
       // The local Claude endpoint is now an endpoints.json entry (was config.claudeCode / env).
       "claude-local": { provider: "claude", transport: "local", projects_root: localClaudeProjectsRoot },
@@ -140,7 +144,7 @@ test("the exact production MCP map succeeds for every local and remote manager a
   };
   const adapter = new AcceptanceAdapter();
   let tools: Readonly<Record<AssistantToolName, ToolHandler>> | undefined;
-  let toolActivity: { registerTool(attemptId: string): number; finishTool(attemptId: string): void } | undefined;
+  let toolActivity: { registerTool(attemptId: string): number; finishTool(attemptId: string): void; activateAttempt(attemptId: string): void } | undefined;
   let acceptanceStage = "startup";
   const operationalFailures: Array<{ code: string; component?: string; stage: string }> = [];
   const createdProjects: Array<{ endpoint: string; nickname: string; path: string }> = [];
@@ -253,10 +257,12 @@ test("the exact production MCP map succeeds for every local and remote manager a
       .run(attemptId, contextId, `acceptance-client:${sequence}`, turnId, now, now);
     db.prepare("UPDATE source_contexts SET state = 'active' WHERE id = ?").run(contextId);
     active = { contextId, attemptId, turnId };
+    toolActivity!.activateAttempt(attemptId);
     return {
       async call(name: AssistantToolName, args: Record<string, unknown>, endpoint?: string): Promise<any> {
         acceptanceStage = `${name}:${endpoint ?? "chat"}`;
         active = { contextId, attemptId, turnId };
+        toolActivity!.activateAttempt(attemptId);
         let response;
         try {
           response = await client.callTool({ name, arguments: args }, undefined, { timeout: operationTimeoutMs });
@@ -715,6 +721,11 @@ test("the exact production MCP map succeeds for every local and remote manager a
     assert.equal(session.project_dir, join(localPiProjectsRoot, nickname));
     createdProjects.push({ endpoint, nickname, path: session.project_dir });
     await writeFile(join(session.project_dir, "acceptance-worker.txt"), "worker attachment acceptance\n");
+    // Pi keeps the last 20k tokens of a session out of a compaction, so this short session would
+    // have nothing to compact. A project setting keeps less, for the real compaction asserted below;
+    // the endpoint restart for the schedule loads it into the worker's pi.
+    await mkdir(join(session.project_dir, ".pi"), { recursive: true });
+    await writeFile(join(session.project_dir, ".pi", "settings.json"), `${JSON.stringify({ compaction: { keepRecentTokens: 200 } })}\n`);
     const managed = await call("list_managed_sessions", {}, endpoint);
     assert.equal(managed.sessions[nickname]?.provider, "pi");
 
@@ -873,7 +884,11 @@ test("the exact production MCP map succeeds for every local and remote manager a
     assert.ok(due.getTime() - Date.now() > 10_000, "the restart took until the schedule was due");
     await waitForValue(fired, 7 * 60_000, "the schedule fired, after the restart, in a turn of its own");
     await waitUntilIdle(60_000, "the schedule's turn did not end");
-    await call("compact_session", { nickname }, endpoint);
+    const compactions = async () => (await sessionEntries()).filter((entry) => entry.type === "compaction").length;
+    const compactionsBefore = await compactions();
+    const compacted = await call("compact_session", { nickname }, endpoint);
+    assert.ok(compacted.compactionItemId, "compact_session named no compaction");
+    assert.equal(await compactions(), compactionsBefore + 1, "compact_session wrote no compaction to the Pi session");
 
     await call("disconnect_endpoint", { endpoint }, endpoint);
     await call("restart_endpoint", { endpoint }, endpoint);
