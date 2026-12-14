@@ -27,11 +27,13 @@ async function harness() {
   const cwd = join(root, "proj");
   await mkdir(cwd);
   const notifications: Array<[string, any]> = [];
+  const notices: string[] = [];
   const stderr: string[] = [];
   const runtime = new PiRuntime({
     id: "pi", command: "pi", extensionPath: extension, agentDir: join(root, "agent"),
     env: { ...process.env } as Record<string, string>,
     onStderr: (line) => stderr.push(line),
+    onWorkerNotice: (_threadId, text) => notices.push(text),
     requestTimeoutMs: 60_000,
   });
   runtime.onNotification((method, params) => notifications.push([method, params]));
@@ -44,7 +46,8 @@ async function harness() {
     }
   };
   const close = async () => { await runtime.closeConnection(); await rm(root, { recursive: true, force: true }); };
-  return { runtime, cwd, notifications, waitFor, close };
+  const completed = () => notifications.filter(([method]) => method === "turn/completed").map(([, params]) => params.turn);
+  return { runtime, cwd, notifications, notices, completed, waitFor, close };
 }
 
 test("a real pi starts on QiYan's session id, loads the extension and reports its settings and models", { skip: noPi, timeout: 120_000 }, async () => {
@@ -85,22 +88,8 @@ test("a real turn streams, settles, and reads back from the session file as the 
   } finally { await close(); }
 });
 
-test("a real goal runs until the model marks it complete through the extension's tool", { skip: notLive, timeout: 300_000 }, async () => {
-  const { runtime, cwd, notifications, waitFor, close } = await harness();
-  try {
-    const { thread } = await runtime.request<any>("thread/start", { cwd });
-    await runtime.request("thread/goal/set", { threadId: thread.id, objective: "Say the word DONE, then mark this goal complete." });
-    const complete = () => notifications.some(([method, params]) => method === "thread/goal/updated" && params.goal.status === "complete");
-    await waitFor(complete, 240_000, "the goal to complete");
-    const goal = await runtime.request<any>("thread/goal/get", { threadId: thread.id });
-    assert.equal(goal.goal.status, "complete", "the stored goal agrees");
-  } finally { await close(); }
-});
-
-// The loop itself: a lap that ends on an ordinary reply must be continued. A goal finished in its
-// first lap would pass the test above without the extension ever continuing anything.
-test("a real goal is continued past a lap that ends on an ordinary reply", { skip: notLive, timeout: 300_000 }, async () => {
-  const { runtime, cwd, notifications, waitFor, close } = await harness();
+test("a real goal, mypi's, runs lap by lap as turns of their own until the model marks it complete", { skip: notLive, timeout: 300_000 }, async () => {
+  const { runtime, cwd, notifications, completed, waitFor, close } = await harness();
   try {
     const { thread } = await runtime.request<any>("thread/start", { cwd });
     await runtime.request("thread/goal/set", {
@@ -110,8 +99,50 @@ test("a real goal is continued past a lap that ends on an ordinary reply", { ski
     });
     const complete = () => notifications.some(([method, params]) => method === "thread/goal/updated" && params.goal.status === "complete");
     await waitFor(complete, 240_000, "the goal to complete");
+    await waitFor(() => completed().length >= 2 && !notifications.slice(-1).some(([method]) => method === "turn/started"), 60_000, "the last lap to settle");
     const goal = await runtime.request<any>("thread/goal/get", { threadId: thread.id });
-    assert.equal(goal.goal.status, "complete");
-    assert.ok(goal.goal.continuationCount >= 1, "the extension continued at least once");
+    assert.equal(goal.goal.status, "complete", "the stored goal agrees");
+    assert.ok(goal.goal.continuationCount >= 1, "mypi continued at least once");
+    const turns = completed();
+    assert.ok(turns.length >= 2, "each lap is a turn of its own");
+    assert.equal(new Set(turns.map((turn: any) => turn.id)).size, turns.length);
+    assert.ok(turns.every((turn: any) => turn.status === "completed"));
+    const page = await runtime.request<any>("thread/turns/list", { threadId: thread.id, limit: 20, sortDirection: "asc" });
+    assert.deepEqual(turns.map((turn: any) => turn.id).filter((id: string) => !page.data.some((stored: any) => stored.id === id)), [],
+      "every lap is in the file under the id it was delivered with");
+  } finally { await close(); }
+});
+
+test("a real schedule the model creates fires in its own turn, and the owner is told it was made", { skip: notLive, timeout: 300_000 }, async () => {
+  const { runtime, cwd, notices, completed, waitFor, close } = await harness();
+  try {
+    const { thread } = await runtime.request<any>("thread/start", { cwd });
+    await runtime.request("turn/start", {
+      threadId: thread.id, clientUserMessageId: "contract-s",
+      input: 'Call schedule_create with cron "* * * * *", recurring false, and prompt "Reply with exactly the word SCHEDULED-PING." Then reply OK.',
+    });
+    await waitFor(() => completed().some((turn: any) => turn.id === "contract-s"), 120_000, "the scheduling turn");
+    assert.ok(notices.some((text) => /SCHEDULED-PING/u.test(text)), `the owner is shown the schedule: ${JSON.stringify(notices)}`);
+    const fired = () => completed().find((turn: any) => turn.id !== "contract-s"
+      && turn.items?.some((item: any) => /SCHEDULED-PING/u.test(item.text)));
+    await waitFor(() => fired() !== undefined, 150_000, "the schedule's own turn");
+    const page = await runtime.request<any>("thread/turns/list", { threadId: thread.id, limit: 20, sortDirection: "asc" });
+    const stored = page.data.find((turn: any) => turn.id === fired().id);
+    assert.ok(stored, "the schedule's turn is in the file under the same id");
+    assert.match(stored.items.find((item: any) => item.type === "userMessage")?.text ?? "", /Scheduled prompt/u, "its request is the delivered prompt");
+  } finally { await close(); }
+});
+
+test("a real background command's end starts a turn of its own", { skip: notLive, timeout: 300_000 }, async () => {
+  const { runtime, cwd, completed, waitFor, close } = await harness();
+  try {
+    const { thread } = await runtime.request<any>("thread/start", { cwd });
+    await runtime.request("turn/start", {
+      threadId: thread.id, clientUserMessageId: "contract-b",
+      input: "Run the command `sleep 8; echo BG-DONE` with bash in the background (run_in_background true), then reply STARTED and stop. When it finishes, reply with what it printed.",
+    });
+    await waitFor(() => completed().some((turn: any) => turn.id !== "contract-b"), 180_000, "the turn the command's end started");
+    const after = completed().find((turn: any) => turn.id !== "contract-b");
+    assert.ok(after.items.some((item: any) => /BG-DONE/u.test(item.text)), JSON.stringify(after.items));
   } finally { await close(); }
 });
