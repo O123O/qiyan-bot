@@ -6,8 +6,8 @@ import { AppError } from "../core/errors.ts";
 import type { PermissionBlockedEvent } from "../app-server/managed-endpoint.ts";
 import { PiProcess, type PiEvent, type PiProcessOptions } from "../pi/rpc-process.ts";
 import {
-  agentItemId, compactionItemId, findSessionFile, GOAL_ENTRY, goalOf, listSessions, messageText, parseGoal,
-  readSessionEntries, saysSomething, sessionDir, terminalOf, traceOf, turnsOf,
+  agentItemId, compactionItemId, findSessionFile, GOAL_ENTRY, goalOf, hasLiveSchedule, listSessions, messageText, parseGoal,
+  readSessionEntries, saysSomething, sessionDir, terminalOf, TURN_MARKER, traceOf, turnsOf,
   type PiEntry, type PiGoal, type PiHistoryTurn, type PiMessage, type PiSessionSummary,
 } from "../pi/session-file.ts";
 import { carriesFinalAnswer, failureItemId, failureText, type TurnTerminal } from "./turn-terminal.ts";
@@ -25,6 +25,10 @@ import type { EndpointLossKind, ManagedAppServerEndpoint } from "./types.ts";
 //     extension (`/qiyan-turn`) before the prompt, so the stored turn carries the id its live twin used.
 //   - **History, goals and the session list are read from Pi's file**, never from a process: an idle
 //     worker whose `pi` was reaped, or one QiYan has just restarted beside, still answers.
+//
+// Workers run mypi, the owner's Pi harness (design §0): its goals, schedules and background work start
+// runs by themselves. Each such run is reported as a turn of its own (§4.1), and a worker's `pi` keeps
+// running while mypi says it has schedules or background work (§5).
 
 export interface PiProcessLike {
   start(): Promise<void>;
@@ -54,10 +58,15 @@ export interface PiRuntimeOptions {
   // A worker's `pi` died while it was running a turn. Wired to the same runtime-recovery message an
   // endpoint loss sends: a per-worker crash is not an endpoint loss, so nothing else would notice.
   readonly onThreadRuntimeLost?: (threadId: string) => void;
+  // A notice mypi raised for the user (a schedule the model created, one that was missed or expired),
+  // to be delivered to the owner. Not called for the answers to QiYan's own `/goal` commands.
+  readonly onWorkerNotice?: (threadId: string, text: string, level: string) => void;
   readonly now?: () => number;
   readonly idleReapMs?: number;
   readonly catalogTtlMs?: number;
   readonly requestTimeoutMs?: number;
+  // How long a start refused because mypi began a run first waits for that run to show itself.
+  readonly busyWaitMs?: number;
 }
 
 type Item = { type: string; id: string; text: string; phase: string; content?: unknown; clientId?: string; atMs?: number };
@@ -110,6 +119,18 @@ interface ThreadState {
   goalKey?: string | null | undefined;
   // When this thread's `pi` last died mid-turn: recovery is asked for at most 3 times in 30 minutes.
   losses: number[];
+  // The id mypi's extension marked the next run with, before that run's `agent_start` (§4.1).
+  pendingSelf?: string | undefined;
+  // The running turn is one mypi started by itself: every user message in it is a steer.
+  selfTurn: boolean;
+  // The running turn's `agent_start` has been seen: a compaction before it belongs to the last turn.
+  agentStarted: boolean;
+  // mypi's status lines (`schedule`, `tasks`), as last set: non-empty ones keep the process running.
+  statuses: Map<string, string>;
+  // QiYan `/goal` commands in flight: what mypi notifies meanwhile is their answer, not news.
+  goalCommands: number;
+  // Whether this process has mypi (its `/goal` command), learned when it starts.
+  mypi?: boolean | undefined;
 }
 
 const IDLE_REAP_MS = 15 * 60_000;
@@ -122,6 +143,8 @@ const LOSS_WINDOW_MS = 30 * 60_000;
 const PROMPT_TIMEOUT_MS = 10 * 60_000;
 const COMPACT_TIMEOUT_MS = 30 * 60_000;
 const MAX_LOSSES = 3;
+const BUSY_WAIT_MS = 120_000;
+const BUSY_POLL_MS = 250;
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
 
 export class PiRuntime implements ManagedAppServerEndpoint {
@@ -133,6 +156,8 @@ export class PiRuntime implements ManagedAppServerEndpoint {
   private readonly threads = new Map<string, ThreadState>();
   private catalog: { at: number; models: Array<Record<string, unknown>> } | undefined;
   private catalogLoading: Promise<Array<Record<string, unknown>>> | undefined;
+  // Workers being started again after a restart, one at a time.
+  private warming: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: PiRuntimeOptions) {
     this.id = options.id;
@@ -249,6 +274,9 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     if (settings.thinkingLevel) state.thinkingLevel = settings.thinkingLevel;
     // A goal set before QiYan last stopped reaches the panel now, not at the end of the next turn.
     this.noteGoal(threadId, state, goalOf(entries));
+    // Schedules only fire in a live process: one that has any is started again, in the background and
+    // one at a time, so restoring many workers is not slowed (design §5).
+    if (hasLiveSchedule(entries, threadId, this.now())) this.warm(threadId, state);
     return this.threadView(threadId);
   }
 
@@ -289,11 +317,30 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     // A retry of a send whose message is already running as this turn -- a steer that was rescued
     // into a turn of its own under its id -- is that turn, not a second one.
     if (state.running === turnId) return { turn: { id: turnId, status: "inProgress" } };
-    if (state.running) throw new AppError("SESSION_BUSY", `${threadId} already has a turn in flight`);
-    await this.startRun(threadId, state, turnId, input, {
+    if (state.running) throw busy(threadId, state.running);
+    const settings = {
       ...(typeof params.model === "string" ? { model: params.model } : {}),
       ...(typeof params.effort === "string" ? { effort: params.effort } : {}),
-    });
+    };
+    try {
+      await this.startRun(threadId, state, turnId, input, settings);
+    } catch (error) {
+      if (!(error instanceof RunRefused)) throw error;
+      // mypi started a run (or Pi a compaction) between QiYan's check and its prompt. Pi did nothing
+      // with the prompt. The run that won is named to the caller, who steers into it; a compaction
+      // that ends with no run lets this start go ahead after all, once.
+      const running = await this.waitForRun(threadId, state);
+      if (running !== undefined) throw busy(threadId, running);
+      try {
+        await this.startRun(threadId, state, turnId, input, settings);
+      } catch (again) {
+        if (again instanceof RunRefused) {
+          if (state.running) throw busy(threadId, state.running);
+          throw new AppError("SESSION_BUSY", `${threadId} is busy (pi refused the message twice); send it again in a moment`);
+        }
+        throw again;
+      }
+    }
     return { turn: { id: turnId, status: "inProgress" } };
   }
 
@@ -306,6 +353,8 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     settings: { model?: string; effort?: string },
   ): Promise<void> {
     state.running = turnId;
+    state.selfTurn = false;
+    state.agentStarted = false;
     state.buffered = [];
     this.resetTurn(state);
     let started!: () => void;
@@ -330,9 +379,19 @@ export class PiRuntime implements ManagedAppServerEndpoint {
         }
       });
     } catch (error) {
+      const refused = isRunRefusal(error);
       if (state.running === turnId) {
         state.running = undefined;
+        state.agentStarted = false;
+        const buffered = state.buffered ?? [];
         state.buffered = undefined;
+        // A run mypi started meanwhile is in these events (its marker, its start): reported, not lost.
+        if (refused) for (const event of buffered) this.project(threadId, state, event);
+      }
+      if (refused) {
+        // The prompt never became a run, so its id must not wait for the next one.
+        await state.process?.request({ type: "prompt", message: "/qiyan-turn" }).catch(() => undefined);
+        throw new RunRefused(error);
       }
       // Unanswered, Pi may be running the turn QiYan has just released -- untracked, under an id the
       // live view would invent. Its process is stopped instead; the file says how far it got.
@@ -356,6 +415,9 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     const state = this.requireThread(threadId);
     const input = await inputToSend(params.input);
     if (input.text.length === 0) throw new AppError("CONFIGURATION_ERROR", "turn/steer requires input text");
+    // A turn claimed but not yet started in Pi has no marker in the file yet; a steer record written
+    // now would precede it and be dropped by the reader's reset at the marker.
+    while (state.running && state.runStart) await state.runStart;
     const running = state.running;
     if (!running) throw new AppError("SESSION_IDLE", `${threadId} has no turn to steer`);
     const expected = typeof params.expectedTurnId === "string" ? params.expectedTurnId : undefined;
@@ -409,17 +471,23 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     await pi.request({ type: "prompt", message: `/qiyan-steer cancel ${clientId}` }).catch(() => undefined);
   }
 
-  // The owner's interrupt: an active goal is paused FIRST (the owner said stop), then the run is
-  // aborted. The extension does not read an abort as a pause, because Pi aborts on its own shutdown.
+  // The owner's interrupt: the run is aborted, then an active goal paused (the owner said stop). mypi
+  // does not read an RPC abort as a pause, because Pi aborts on its own shutdown. Abort first: paused
+  // mid-run, mypi tells the model with a steer, which Pi would deliver in a new run after the abort.
   private async turnInterrupt(params: Record<string, unknown>): Promise<Record<string, never>> {
     const threadId = requireString(params.threadId, "threadId");
     const turnId = requireString(params.turnId, "turnId");
     const state = this.requireThread(threadId);
     if (state.running !== turnId) throw new AppError("SESSION_IDLE", `turn ${turnId} is not the running turn on ${threadId}`);
-    await this.withProcess(threadId, state, async (pi) => {
-      await pi.request({ type: "prompt", message: "/qiyan-goal interrupt" });
-      await pi.request({ type: "abort" });
-    });
+    await this.withProcess(threadId, state, async (pi) => { await pi.request({ type: "abort" }); });
+    const goal = await this.readGoal(threadId).catch(() => null);
+    if (goal?.status === "active" && state.mypi) {
+      // The run is stopped either way; a goal that would not pause is the owner's to know about.
+      await this.goalCommand(threadId, state, "pause interrupted by the owner").catch((error: unknown) => {
+        this.options.onWorkerNotice?.(threadId,
+          `the turn was interrupted, but its goal could not be paused (${error instanceof Error ? error.message : String(error)}); it may continue`, "warning");
+      });
+    }
     return {};
   }
 
@@ -543,7 +611,9 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       ...(typeof params.effort === "string" ? { effort: params.effort } : {}),
     };
     if (objective.length > 0) {
-      await this.goalCommand(threadId, state, `set ${objective}`);
+      // mypi reads `/goal set up …` as the objective "set up …", so an objective that itself starts
+      // with "up" goes without the verb (a first word that is no verb is an objective too).
+      await this.goalCommand(threadId, state, /^up(\s|$)/u.test(objective) ? objective : `set ${objective}`);
       if (!state.running) await this.startGoalRun(threadId, state, `Work toward your goal:\n\n${objective}`, settings);
       return { goal: wireGoal(await this.readGoal(threadId)) };
     }
@@ -559,7 +629,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     if (before.status === "complete") {
       throw new AppError("CONFIGURATION_ERROR", "this pi worker's goal is complete; set a new goal instead of resuming it");
     }
-    if (before.status === "paused") await this.goalCommand(threadId, state, "resume");
+    if (before.status === "paused" || before.status === "blocked") await this.goalCommand(threadId, state, "resume");
     // Active and idle is the state a crash or restart leaves: the goal needs a turn to run in.
     if (!state.running) await this.startGoalRun(threadId, state, `Continue working toward your goal:\n\n${before.objective}`, settings);
     return { goal: wireGoal(await this.readGoal(threadId)) };
@@ -572,6 +642,8 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     try {
       await this.startRun(threadId, state, randomUUID(), { text, images: [] }, settings);
     } catch (error) {
+      // A run mypi started took the worker first; mypi carries the active goal on at that run's end.
+      if (error instanceof RunRefused) return;
       const reason = (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").slice(0, 200);
       await this.goalCommand(threadId, state, `pause the goal's run could not start: ${reason}`).catch(() => undefined);
       throw error;
@@ -585,13 +657,18 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     return { goal: null };
   }
 
-  // The command's own `entry_appended` arrives before its response, so the live goal is current by
-  // the time this returns.
+  // mypi's `/goal`. The command's own `entry_appended` arrives before its response, so the live goal
+  // is current by the time this returns. Without mypi, `/goal …` is no command and Pi would hand it to
+  // the model as a prompt, so it is refused before it is sent.
   private async goalCommand(threadId: string, state: ThreadState, command: string): Promise<void> {
     await this.withProcess(threadId, state, async (pi) => {
-      const answer = await pi.request<{ disposition?: string }>({ type: "prompt", message: `/qiyan-goal ${command}` });
-      if (answer?.disposition !== "handled") {
-        throw new AppError("OPERATION_FAILED", "pi did not run QiYan's goal command; is the QiYan extension loaded?");
+      if (!state.mypi) throw new AppError("UNSUPPORTED_CAPABILITY", "this pi worker does not have mypi installed (its /goal command is missing)");
+      state.goalCommands += 1;
+      try {
+        const answer = await pi.request<{ disposition?: string }>({ type: "prompt", message: `/goal ${command}` });
+        if (answer?.disposition !== "handled") throw new AppError("OPERATION_FAILED", "pi did not run mypi's /goal command");
+      } finally {
+        state.goalCommands -= 1;
       }
     });
   }
@@ -638,6 +715,31 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     }
   }
 
+  private warm(threadId: string, state: ThreadState): void {
+    this.warming = this.warming.then(async () => {
+      if (this.threads.get(threadId) !== state || this.endpointState !== "ready") return;
+      await this.ensureProcess(threadId, state);
+      this.scheduleReap(threadId, state);
+    }).catch(() => undefined);
+  }
+
+  // After a refused start: the run that took the worker, once it shows itself, or undefined when the
+  // worker went idle without one (a compaction that ended). Bounded: a worker that stays busy with no
+  // run to name is reported busy without one.
+  private async waitForRun(threadId: string, state: ThreadState): Promise<string | undefined> {
+    const deadline = this.now() + (this.options.busyWaitMs ?? BUSY_WAIT_MS);
+    for (;;) {
+      if (state.running) return state.running;
+      const pi = state.process;
+      if (!pi?.running) return undefined;
+      const current = await pi.request<{ isStreaming?: boolean; isCompacting?: boolean }>({ type: "get_state" }).catch(() => undefined);
+      if (state.running) return state.running;
+      if (current && current.isStreaming !== true && current.isCompacting !== true) return undefined;
+      if (this.now() >= deadline) throw busy(threadId, undefined);
+      await new Promise((resolve) => setTimeout(resolve, BUSY_POLL_MS));
+    }
+  }
+
   private async ensureProcess(threadId: string, state: ThreadState): Promise<PiProcessLike> {
     if (state.process?.running) return state.process;
     state.starting ??= this.startProcess(threadId, state).finally(() => { state.starting = undefined; });
@@ -658,6 +760,9 @@ export class PiRuntime implements ManagedAppServerEndpoint {
         // and those records (its settle, its last message) are how a finished turn reads as finished.
         if (this.threads.get(threadId) !== state || (state.process !== pi && state.runProcess !== pi)) return;
         if (event.type === "agent_start" && !state.running) state.runProcess = pi;
+        // Status lines and notices belong to no turn: handled as they come, never held with a claim's
+        // buffer (which a failed start discards).
+        if (event.type === "extension_ui_request") { this.project(threadId, state, event); return; }
         if (state.buffered) state.buffered.push(event); else this.project(threadId, state, event);
       },
       (reason) => this.processLost(threadId, state, pi, reason),
@@ -668,9 +773,13 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     const wanted = { model: state.model, thinkingLevel: state.thinkingLevel };
     await pi.start();
     state.process = pi;
+    // mypi sets its status lines again as the session starts.
+    state.statuses.clear();
     try {
       // Several steers sent during one tool call arrive together rather than one per step.
       await pi.request({ type: "set_steering_mode", mode: "all" });
+      const commands = await pi.request<{ commands?: Array<{ name?: unknown; source?: unknown }> }>({ type: "get_commands" });
+      state.mypi = (commands?.commands ?? []).some((command) => command?.name === "goal" && command.source === "extension");
       const current = await pi.request<{ model?: PiModel; thinkingLevel?: string }>({ type: "get_state" });
       if (current?.model) state.model = { provider: current.model.provider, id: current.model.id, contextWindow: current.model.contextWindow };
       if (typeof current?.thinkingLevel === "string") state.thinkingLevel = current.thinkingLevel;
@@ -696,7 +805,9 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       command: this.options.command,
       args: [...(this.options.commandArgs ?? []), "--mode", "rpc", ...args],
       cwd,
-      env: this.options.env,
+      // mypi fires schedules in RPC only when the host takes them on, and gives a host each goal lap
+      // as a run of its own (design §0).
+      env: { ...this.options.env, MYPI_SCHEDULES: "1", MYPI_GOAL_LAP_RUNS: "1" },
       onEvent,
       onExit,
       ...(this.options.onStderr ? { onStderr: this.options.onStderr } : {}),
@@ -722,12 +833,14 @@ export class PiRuntime implements ManagedAppServerEndpoint {
 
   // An idle worker's process is closed after a while; the thread stays loaded, and its next use
   // starts a new one on the same session. Memory goes to workers that are working.
+  // Not while mypi says it has schedules or background work: a schedule only fires in a live process,
+  // and background work dies with it.
   private scheduleReap(threadId: string, state: ThreadState): void {
-    if (state.busy > 0 || state.running || !state.process || this.threads.get(threadId) !== state) return;
+    if (state.busy > 0 || state.running || !state.process || this.threads.get(threadId) !== state || keptAlive(state)) return;
     if (state.reapTimer) clearTimeout(state.reapTimer);
     state.reapTimer = setTimeout(() => {
       state.reapTimer = undefined;
-      if (state.busy > 0 || state.running || this.threads.get(threadId) !== state) return;
+      if (state.busy > 0 || state.running || this.threads.get(threadId) !== state || keptAlive(state)) return;
       const pi = state.process;
       state.process = undefined;
       void pi?.close().catch(() => undefined);
@@ -740,15 +853,28 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     // Judged by the process that ran the turn, not the thread's current one: a request arriving while
     // this one's output drained may already have started its replacement, and the turn must still end.
     const ownedTurn = state.running !== undefined && state.runProcess === pi;
+    // What mypi last said it was keeping: schedules only fire in a live process.
+    const wasKept = state.process === pi && keptAlive(state);
     if (state.process === pi) {
       state.process = undefined;
       // Pi's queue died with it.
       state.steers = [];
       state.steeringQueued = 0;
+      state.statuses.clear();
     } else if (!ownedTurn) {
       return;
     }
     if (this.threads.get(threadId) !== state) return;
+    if (wasKept && !ownedTurn && state.buffered === undefined) {
+      // Idle when it died: started again in the background, within the same bound as a turn's loss.
+      const now = this.now();
+      state.losses = state.losses.filter((at) => now - at < LOSS_WINDOW_MS);
+      if (state.losses.length < MAX_LOSSES) {
+        state.losses.push(now);
+        void this.ensureProcess(threadId, state).then(() => this.scheduleReap(threadId, state), () => undefined);
+      }
+      return;
+    }
     // A turn not yet announced is still in `startRun`, whose own request now fails as uncertain and
     // releases it: announcing its end here, or asking for a resume, would report a turn the caller
     // has not been told started and could run the message twice. (It has no `runProcess` yet.)
@@ -771,14 +897,22 @@ export class PiRuntime implements ManagedAppServerEndpoint {
   private project(threadId: string, state: ThreadState, event: PiEvent): void {
     switch (event.type) {
       case "agent_start": {
-        // A run nobody asked for (a third-party extension). Reported, so it is not invisible; it has
-        // no marker, so its stored view is keyed differently (design §4).
+        // A run mypi started by itself (a schedule, a task's end, a goal lap): a turn of its own, under
+        // the id its marker carries, so the file agrees (design §4.1). One with no marker still gets an
+        // id, so it is not invisible.
         if (!state.running) {
-          const turnId = randomUUID();
+          const turnId = state.pendingSelf ?? randomUUID();
+          state.pendingSelf = undefined;
           state.running = turnId;
+          state.selfTurn = true;
+          // Set here too: a self run replayed from a refused claim's buffer was not seen live.
+          state.runProcess ??= state.process;
           this.resetTurn(state);
           this.emit("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
+          this.emit("thread/status/changed", { threadId, status: { type: "active", activeFlags: [] } });
         }
+        state.agentStarted = true;
+        if (state.reapTimer) { clearTimeout(state.reapTimer); state.reapTimer = undefined; }
         return;
       }
       case "message_update": {
@@ -810,9 +944,10 @@ export class PiRuntime implements ManagedAppServerEndpoint {
         const turnId = state.running;
         if (!message || !turnId) return;
         if (message.role === "user") {
-          // The first user message of a turn is its prompt; each later one is a steer landing.
+          // The first user message of QiYan's turn is its prompt; each later one is a steer landing. A
+          // run mypi started has no prompt of the owner's: each one is a steer.
           state.userMessages += 1;
-          if (state.userMessages > 1) state.steers.shift();
+          if (state.selfTurn || state.userMessages > 1) state.steers.shift();
           return;
         }
         if (message.role !== "assistant") return;
@@ -841,7 +976,9 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       case "compaction_end": {
         // A compaction that failed or was aborted writes no entry, so it is not an item either.
         if (!event.result) return;
-        const turnId = state.running ?? state.lastTurnId;
+        // Pi may compact as a run is being prepared, before its marker is written: the file then has the
+        // compaction in the turn before, and so does this view.
+        const turnId = (state.agentStarted ? state.running : undefined) ?? state.lastTurnId;
         if (!turnId) return;
         const ordinal = state.compactions.get(turnId) ?? 0;
         state.compactions.set(turnId, ordinal + 1);
@@ -857,11 +994,28 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       }
       case "entry_appended": {
         const entry = event.entry as PiEntry | undefined;
+        if (entry?.type === "custom" && entry.customType === TURN_MARKER && !state.running) {
+          const data = entry.data as { turnId?: unknown; self?: unknown } | undefined;
+          if (data?.self === true && typeof data.turnId === "string") state.pendingSelf = data.turnId;
+          return;
+        }
         if (entry?.type === "custom" && entry.customType === GOAL_ENTRY) {
           const goal = parseGoal(entry.data);
           state.goalVersion += 1;
           state.liveGoal = goal;
           this.noteGoal(threadId, state, goal);
+        }
+        return;
+      }
+      case "extension_ui_request": {
+        const method = event.method;
+        if (method === "setStatus" && typeof event.statusKey === "string") {
+          const text = typeof event.statusText === "string" ? event.statusText : "";
+          if (text.length > 0) state.statuses.set(event.statusKey, text); else state.statuses.delete(event.statusKey);
+          if (!keptAlive(state)) this.scheduleReap(threadId, state);
+          else if (state.reapTimer) { clearTimeout(state.reapTimer); state.reapTimer = undefined; }
+        } else if (method === "notify" && typeof event.message === "string" && state.goalCommands === 0) {
+          this.options.onWorkerNotice?.(threadId, event.message, typeof event.notifyType === "string" ? event.notifyType : "info");
         }
         return;
       }
@@ -905,6 +1059,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       state.placed.set(clientId, turnId);
       if (state.placed.size > 64) state.placed.delete(state.placed.keys().next().value!);
     };
+    let unplaced = new Set<{ text: string; clientId: string }>();
     try {
       const cleared = await pi.request<{ steering?: string[] }>({ type: "clear_queue" });
       state.steeringQueued = 0;
@@ -926,22 +1081,40 @@ export class PiRuntime implements ManagedAppServerEndpoint {
         if (paired) removeSteer(state, paired);
         return { text, clientId: paired?.clientId ?? randomUUID() };
       });
+      unplaced = new Set(stranded);
       // Entries not matched stay: a steer still in flight is not in Pi's queue yet, and its own call
       // brings it here when it finds the run gone.
       for (const steer of stranded) {
         // A turn claimed but not yet announced has no marker in the file yet; a steer record written
         // now would precede it and be dropped by the reader's reset at the marker.
         while (state.running && state.runStart) await state.runStart;
-        if (!state.running) {
-          await this.startRun(threadId, state, steer.clientId, { text: steer.text, images: [] }, {});
+        // A run mypi started takes the worker first: the steer goes into it instead. A compaction
+        // that ends with no run lets the start go ahead after all, once.
+        let started = false;
+        for (let attempt = 0; attempt < 2 && !started && !state.running; attempt += 1) {
+          try {
+            await this.startRun(threadId, state, steer.clientId, { text: steer.text, images: [] }, {});
+            started = true;
+          } catch (error) {
+            if (!(error instanceof RunRefused)) throw error;
+            await this.waitForRun(threadId, state);
+          }
+        }
+        if (started) {
           place(steer.clientId, steer.clientId);
         } else {
           const answer = await this.turnSteer({ threadId, input: steer.text, clientUserMessageId: steer.clientId }, true);
           place(steer.clientId, String(answer.turnId));
         }
+        unplaced.delete(steer);
       }
     } catch (error) {
-      this.options.onStderr?.(`qiyan: could not run steers left queued on ${threadId}: ${error instanceof Error ? error.message : String(error)}`);
+      const reason = error instanceof Error ? error.message : String(error);
+      this.options.onStderr?.(`qiyan: could not run steers left queued on ${threadId}: ${reason}`);
+      // Already reported as accepted, and taken out of Pi's queue: lost unless the owner knows.
+      for (const steer of unplaced) {
+        this.options.onWorkerNotice?.(threadId, `a message sent while the turn was ending was not delivered (${reason}); send it again: ${steer.text.slice(0, 200)}`, "error");
+      }
     }
   }
 
@@ -957,6 +1130,8 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     state.running = undefined;
     state.runProcess = undefined;
     state.buffered = undefined;
+    state.selfTurn = false;
+    state.agentStarted = false;
     state.lastTurnId = turnId;
     const items = state.items.filter((item) => item.text.length > 0);
     const phased = carriesFinalAnswer(terminal)
@@ -1038,6 +1213,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     return {
       cwd, busy: 0, items: [], ordinal: 0, userMessages: 0, compactions: new Map(), steers: [], steeringQueued: 0,
       thinking: "", statusAt: Number.NEGATIVE_INFINITY, losses: [], goalVersion: 0, placed: new Map(),
+      selfTurn: false, agentStarted: false, statuses: new Map(), goalCommands: 0,
       usage: { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0 },
       ...(threadSource === undefined ? {} : { threadSource }),
     };
@@ -1169,4 +1345,28 @@ function requireString(value: unknown, field: string): string {
 function removeSteer(state: { steers: Array<{ text: string; clientId: string }> }, steer: { text: string; clientId: string }): void {
   const index = state.steers.indexOf(steer);
   if (index >= 0) state.steers.splice(index, 1);
+}
+
+// Pi refused QiYan's prompt because a run or a compaction was already under way: definite, Pi did
+// nothing with it.
+function isRunRefusal(error: unknown): boolean {
+  return error instanceof AppError && error.code === "OPERATION_FAILED"
+    && /already processing|compaction is in progress/u.test(error.message);
+}
+
+class RunRefused extends Error {
+  constructor(readonly original: unknown) { super(original instanceof Error ? original.message : String(original)); }
+}
+
+// `runningTurnId` names the run to steer into; `definite` says Pi did nothing with the message, so a
+// caller may send it again (as a steer) without doubling it.
+function busy(threadId: string, runningTurnId: string | undefined): AppError {
+  return new AppError("SESSION_BUSY", `${threadId} already has a turn in flight`, {
+    definite: true, ...(runningTurnId === undefined ? {} : { runningTurnId }),
+  });
+}
+
+// mypi's `schedule` and `tasks` status lines: while either says something, the process must run.
+function keptAlive(state: { statuses: Map<string, string> }): boolean {
+  return (state.statuses.get("schedule") ?? "").length > 0 || (state.statuses.get("tasks") ?? "").length > 0;
 }
