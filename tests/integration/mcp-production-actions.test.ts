@@ -814,11 +814,14 @@ test("the exact production MCP map succeeds for every local and remote manager a
     await call("set_goal", { nickname, objective: "Run the command `sleep 15` with bash, then reply WAITED. Repeat; never mark this goal complete." }, endpoint);
     await call("pause_goal", { nickname }, endpoint);
     assert.equal((await call("get_goal", { nickname }, endpoint)).goal.status, "paused");
+    // The lap running at the pause may still write its own final as it ends; only another turn's
+    // final would be a new lap.
+    const pausedLap = (await call("get_session_status", { nickname }, endpoint)).auto_session_info.active_turn_id as string | null;
     await call("interrupt_session", { nickname }, endpoint).catch(() => undefined);
     await waitUntilIdle(60_000, "the paused goal's turn did not end");
-    const pausedFinals = allFinals().length;
+    const lapsBefore = new Set(allFinals().map((row) => row.turn_id));
     await new Promise((resolve) => setTimeout(resolve, 20_000));
-    assert.equal(allFinals().length, pausedFinals, "a paused goal started another lap");
+    assert.deepEqual(allFinals().filter((row) => row.turn_id !== pausedLap && !lapsBefore.has(row.turn_id)), [], "a paused goal started another lap");
     await call("resume_goal", { nickname }, endpoint);
     assert.equal((await call("get_goal", { nickname }, endpoint)).goal.status, "active");
     await call("cancel_goal", { nickname, interrupt_active_turn: true }, endpoint);
@@ -843,7 +846,8 @@ test("the exact production MCP map succeeds for every local and remote manager a
     const stopped = await call("interrupt_session", { nickname }, endpoint);
     assert.ok(stopped.stoppedBackgroundWork >= 1, `the interrupt stopped no background work: ${JSON.stringify(stopped)}`);
     await waitUntilIdle(30_000, "the worker did not read idle after its background work stopped");
-    assert.ok((await sessionEntries()).some((entry) => entry.type === "custom" && entry.customType === "mypi-shell" && entry.data?.status === "stopped"),
+    assert.ok((await sessionEntries()).some((entry) => entry.type === "custom" && entry.customType === "mypi-shell" && entry.data?.status === "stopped"
+      && String(entry.data?.command ?? "").includes("sleep 300")),
       "the session file does not show the command stopped");
     await new Promise((resolve) => setTimeout(resolve, 10_000));
     assert.equal(allFinals().length, beforeStop, "the stop started a turn");
