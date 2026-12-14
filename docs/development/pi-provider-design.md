@@ -339,6 +339,11 @@ implementation replaces spawn with connect. Out of scope here.
 - **mypi drift.** QiYan reads mypi's entry kinds (`mypi-goal`, `mypi-schedule`), its `/goal`
   grammar, its `schedule`/`tasks` status keys and its two environment switches. The
   contract test runs against the installed mypi and fails loudly when one changes.
+- **Two QiYan instances on one home.** A worker with a live schedule is warmed at restore (§5),
+  so a second bot instance sharing the NFS home would start a second `pi` on the same session:
+  two writers on one file, and every schedule firing twice. Lazy start only made this rarer; the
+  cause is the second instance, which QiYan does not support. A per-session lock is the fix if
+  that ever changes.
 
 ## 13. Review record
 

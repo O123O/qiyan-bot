@@ -4097,6 +4097,23 @@ export async function buildProductionApp(
               mappingId: found.session.mapping_id,
             }, RUNTIME_RESTART_RESUME_MESSAGE);
           },
+          // What mypi tells the user (each schedule the model creates, one missed or expired) is the
+          // owner's to see, as it would be in a terminal. Only a managed worker's, as with its turns.
+          onWorkerNotice: (threadId, text) => {
+            const found = registry.getByIdentity(localPiDef.id, threadId);
+            if (!found || found.session.lifecycle_state !== "managed") return;
+            try {
+              deliveries.prepare({
+                id: `pi-notice:${localPiDef.id}:${threadId}:${Date.now()}:${createHash("sha256").update(text).digest("hex").slice(0, 12)}`,
+                kind: "worker_warning",
+                binding: currentOwnerBinding(),
+                body: `[${found.nickname}] ${text}`,
+                mandatory: true,
+              });
+            } catch {
+              recordBackgroundFailure("pi worker notice");
+            }
+          },
         });
         if (localPiDef) providerRegistry.pin(localPiDef.id, localPiDef.provider);
         // Built once at startup from its definition and never rebuilt (a local endpoint change
