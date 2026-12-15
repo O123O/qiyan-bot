@@ -610,18 +610,12 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   // Put it back, because the turns below run on it.
   await call("set_session_model", { nickname, model: cursorModel });
 
-  // Goals. Cursor has no goal surface, and the distinction this pins is the one that matters:
-  // `known: false` says there is no goal to be had, where a bare null goal would claim this
-  // worker HAS no goal -- which QiYan cannot know, since a Cursor model can carry one its own
-  // tooling set that no client can read.
+  // Goals. Cursor's goal lives in the agent's checkpointed state, which the host decodes, so a
+  // fresh worker's goal is KNOWN to be absent -- not unknowable. Setting one is a `/goal` turn the
+  // model acts on, covered by tests/cursor-host; it is not spent here.
   const goal = await call("get_goal", { nickname }) as { goal?: unknown; known?: boolean };
-  assert.equal(goal.known, false, `cursor must report its goal as unknowable, not as absent: ${JSON.stringify(goal)}`);
-  // And setting one is refused by name rather than accepted and dropped.
-  const setGoal = await call("set_goal", { nickname, objective: "nothing" })
-    .then(() => undefined, (error: unknown) => error);
-  assert.ok(setGoal instanceof Error, "cursor has no goals, so setting one must be refused rather than silently kept");
-  assert.match(String(setGoal.message), /does not implement thread\/goal/u,
-    `set_goal must refuse by naming the capability Cursor lacks: ${setGoal.message}`);
+  assert.equal(goal.known, true, `cursor must read its goal from the agent's state: ${JSON.stringify(goal)}`);
+  assert.equal(goal.goal, null, `a fresh cursor worker has no goal: ${JSON.stringify(goal)}`);
 
   // Notes are QiYan's own durable state about the worker, so the read that settles it is the
   // row on disk -- not what the tool returned, which is produced by the same code that wrote it.
@@ -710,17 +704,16 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   await call("rename_session", { old_nickname: renamed, new_nickname: nickname });
   leftOver.delete(renamed);
 
-  // ---- 6f. the rest of the goal surface, which Cursor does not have. Each refusal must NAME
-  // the gap: a silent success would leave the owner believing a goal is bounding this worker.
-  for (const tool of ["pause_goal", "cancel_goal"] as const) {
-    const refused = await call(tool, { nickname }).then(() => undefined, (error: unknown) => error);
-    assert.ok(refused instanceof Error, `${tool} must be refused on a provider with no goals`);
-    // The MESSAGE, not merely that something threw. `call` turns a transport failure into an
-    // Error too, so `instanceof Error` alone is satisfied identically by a 300-second MCP
-    // timeout -- which would let a hung tool pass as a correct refusal.
-    assert.match(String(refused.message), /does not implement thread\/goal/u,
-      `${tool} must refuse by naming the capability Cursor lacks: ${refused.message}`);
-  }
+  // ---- 6f. pausing, the one goal verb Cursor cannot do. The refusal must NAME why: a silent
+  // success would leave the owner believing the goal is paused. Cancel is a `/goal` turn the
+  // model acts on (tests/cursor-host), so it is not spent here.
+  const refused = await call("pause_goal", { nickname }).then(() => undefined, (error: unknown) => error);
+  assert.ok(refused instanceof Error, "pause_goal must be refused on Cursor");
+  // The MESSAGE, not merely that something threw. `call` turns a transport failure into an
+  // Error too, so `instanceof Error` alone is satisfied identically by a 300-second MCP
+  // timeout -- which would let a hung tool pass as a correct refusal.
+  assert.match(String(refused.message), /cannot be paused on request/u,
+    `pause_goal must refuse by naming why Cursor cannot: ${refused.message}`);
 
   // ---- 6g. the effort dial through its OWN tool entry. What this adds over `dial("effort")`
   // above is narrow and worth stating exactly: `set_option` with `option: "effort"` DELEGATES to
