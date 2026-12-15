@@ -32,6 +32,7 @@ test("the built-in providers answer every capability question", () => {
     threadsDiscoverableBySource: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
+    threadListNeedsCwd: false,
     recoveryNeedsBaselineTurn: false,
     turnIdIsClientMessageId: false,
     goalNeedsRestartResume: false,
@@ -48,6 +49,7 @@ test("the built-in providers answer every capability question", () => {
     threadsDiscoverableBySource: true,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
+    threadListNeedsCwd: false,
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,
     goalNeedsRestartResume: true,
@@ -73,6 +75,7 @@ test("the built-in providers answer every capability question", () => {
     threadsDiscoverableBySource: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
+    threadListNeedsCwd: true,
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,
     // The SDK continues a goal inside the host process, which dies with QiYan.
@@ -94,6 +97,7 @@ test("the built-in providers answer every capability question", () => {
     threadsDiscoverableBySource: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
+    threadListNeedsCwd: false,
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,
     // The goal loop runs in the worker's pi, a child of QiYan.

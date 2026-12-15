@@ -25,6 +25,10 @@ export interface ProviderCapabilities {
   // specifically (`managedResumeParams`); the other two resume sites pass no cwd for any
   // provider today.
   readonly resumeNeedsCwd: boolean;
+  // `thread/list` with no `cwd` cannot see every thread on the endpoint, so finding a thread by
+  // id needs the thread's project directory. True for Cursor, whose local agent list is
+  // per-workspace: with no `cwd` the SDK scopes it to the host process's own directory.
+  readonly threadListNeedsCwd: boolean;
   // A start must capture the latest turn id before dispatch, so recovery can bound the suffix
   // it searches. Independent of `turnIdIsClientMessageId`, which picks a turn WITHIN whatever
   // set it is handed: both are true for Claude today, and neither implies the other.
@@ -109,6 +113,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
     settingsPersistNatively: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
+    threadListNeedsCwd: false,
     recoveryNeedsBaselineTurn: false,
     turnIdIsClientMessageId: false,
     settingsSettablePerSession: true,
@@ -129,6 +134,7 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
     settingsPersistNatively: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
+    threadListNeedsCwd: false,
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,
     settableOptions: ["model", "effort"],
@@ -168,6 +174,7 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     // does: the runtime holds no durable thread state across a restart, so a resumed thread has
     // no cwd to report until the caller supplies the authoritative one.
     resumeNeedsCwd: true,
+    threadListNeedsCwd: true,
     // Cursor's run ids are its own, so the runtime uses the caller's clientUserMessageId as the
     // turn id it reports — which makes correlation exact by construction rather than inferred.
     // The baseline is still captured, because this provider serves no durable history and a
@@ -228,6 +235,7 @@ export const PI_PROVIDER: ProviderDescriptor = {
     requiresThreadMaterialization: false,
     // The session file lives under a directory derived from the cwd, so resume needs it.
     resumeNeedsCwd: true,
+    threadListNeedsCwd: false,
     // The turn id is the caller's clientUserMessageId, written into the session as a marker.
     recoveryNeedsBaselineTurn: true,
     turnIdIsClientMessageId: true,

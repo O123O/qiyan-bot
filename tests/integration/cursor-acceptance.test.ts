@@ -780,15 +780,8 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   // Done on a SECOND, never-used worker rather than on the one above: unadopt is only
   // meaningful on a session QiYan still holds, and the main worker is needed for step 8.
   //
-  // `adopt_session` is deliberately NOT exercised here, and that is a finding rather than an
-  // omission: adoption learns a thread's cwd BY listing it (`readListedMetadata` reads the cwd
-  // out of the listing and only then prepares the project), and Cursor's local agent list is
-  // per-workspace -- `Agent.list({ runtime: "local" })` with no `cwd` is scoped to the calling
-  // process's own directory and returns nothing for any other workspace, measured directly
-  // against the SDK. So an unscoped scan can never find a Cursor worker's agent, and adoption
-  // fails with "thread is no longer restorable because it has no durable rollout", which names
-  // a Codex concept and the wrong cause. Fixing it needs a per-workspace listing strategy for
-  // this provider; a test that asserted the refusal would be encoding the bug as the contract.
+  // Then adopted back, by id and the project directory discovery reported: Cursor's local agent
+  // list is per workspace, so adoption can only find the thread when told where to look.
   const spare = `${nickname}-s`;
   await call("create_session", { nickname: spare, endpoint: "cursor-local" });
   leftOver.add(spare);
@@ -797,11 +790,6 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   }).sessions?.[spare]?.thread_id;
   assert.ok(spareThreadId, "the managed row must name the native thread");
   await call("unadopt_session", { nickname: spare });
-  // Released, so no QiYan tool can reach it again and the cleanup hook must stop trying. This
-  // step therefore leaves ONE native Cursor agent behind per run, in that run's own throwaway
-  // project directory -- unavoidable while `adopt_session` is broken for this provider (see the
-  // note above and in src/sessions/lifecycle.ts), and the price of asserting that unadopt really
-  // does leave the thread alive rather than quietly retiring it.
   leftOver.delete(spare);
   const released = await call("list_managed_sessions", {}) as { sessions?: Record<string, unknown> };
   assert.equal(released.sessions?.[spare], undefined, "unadopt must leave the registry");
@@ -813,6 +801,15 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   const stillThere = (afterRelease.sessions ?? []).find((session) => session.id === spareThreadId);
   assert.ok(stillThere, `the released thread must still be discoverable: ${JSON.stringify(afterRelease.sessions)}`);
   assert.notEqual(stillThere.archived, true, "unadopt must leave the thread unarchived");
+  await call("adopt_session", { nickname: spare, endpoint: "cursor-local", thread_id: spareThreadId, cwd: spareDir });
+  leftOver.add(spare);
+  const readopted = await call("list_managed_sessions", {}) as {
+    sessions?: Record<string, { thread_id?: string; project_dir?: string }>;
+  };
+  assert.equal(readopted.sessions?.[spare]?.thread_id, spareThreadId, "adopt must bring back the same thread");
+  assert.equal(readopted.sessions?.[spare]?.project_dir, spareDir, "adopt must map the thread's own project");
+  await call("archive_session", { nickname: spare });
+  leftOver.delete(spare);
 
   // ---- 8. and retiring one. `archive_session` releases AND marks the native thread archived,
   // which is the difference from unadopt and the thing discovery reports. Step 7's
