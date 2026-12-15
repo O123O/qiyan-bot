@@ -610,18 +610,12 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   // Put it back, because the turns below run on it.
   await call("set_session_model", { nickname, model: cursorModel });
 
-  // Goals. Cursor has no goal surface, and the distinction this pins is the one that matters:
-  // `known: false` says there is no goal to be had, where a bare null goal would claim this
-  // worker HAS no goal -- which QiYan cannot know, since a Cursor model can carry one its own
-  // tooling set that no client can read.
+  // Goals. Cursor's goal lives in the agent's checkpointed state, which the host decodes, so a
+  // fresh worker's goal is KNOWN to be absent -- not unknowable. Setting one is a `/goal` turn the
+  // model acts on, covered by tests/cursor-host; it is not spent here.
   const goal = await call("get_goal", { nickname }) as { goal?: unknown; known?: boolean };
-  assert.equal(goal.known, false, `cursor must report its goal as unknowable, not as absent: ${JSON.stringify(goal)}`);
-  // And setting one is refused by name rather than accepted and dropped.
-  const setGoal = await call("set_goal", { nickname, objective: "nothing" })
-    .then(() => undefined, (error: unknown) => error);
-  assert.ok(setGoal instanceof Error, "cursor has no goals, so setting one must be refused rather than silently kept");
-  assert.match(String(setGoal.message), /does not implement thread\/goal/u,
-    `set_goal must refuse by naming the capability Cursor lacks: ${setGoal.message}`);
+  assert.equal(goal.known, true, `cursor must read its goal from the agent's state: ${JSON.stringify(goal)}`);
+  assert.equal(goal.goal, null, `a fresh cursor worker has no goal: ${JSON.stringify(goal)}`);
 
   // Notes are QiYan's own durable state about the worker, so the read that settles it is the
   // row on disk -- not what the tool returned, which is produced by the same code that wrote it.
@@ -710,17 +704,16 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   await call("rename_session", { old_nickname: renamed, new_nickname: nickname });
   leftOver.delete(renamed);
 
-  // ---- 6f. the rest of the goal surface, which Cursor does not have. Each refusal must NAME
-  // the gap: a silent success would leave the owner believing a goal is bounding this worker.
-  for (const tool of ["pause_goal", "cancel_goal"] as const) {
-    const refused = await call(tool, { nickname }).then(() => undefined, (error: unknown) => error);
-    assert.ok(refused instanceof Error, `${tool} must be refused on a provider with no goals`);
-    // The MESSAGE, not merely that something threw. `call` turns a transport failure into an
-    // Error too, so `instanceof Error` alone is satisfied identically by a 300-second MCP
-    // timeout -- which would let a hung tool pass as a correct refusal.
-    assert.match(String(refused.message), /does not implement thread\/goal/u,
-      `${tool} must refuse by naming the capability Cursor lacks: ${refused.message}`);
-  }
+  // ---- 6f. pausing, the one goal verb Cursor cannot do. The refusal must NAME why: a silent
+  // success would leave the owner believing the goal is paused. Cancel is a `/goal` turn the
+  // model acts on (tests/cursor-host), so it is not spent here.
+  const refused = await call("pause_goal", { nickname }).then(() => undefined, (error: unknown) => error);
+  assert.ok(refused instanceof Error, "pause_goal must be refused on Cursor");
+  // The MESSAGE, not merely that something threw. `call` turns a transport failure into an
+  // Error too, so `instanceof Error` alone is satisfied identically by a 300-second MCP
+  // timeout -- which would let a hung tool pass as a correct refusal.
+  assert.match(String(refused.message), /cannot be paused on request/u,
+    `pause_goal must refuse by naming why Cursor cannot: ${refused.message}`);
 
   // ---- 6g. the effort dial through its OWN tool entry. What this adds over `dial("effort")`
   // above is narrow and worth stating exactly: `set_option` with `option: "effort"` DELEGATES to
@@ -787,15 +780,8 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   // Done on a SECOND, never-used worker rather than on the one above: unadopt is only
   // meaningful on a session QiYan still holds, and the main worker is needed for step 8.
   //
-  // `adopt_session` is deliberately NOT exercised here, and that is a finding rather than an
-  // omission: adoption learns a thread's cwd BY listing it (`readListedMetadata` reads the cwd
-  // out of the listing and only then prepares the project), and Cursor's local agent list is
-  // per-workspace -- `Agent.list({ runtime: "local" })` with no `cwd` is scoped to the calling
-  // process's own directory and returns nothing for any other workspace, measured directly
-  // against the SDK. So an unscoped scan can never find a Cursor worker's agent, and adoption
-  // fails with "thread is no longer restorable because it has no durable rollout", which names
-  // a Codex concept and the wrong cause. Fixing it needs a per-workspace listing strategy for
-  // this provider; a test that asserted the refusal would be encoding the bug as the contract.
+  // Then adopted back, by id and the project directory discovery reported: Cursor's local agent
+  // list is per workspace, so adoption can only find the thread when told where to look.
   const spare = `${nickname}-s`;
   await call("create_session", { nickname: spare, endpoint: "cursor-local" });
   leftOver.add(spare);
@@ -804,11 +790,6 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   }).sessions?.[spare]?.thread_id;
   assert.ok(spareThreadId, "the managed row must name the native thread");
   await call("unadopt_session", { nickname: spare });
-  // Released, so no QiYan tool can reach it again and the cleanup hook must stop trying. This
-  // step therefore leaves ONE native Cursor agent behind per run, in that run's own throwaway
-  // project directory -- unavoidable while `adopt_session` is broken for this provider (see the
-  // note above and in src/sessions/lifecycle.ts), and the price of asserting that unadopt really
-  // does leave the thread alive rather than quietly retiring it.
   leftOver.delete(spare);
   const released = await call("list_managed_sessions", {}) as { sessions?: Record<string, unknown> };
   assert.equal(released.sessions?.[spare], undefined, "unadopt must leave the registry");
@@ -820,6 +801,15 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   const stillThere = (afterRelease.sessions ?? []).find((session) => session.id === spareThreadId);
   assert.ok(stillThere, `the released thread must still be discoverable: ${JSON.stringify(afterRelease.sessions)}`);
   assert.notEqual(stillThere.archived, true, "unadopt must leave the thread unarchived");
+  await call("adopt_session", { nickname: spare, endpoint: "cursor-local", thread_id: spareThreadId, cwd: spareDir });
+  leftOver.add(spare);
+  const readopted = await call("list_managed_sessions", {}) as {
+    sessions?: Record<string, { thread_id?: string; project_dir?: string }>;
+  };
+  assert.equal(readopted.sessions?.[spare]?.thread_id, spareThreadId, "adopt must bring back the same thread");
+  assert.equal(readopted.sessions?.[spare]?.project_dir, spareDir, "adopt must map the thread's own project");
+  await call("archive_session", { nickname: spare });
+  leftOver.delete(spare);
 
   // ---- 8. and retiring one. `archive_session` releases AND marks the native thread archived,
   // which is the difference from unadopt and the thing discovery reports. Step 7's

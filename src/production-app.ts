@@ -5083,6 +5083,8 @@ export async function buildProductionApp(
               }
             },
             mappingId,
+            undefined,
+            args.cwd,
           );
           if (hasCurrentSessionSettings(adoptedSettings)) observedSettings = adoptedSettings;
         } finally {
@@ -6781,7 +6783,7 @@ export async function buildProductionApp(
                     checkpoint.settingsObservationSequence ??= dashboardStore.allocateObservationSequence();
                     operations.checkpoint(operation.id, checkpoint);
                   }
-                }, checkpoint.mappingId, lease);
+                }, checkpoint.mappingId, lease, project.path);
               } finally {
                 flushDeferredWorkerNativeRefreshes(args.nickname);
               }

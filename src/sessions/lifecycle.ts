@@ -54,7 +54,7 @@ export function workerThreadStartParams(cwd: string, threadSource: string): { cw
 }
 
 // Only the questions this file asks; a caller may pass the whole capability record.
-export type LifecycleProviderCapabilities = Pick<ProviderCapabilities, "requiresThreadMaterialization" | "resumeNeedsCwd">;
+export type LifecycleProviderCapabilities = Pick<ProviderCapabilities, "requiresThreadMaterialization" | "resumeNeedsCwd" | "threadListNeedsCwd">;
 
 export class SessionLifecycle {
   constructor(
@@ -136,15 +136,23 @@ export class SessionLifecycle {
     onThreadRead?: (thread: ThreadView, settings?: CurrentSessionSettings) => void,
     mappingId = `mapping_${randomUUID()}`,
     existingLease?: EndpointWorkLease,
+    // The thread's project directory, required by a provider that can only find a thread within
+    // one (`threadListNeedsCwd`) and ignored by the rest. It only scopes the search: the thread is
+    // still matched by id and its listed cwd still verified.
+    cwdHint?: string,
   ): Promise<CurrentSessionSettings> {
     return this.withMutationLease(endpointId, (lease) => this.gate.run(endpointId, threadId, async () => {
       this.requireAvailable(nickname, endpointId, threadId);
+      if (cwdHint === undefined && this.capabilities(endpointId).threadListNeedsCwd) {
+        throw new AppError("UNSUPPORTED_CAPABILITY", "this endpoint lists threads per project directory: pass cwd, the thread's working directory as discover_sessions reported it");
+      }
       let resumed = false;
       let resumeAttempted = false;
       let reserved: RegistrySession | undefined;
       let settings: CurrentSessionSettings = {};
       try {
-        const before = await this.readListedMetadata(endpointId, threadId, lease);
+        const scope = this.capabilities(endpointId).threadListNeedsCwd ? cwdHint : undefined;
+        const before = await this.readListedMetadata(endpointId, threadId, lease, scope);
         this.requireThreadIdentity(before.thread, threadId);
         const project = await this.prepareExisting(endpointId, before.thread.cwd, lease);
         await this.assertDispatchable(endpointId, project, lease);
@@ -599,17 +607,17 @@ export class SessionLifecycle {
     }
   }
 
-  // KNOWN GAP (Cursor): this scan asks `thread/list` with no `cwd`, because it is how `adopt`
-  // LEARNS the thread's cwd. That works for Codex, whose listing is global, but Cursor's local
-  // agent list is per-workspace: `Agent.list({ runtime: "local" })` with no `cwd` is scoped to
-  // the calling process's own directory, measured directly against the SDK. So no page here ever
-  // contains a Cursor thread from another workspace, the scan ends empty, and `adopt_session`
-  // refuses with "thread is no longer restorable because it has no durable rollout" -- a Codex
-  // message naming the wrong cause. The fix is to let the caller pass a cwd hint (the discovery
-  // row that named the thread already knows it) and scope the listing with it; the scan still
+  // Adopt LEARNS the thread's cwd from this scan, so it asks with no `cwd` -- except for a
+  // provider whose listing is per-workspace (`threadListNeedsCwd`, Cursor), where an unscoped scan
+  // never sees a thread from another workspace and the caller's hint scopes it. The scan still
   // matches on threadId and `verifyCwd` still verifies, so a wrong hint cannot adopt the wrong
-  // thread. Covered by the comment at step 7 of tests/integration/cursor-acceptance.test.ts.
-  private async readListedMetadata(endpointId: string, threadId: string, lease?: EndpointWorkLease): Promise<ThreadResponse> {
+  // thread; it only fails to find one.
+  private async readListedMetadata(
+    endpointId: string,
+    threadId: string,
+    lease?: EndpointWorkLease,
+    cwd?: string,
+  ): Promise<ThreadResponse> {
     for (const archived of [false, true]) {
       let cursor: string | undefined;
       const seen = new Set<string>();
@@ -617,6 +625,7 @@ export class SessionLifecycle {
       for (let pageNumber = 0; pageNumber < 64; pageNumber += 1) {
         const page = await this.pool.request<{ data: ThreadView[]; nextCursor?: string | null }>(endpointId, "thread/list", {
           ...(cursor === undefined ? {} : { cursor }),
+          ...(cwd === undefined ? {} : { cwd }),
           limit: 100,
           sortKey: "updated_at",
           sortDirection: "desc",
@@ -636,6 +645,13 @@ export class SessionLifecycle {
         cursor = next;
       }
       if (!complete) throw new AppError("OPERATION_UNCERTAIN", "thread metadata scan exceeded its page limit");
+    }
+    // Same recovery meaning as an unscoped miss (recovery drops a phantom mapping on it), named
+    // for what was actually searched.
+    if (cwd !== undefined) {
+      throw new AppError("THREAD_NOT_FOUND", `thread ${threadId} was not found among the threads in ${cwd}`, {
+        recovery: "thread_not_durable", threadId,
+      });
     }
     throw this.threadNotDurable(threadId);
   }

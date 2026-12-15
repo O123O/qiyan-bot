@@ -22,7 +22,7 @@ import { LocalWorkspaceHost, type WorkspaceHost } from "../../src/endpoints/ssh-
 import { ProjectWorkspacePolicy } from "../../src/sessions/project-workspace.ts";
 import { createManagedSessionRecoveryOwner, managedRetryKey } from "../../src/production-app.ts";
 import { EndpointAuthenticationRequiredError } from "../../src/app-server/managed-endpoint.ts";
-import { CLAUDE_PROVIDER, CODEX_PROVIDER } from "../../src/endpoints/provider-registry.ts";
+import { CLAUDE_PROVIDER, CODEX_PROVIDER, CURSOR_PROVIDER } from "../../src/endpoints/provider-registry.ts";
 
 class LifecycleEndpoint implements AppServerEndpoint {
   constructor(readonly id = "local") {}
@@ -44,6 +44,8 @@ class LifecycleEndpoint implements AppServerEndpoint {
   failTurnsList = false;
   viewActiveTurnId: string | undefined;
   listError: Error | undefined;
+  // Mirrors Cursor's local agent list: per workspace, so an unscoped listing sees no thread here.
+  listPerWorkspace = false;
   unsubscribeError: Error | undefined;
   archiveError: Error | undefined;
   nameError: Error | undefined;
@@ -91,8 +93,9 @@ class LifecycleEndpoint implements AppServerEndpoint {
     }
     if (method === "thread/list") {
       if (this.listError) throw this.listError;
+      const visible = !this.listPerWorkspace || params?.cwd === this.cwd;
       return {
-        data: [{ ...thread, turns: [] }],
+        data: visible ? [{ ...thread, turns: [] }] : [],
         nextCursor: null,
         backwardsCursor: null,
       } as T;
@@ -138,7 +141,7 @@ class LifecycleEndpoint implements AppServerEndpoint {
 async function fixture(options: {
   endpoints?: Pick<EndpointManager, "withWorkLease" | "runWithWorkLease">;
   beforeManagedReady?: (identity: { endpoint: string; thread_id: string; mapping_id: string }, lease?: EndpointWorkLease) => Promise<void>;
-  provider?: (endpointId: string) => "codex" | "claude";
+  provider?: (endpointId: string) => "codex" | "claude" | "cursor";
 } = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "qiyan-bot-life-")));
   const registry = await SessionRegistry.open(join(dir, "sessions.json"), {
@@ -184,7 +187,7 @@ async function fixture(options: {
       ? undefined
       // Pinned against the real capability table, so a test naming a provider still asks the
       // questions the production registry answers.
-      : (endpointId: string) => (options.provider!(endpointId) === "claude" ? CLAUDE_PROVIDER : CODEX_PROVIDER).capabilities,
+      : (endpointId: string) => ({ claude: CLAUDE_PROVIDER, cursor: CURSOR_PROVIDER, codex: CODEX_PROVIDER })[options.provider!(endpointId)].capabilities,
   );
   const setNative = (
     session: RegistrySession,
@@ -381,6 +384,53 @@ test("adopt rejects a thread that resume proves has no durable rollout", async (
     ["thread/list", undefined],
     ["thread/resume", undefined],
   ]);
+});
+
+test("adopt finds a Cursor thread by searching the project directory the caller names", async () => {
+  const { dir, registry, endpoint, lifecycle } = await fixture({ provider: () => "cursor" });
+  endpoint.listPerWorkspace = true;
+
+  await lifecycle.adopt("payments", "local", "thread-1", undefined, undefined, undefined, dir);
+
+  assert.equal(required(registry).lifecycle_state, "managed");
+  assert.equal(required(registry).project_dir, dir);
+  assert.equal(endpoint.calls.find((call) => call.method === "thread/list")?.params.cwd, dir);
+});
+
+test("adopt refuses a Cursor thread without its project directory, before touching the endpoint", async () => {
+  const { registry, endpoint, lifecycle } = await fixture({ provider: () => "cursor" });
+  endpoint.listPerWorkspace = true;
+
+  await assert.rejects(
+    lifecycle.adopt("payments", "local", "thread-1"),
+    (error: unknown) => error instanceof AppError && error.code === "UNSUPPORTED_CAPABILITY" && /pass cwd/.test(error.message),
+  );
+
+  assert.equal(registry.get("payments"), undefined);
+  assert.deepEqual(endpoint.calls, []);
+});
+
+test("adopt names the searched directory when a Cursor thread is not in it", async () => {
+  const { registry, endpoint, lifecycle } = await fixture({ provider: () => "cursor" });
+  endpoint.listPerWorkspace = true;
+
+  await assert.rejects(
+    lifecycle.adopt("payments", "local", "thread-1", undefined, undefined, undefined, "/elsewhere"),
+    (error: unknown) => error instanceof AppError && error.code === "THREAD_NOT_FOUND"
+      && error.message.includes("/elsewhere") && error.details?.recovery === "thread_not_durable",
+  );
+
+  assert.equal(registry.get("payments"), undefined);
+  assert.deepEqual(endpoint.calls.map((call) => call.method), ["thread/list", "thread/list"]);
+});
+
+test("adopt keeps an unscoped search for a provider with a global listing, even given a cwd", async () => {
+  const { registry, endpoint, lifecycle } = await fixture();
+
+  await lifecycle.adopt("payments", "local", "thread-1", undefined, undefined, undefined, "/elsewhere");
+
+  assert.equal(required(registry).lifecycle_state, "managed");
+  assert.equal(endpoint.calls.find((call) => call.method === "thread/list")?.params.cwd, undefined);
 });
 
 test("adopt uses listed metadata and validates resume before promotion", async () => {
