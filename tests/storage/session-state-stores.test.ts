@@ -60,3 +60,30 @@ test("focused stores contain no native status, active turn, or management state 
     }
   }
 });
+
+test("a new mapping inherits the standing settings of the thread's previous mapping", () => {
+  const db = createTestDatabase();
+  const epochs = new ManagedEpochStore(db);
+  const controls = new SessionControlStore(db);
+  epochs.begin("cursor", "thread-1", "mapping-old", undefined, 1_000);
+  epochs.end("cursor", "thread-1", "mapping-old", 2_000);
+  epochs.begin("cursor", "thread-1", "mapping-older", undefined, 500);
+  epochs.begin("cursor", "thread-1", "mapping-new", undefined, 3_000);
+  epochs.begin("cursor", "thread-2", "mapping-other", undefined, 2_500);
+  controls.setModel("cursor", "thread-1", "mapping-old", "gemini-4-neon");
+  controls.setEffort("cursor", "thread-1", "mapping-old", "high");
+  controls.setOption("cursor", "thread-1", "mapping-old", "context_len", "1m");
+  controls.setGoalControlled("cursor", "thread-1", "mapping-old", true, 1);
+  // Something the new mapping already chose is not overwritten.
+  controls.setEffort("cursor", "thread-1", "mapping-new", "low");
+
+  const previous = epochs.previousMapping("cursor", "thread-1", "mapping-new");
+  assert.equal(previous, "mapping-old", "the latest earlier mapping of the same thread");
+  controls.inherit("cursor", "thread-1", previous!, "mapping-new");
+
+  assert.deepEqual(controls.settings("cursor", "thread-1", "mapping-new"), {
+    model: "gemini-4-neon", effort: "low", options: { context_len: "1m" },
+  });
+  assert.equal(controls.goalControlled("cursor", "thread-1", "mapping-new"), false, "goal control is observed, never carried");
+  assert.equal(epochs.previousMapping("cursor", "thread-9", "mapping-new"), undefined);
+});

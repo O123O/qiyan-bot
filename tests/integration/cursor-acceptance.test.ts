@@ -789,6 +789,9 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
     sessions?: Record<string, { thread_id?: string }>;
   }).sessions?.[spare]?.thread_id;
   assert.ok(spareThreadId, "the managed row must name the native thread");
+  // A model chosen for it, which Cursor does not keep -- QiYan does, per mapping -- so it must
+  // survive the release and re-adoption below rather than fall back to the endpoint default.
+  await call("set_session_model", { nickname: spare, model: otherModel });
   await call("unadopt_session", { nickname: spare });
   leftOver.delete(spare);
   const released = await call("list_managed_sessions", {}) as { sessions?: Record<string, unknown> };
@@ -808,6 +811,10 @@ test("a cursor worker answers through the deployed tool and web surfaces", { ski
   };
   assert.equal(readopted.sessions?.[spare]?.thread_id, spareThreadId, "adopt must bring back the same thread");
   assert.equal(readopted.sessions?.[spare]?.project_dir, spareDir, "adopt must map the thread's own project");
+  const readoptedModel = await call("get_options", { nickname: spare, option: "model" }) as {
+    options?: Array<{ requested?: string | null }>;
+  };
+  assert.equal(readoptedModel.options?.[0]?.requested, otherModel, "re-adoption must keep the model chosen before release");
   await call("archive_session", { nickname: spare });
   leftOver.delete(spare);
 

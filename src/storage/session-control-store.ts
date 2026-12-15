@@ -30,6 +30,26 @@ function parseOptions(raw: string | null | undefined): Record<string, string> {
 export class SessionControlStore {
   constructor(private readonly db: Database) {}
 
+  // Carries a thread's standing model, effort and options from an earlier mapping to a new one,
+  // for a provider where they live only here (settingsPersistNatively false): without it a
+  // re-adopted worker silently falls back to the endpoint default. A value the new mapping
+  // already has wins. Goal-control state is not carried: it is observed, not chosen.
+  inherit(endpointId: string, threadId: string, fromMappingId: string, toMappingId: string): void {
+    const from = this.settings(endpointId, threadId, fromMappingId);
+    inTransaction(this.db, () => {
+      if (from.model !== undefined && this.settings(endpointId, threadId, toMappingId).model === undefined) {
+        this.setModel(endpointId, threadId, toMappingId, from.model);
+      }
+      if (from.effort !== undefined && this.settings(endpointId, threadId, toMappingId).effort === undefined) {
+        this.setEffort(endpointId, threadId, toMappingId, from.effort);
+      }
+      const current = this.settings(endpointId, threadId, toMappingId).options ?? {};
+      for (const [name, value] of Object.entries(from.options ?? {})) {
+        if (!Object.hasOwn(current, name)) this.setOption(endpointId, threadId, toMappingId, name, value);
+      }
+    });
+  }
+
   setModel(endpointId: string, threadId: string, mappingId: string, model: string): void {
     this.ensure(endpointId, threadId, mappingId);
     this.db.prepare("UPDATE session_controls SET model = ? WHERE endpoint_id = ? AND thread_id = ? AND mapping_id = ?")
