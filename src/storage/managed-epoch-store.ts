@@ -61,6 +61,14 @@ export class ManagedEpochStore {
     return row ? this.parse(row) : undefined;
   }
 
+  /** The mapping that most recently managed this thread before `mappingId`, if any did. */
+  previousMapping(endpointId: string, threadId: string, mappingId: string): string | undefined {
+    const row = this.db.prepare(`SELECT mapping_id FROM managed_epochs
+      WHERE endpoint_id = ? AND thread_id = ? AND mapping_id <> ? ORDER BY started_at DESC LIMIT 1`)
+      .get(endpointId, threadId, mappingId) as { mapping_id: string } | undefined;
+    return row?.mapping_id;
+  }
+
   private parse(row: Record<string, unknown>): ManagedEpoch {
     return {
       id: String(row.id),

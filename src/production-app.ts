@@ -5086,6 +5086,12 @@ export async function buildProductionApp(
             undefined,
             args.cwd,
           );
+          // A provider that does not keep settings itself keeps them here, per mapping, so a
+          // re-adopted worker would otherwise run on the endpoint default from its next turn.
+          if (!providerRegistry.require(endpointId).capabilities.settingsPersistNatively) {
+            const previous = managedEpochs.previousMapping(endpointId, args.thread_id, mappingId);
+            if (previous !== undefined) sessionControls.inherit(endpointId, args.thread_id, previous, mappingId);
+          }
           if (hasCurrentSessionSettings(adoptedSettings)) observedSettings = adoptedSettings;
         } finally {
           flushDeferredWorkerNativeRefreshes(args.nickname);
