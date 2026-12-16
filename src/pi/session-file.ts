@@ -56,6 +56,9 @@ export interface PiHistoryItem {
   // for (`selectRecoveredSendTurn`). The turn id for a turn's first message; the `qiyan.steer` record
   // for a steer.
   clientId?: string;
+  // A visible message mypi wrote itself (a subagent's report, a finished background command, a
+  // scheduled prompt): not the owner's, though Pi stores it beside them. Shown as a notice.
+  selfStarted?: true;
 }
 
 export interface PiHistoryTurn {
@@ -110,17 +113,30 @@ export async function findSessionFile(dir: string, sessionId: string): Promise<s
 
 // Keyed by path; reused while size and mtime are unchanged. `~/.pi` is on NFS here, and a panel walks
 // several pages per load.
+//
+// Bounded by bytes as well as count: parsed entries hold a few times the file's size, and 64 long
+// sessions held at once is not light. The byte budget is counted in file bytes; a file larger than
+// the whole budget is parsed for its caller and not kept.
 const cache = new Map<string, { size: number; mtimeMs: number; entries: PiEntry[] }>();
 const MAX_CACHED = 64;
+const MAX_CACHED_BYTES = 32 * 1024 * 1024;
+let cachedBytes = 0;
 
 export async function readSessionEntries(path: string): Promise<PiEntry[]> {
   const info = await stat(path);
   const hit = cache.get(path);
   if (hit && hit.size === info.size && hit.mtimeMs === info.mtimeMs) return hit.entries;
   const entries = parseSessionText(await readFile(path, "utf8"));
-  cache.delete(path);
+  const stale = cache.get(path);
+  if (stale) { cache.delete(path); cachedBytes -= stale.size; }
+  if (info.size > MAX_CACHED_BYTES) return entries;
   cache.set(path, { size: info.size, mtimeMs: info.mtimeMs, entries });
-  if (cache.size > MAX_CACHED) cache.delete(cache.keys().next().value!);
+  cachedBytes += info.size;
+  while (cache.size > MAX_CACHED || cachedBytes > MAX_CACHED_BYTES) {
+    const [oldest, evicted] = cache.entries().next().value!;
+    cache.delete(oldest);
+    cachedBytes -= evicted.size;
+  }
   return entries;
 }
 
@@ -179,6 +195,22 @@ export function agentItemId(turnId: string, ordinal: number): string {
   return `${turnId}:${ordinal}`;
 }
 
+// The other rule both views share: a turn's visible custom messages, numbered among themselves.
+export function customItemId(turnId: string, ordinal: number): string {
+  return `${turnId}:custom:${ordinal}`;
+}
+
+// The owner's messages, numbered within the turn: the prompt, then each steer. A run mypi started has
+// no prompt of the owner's, so its first owner message is already a steer.
+export function requestItemId(turnId: string, ordinal: number): string {
+  return ordinal === 0 ? `${turnId}:request` : `${turnId}:request:${ordinal}`;
+}
+
+// What a custom message shows, or nothing: one marked not for display, or with no text, is unseen.
+export function visibleCustomText(message: { display?: unknown; content?: unknown }): string {
+  return message.display === true ? messageText(message) : "";
+}
+
 export function saysSomething(message: { role?: unknown; content?: unknown }): boolean {
   return message.role === "assistant" && messageText(message).length > 0;
 }
@@ -229,10 +261,10 @@ export function turnsOf(entries: readonly PiEntry[], options: TurnsOptions = {})
         // And nothing is carried into a new turn: a turn cut off by a crash writes no settled entry,
         // and a steer record from it would otherwise name this turn's first steer.
         steerIds = [];
-        const marker = entry.data as { self?: unknown; customType?: unknown };
+        const marker = entry.data as { self?: unknown };
         current = {
           id: turnId, entries: [], marked: true, settled: undefined, clientIds: new Map(),
-          ...(marker.self === true ? { self: { customType: typeof marker.customType === "string" ? marker.customType : undefined } } : {}),
+          ...(marker.self === true ? { self: true as const } : {}),
         };
         turns.push(current);
       }
@@ -291,8 +323,8 @@ interface RawTurn {
   marked: boolean;
   settled: { aborted: boolean } | undefined;
   clientIds: Map<PiEntry, string>;
-  // A run mypi started by itself, and the type of the message that started it.
-  self?: { customType: string | undefined };
+  // A run mypi started by itself.
+  self?: true;
 }
 
 function isMessage(entry: PiEntry): boolean {
@@ -309,22 +341,21 @@ function buildTurn(turn: RawTurn, running: boolean): PiHistoryTurn {
   let ordinal = 0;
   let compactions = 0;
   let requests = 0;
+  let customs = 0;
   let lastAssistant: PiMessage | undefined;
-  let started = false;
   for (const entry of turn.entries) {
-    // A self turn's request is the message mypi started it with, when that is meant to be seen (a
-    // scheduled prompt, a task's end); a goal lap's is hidden, and it has none.
-    // Matched by type: Pi may put a prompt-update message of its own before it.
-    if (turn.self && !started && entry.type === "custom_message" && entry.customType === turn.self.customType) {
-      started = true;
-      const text = messageText(entry as { content?: unknown });
-      if (entry.display === true && text.length > 0) {
-        const at = atMs(entry);
-        items.push({
-          type: "userMessage", id: `${turnId}:request`, text, phase: "request", content: [{ type: "text", text }],
-          ...(at === undefined ? {} : { atMs: at }),
-        });
-      }
+    // A message mypi wrote: the one a self run starts with (a scheduled prompt, a task's end), or one
+    // delivered into a run (a subagent's report). Seen only when it is meant to be -- a goal lap's
+    // prompt and Pi's own prompt updates are hidden. A notice, never the owner's message.
+    if (entry.type === "custom_message") {
+      const text = visibleCustomText(entry as { display?: unknown; content?: unknown });
+      if (text.length === 0) continue;
+      const at = atMs(entry);
+      items.push({
+        type: "userMessage", id: customItemId(turnId, customs), text, phase: "request", content: [{ type: "text", text }],
+        selfStarted: true, ...(at === undefined ? {} : { atMs: at }),
+      });
+      customs += 1;
       continue;
     }
     if (entry.type === "compaction") {
@@ -339,7 +370,7 @@ function buildTurn(turn: RawTurn, running: boolean): PiHistoryTurn {
       if (text.length === 0) continue;
       // A self turn's owner messages are all steers, numbered after its own request.
       const ordinal = turn.self ? requests + 1 : requests;
-      const id = ordinal === 0 ? `${turnId}:request` : `${turnId}:request:${ordinal}`;
+      const id = requestItemId(turnId, ordinal);
       const clientId = ordinal === 0 ? (turn.marked ? turnId : undefined) : turn.clientIds.get(entry);
       requests += 1;
       const at = atMs(entry);

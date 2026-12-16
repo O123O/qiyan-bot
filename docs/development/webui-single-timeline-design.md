@@ -202,6 +202,8 @@ browser across the deploy is ignored.
 - A Codex rollback (`thread_rolled_back`) has no live event; rolled-back rows leave on the next
   snapshot.
 - Claude's self-started prompts appear only from history (no live emission).
+- A visible mypi message appended while no run is going (no trigger) has no live turn to belong
+  to; it appears on the next reload, in the turn before it.
 - QiYan's own harness prompts to a Claude worker (e.g. "Your previous turn ended while waiting…")
   are sent through the SDK like yours and indistinguishable in the transcript, so they render as
   yours.
@@ -231,8 +233,11 @@ Each step is its own PR with tests; the panel works at every step.
    helper filter to match; parity test on a real-rollout fixture.
 2. **Claude keys.** `clientId = uuid`, `event` role for self-started prompts; parity test.
    (Done in #130. Turn-free keys and live phase move to step 5.)
-3. **Pi keys.** Remove the random ids, live owner/custom rows, `event` role for mypi's own runs;
-   measure the parse cache; parity test.
+3. **Pi keys.** Live owner/custom rows, `event` role for mypi's own messages, byte-capped parse
+   cache; parity test. (Done in the step-3 PR. The "random ids" turned out not to diverge: a goal run
+   and a rescued steer start through `startRun`, which writes that id as the turn marker, and a self
+   run takes its marker's id; the `randomUUID` fallback is only for a run with no marker at all,
+   which a non-mypi Pi does not start.)
 4. **Cursor keys and reads.** clientId stamping including steers, paged run reads, drop
    `historyCache`; parity test.
 5. **Server `PanelTimeline`, protocol and browser together** (the client bundle ships with the

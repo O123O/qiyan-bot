@@ -7,7 +7,7 @@ export interface WorkerChatMessage {
   completedAt: number;
   terminalStatus: string;
   // "event": a prompt neither you nor the worker wrote (another session's message, a scheduled
-  // wake-up). Shown as a notice. History-only today: no provider streams these live.
+  // wake-up, mypi's own report). Shown as a notice. Pi streams these live; Claude only in history.
   role: "you" | "worker" | "event";
   clientId?: string;
   phase?: string;
@@ -19,7 +19,8 @@ export interface WorkerChatMessage {
 }
 
 export type WorkerChatItem =
-  | { type: "user-message"; id: string; clientId?: string; text: string }
+  // selfStarted: a prompt neither you nor the worker wrote (mypi's own message); shown as a notice.
+  | { type: "user-message"; id: string; clientId?: string; selfStarted?: true; text: string }
   | { type: "agent-message"; id: string; text: string; phase?: string };
 
 export type WorkerChatEvent =
@@ -107,8 +108,8 @@ const utf8Bytes = (value: unknown): number => new TextEncoder().encode(JSON.stri
 
 // A live item's message id. History readers must produce the same id for the same item: that is
 // the parity contract (docs/development/webui-single-timeline-design.md §1), pinned per provider.
-export function workerItemMessageId(role: "you" | "worker", turnId: string, itemId: string): string {
-  return `${role === "you" ? "u" : "a"}:${turnId}:${itemId}`;
+export function workerItemMessageId(role: WorkerChatMessage["role"], turnId: string, itemId: string): string {
+  return `${role === "you" ? "u" : role === "event" ? "e" : "a"}:${turnId}:${itemId}`;
 }
 
 export type WorkerDraftCache = Map<string, WorkerChatMessage[]>;
@@ -382,7 +383,8 @@ function applyEvent(state: WorkerStreamState, envelope: WorkerEventEnvelope): Wo
   }
 
   const completed = event.kind === "item-completed";
-  const role = event.item.type === "user-message" ? "you" as const : "worker" as const;
+  const role = event.item.type !== "user-message" ? "worker" as const
+    : event.item.selfStarted ? "event" as const : "you" as const;
   const id = workerItemMessageId(role, event.turnId, event.item.id);
   let messages = state.messages;
   const clientId = event.item.type === "user-message" ? event.item.clientId : undefined;

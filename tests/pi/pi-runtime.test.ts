@@ -7,6 +7,9 @@ import { AppError, observedOutcome } from "../../src/core/errors.ts";
 import { PiRuntime, splitModel, thinkingLevels, type PiProcessLike } from "../../src/endpoints/pi-runtime.ts";
 import type { PiEvent, PiProcessOptions } from "../../src/pi/rpc-process.ts";
 import { sessionDir, turnsOf, type PiEntry } from "../../src/pi/session-file.ts";
+import { normalize } from "../../src/webui/worker-stream.ts";
+import { workerConversationRows } from "../../src/webui/worker-conversation.ts";
+import { workerItemMessageId } from "../../webui-client/src/worker-chat-stream.ts";
 
 // An in-memory `pi`: records every command, answers from a table the test can override, and lets the
 // test push events as Pi would.
@@ -858,5 +861,75 @@ test("the panel's task counter follows mypi's tasks line, during a turn too, bac
   assert.deepEqual(tasks().at(-1), { threadId, background: 1, subagents: 2, descriptions: [] }, "counted while the turn runs");
   pi.emit({ type: "extension_ui_request", id: "t", method: "setStatus", statusKey: "tasks" });
   assert.deepEqual(tasks().at(-1), { threadId, background: 0, subagents: 0, descriptions: [] }, "cleared when mypi clears the line");
+  await runtime.closeConnection();
+});
+
+// The parity contract (docs/development/webui-single-timeline-design.md §1): every message the panel
+// sees live -- the owner's prompt and steer, the worker's replies, mypi's own messages -- has the id,
+// role, body and send id a reload of the session file gives it, and owner and worker rows the same
+// native time. A run mypi started is included: its id comes from its marker on both sides.
+test("Pi live items and reloaded history give each message the same id, role, body, send id and time", async () => {
+  const { runtime, started, notifications, agentDir } = await setup();
+  const { threadId, pi } = await started();
+  const at = (n: number) => 1_700_000_000_000 + n;
+  const prompt = { role: "user", content: "review the PR", timestamp: at(1) };
+  const first = assistant("started a reviewer", { timestamp: at(2) });
+  const steer = { role: "user", content: "check lint too", timestamp: at(3) };
+  const report = { role: "custom", customType: "mypi-agent", content: "[Subagent r1 finished.] nothing found", display: true, timestamp: at(4) };
+  const hidden = { role: "custom", customType: "prompt-update", content: "tools changed", display: false, timestamp: at(5) };
+  const answer = assistant("all clean", { timestamp: at(6) });
+  const scheduled = { role: "custom", customType: "mypi-scheduled-prompt", content: "[Scheduled prompt] check CI", display: true, timestamp: at(7) };
+  const ci = assistant("CI is green", { timestamp: at(8) });
+
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "review the PR" });
+  for (const message of [prompt, first]) pi.emit({ type: "message_end", message });
+  await runtime.request("turn/steer", { threadId, clientUserMessageId: "c-1", input: "check lint too", expectedTurnId: "t-1" });
+  for (const message of [steer, report, hidden, answer]) pi.emit({ type: "message_end", message });
+  pi.emit({ type: "agent_settled", aborted: false });
+  pi.emit({ type: "entry_appended", entry: { type: "custom", customType: "qiyan.turn", data: { turnId: "s-1", self: true, customType: "mypi-scheduled-prompt" } } });
+  pi.emit({ type: "agent_start" });
+  for (const message of [scheduled, ci]) pi.emit({ type: "message_end", message });
+  pi.emit({ type: "agent_settled", aborted: false });
+
+  // A turn's settle re-publishes its replies with their final phase; the panel upserts by id, and
+  // keeps the time it first saw.
+  const seen = new Set<string>();
+  const live = notifications.flatMap(([method, params]) => {
+    const event = normalize(method, params);
+    if (event?.kind !== "item-completed") return [];
+    const role = event.item.type === "agent-message" ? "worker" : event.item.selfStarted ? "event" : "you";
+    const id = workerItemMessageId(role, event.turnId, event.item.id);
+    if (seen.has(id)) return [];
+    seen.add(id);
+    return [{
+      id, role, body: event.item.text,
+      ...(event.item.type === "user-message" && event.item.clientId ? { clientId: event.item.clientId } : {}),
+      ...(role === "event" ? {} : { at: event.atMs }),
+    }];
+  });
+
+  const entry = (message: Record<string, unknown>) => message.role === "custom"
+    ? { type: "custom_message", customType: message.customType, content: message.content, display: message.display,
+      timestamp: new Date(message.timestamp as number).toISOString() }
+    : { type: "message", message };
+  await writeSession(agentDir, "/proj", threadId, [
+    { type: "custom", customType: "qiyan.turn", data: { turnId: "t-1" } },
+    entry(prompt), entry(first),
+    { type: "custom", customType: "qiyan.steer", data: { clientId: "c-1" } },
+    entry(steer), entry(report), entry(hidden), entry(answer),
+    { type: "custom", customType: "qiyan.settled", data: { turnId: "t-1", aborted: false } },
+    { type: "custom", customType: "qiyan.turn", data: { turnId: "s-1", self: true, customType: "mypi-scheduled-prompt" } },
+    entry(scheduled), entry(ci),
+    { type: "custom", customType: "qiyan.settled", data: { turnId: "s-1", aborted: false } },
+  ]);
+  const page = await runtime.request<{ data: unknown[] }>("thread/turns/list", { threadId, limit: 10, sortDirection: "asc", itemsView: "summary" });
+  const reloaded = workerConversationRows(page.data).map((row) => ({
+    id: row.id, role: row.role, body: row.body, ...(row.clientId ? { clientId: row.clientId } : {}),
+    ...(row.role === "event" ? {} : { at: row.completedAt }),
+  }));
+
+  assert.deepEqual(live.map((row) => row.role), ["you", "worker", "you", "event", "worker", "event", "worker"],
+    "the hidden prompt update is not shown; mypi's visible messages are notices, not the owner's");
+  assert.deepEqual(reloaded, live);
   await runtime.closeConnection();
 });

@@ -189,7 +189,7 @@ const selfMarker = (turnId: string, customType: string, lap?: number) =>
   ({ type: "custom", customType: "qiyan.turn", data: { turnId, self: true, customType, ...(lap === undefined ? {} : { lap }) } });
 const mypiMessage = (customType: string, content: string, display: boolean) => ({ type: "custom_message", customType, content, display });
 
-test("a run mypi started is a turn: its visible starting message is the request, and owner messages in it are steers", () => {
+test("a run mypi started is a turn: its visible starting message is a notice, and owner messages in it are steers", () => {
   const turns = turnsOf(session(
     marker("t1"), user("set a reminder"), said("done"), settled("t1"),
     selfMarker("s1", "mypi-scheduled-prompt"), mypiMessage("other-note", "patch", false),
@@ -199,13 +199,29 @@ test("a run mypi started is a turn: its visible starting message is the request,
   ));
   assert.deepEqual(turns.map((turn) => [turn.id, turn.status]), [["t1", "completed"], ["s1", "completed"], ["s2", "completed"]]);
   const [, scheduled, lap] = turns;
-  assert.deepEqual(scheduled!.items.map((item) => [item.id, item.type, item.text, item.clientId]), [
-    ["s1:request", "userMessage", "[Scheduled prompt s1] check CI", undefined],
-    ["s1:0", "agentMessage", "CI is green", undefined],
-    ["s1:request:1", "userMessage", "also check lint", "c-9"],
-    ["s1:1", "agentMessage", "lint is clean", undefined],
+  assert.deepEqual(scheduled!.items.map((item) => [item.id, item.type, item.text, item.clientId, item.selfStarted]), [
+    ["s1:custom:0", "userMessage", "[Scheduled prompt s1] check CI", undefined, true],
+    ["s1:0", "agentMessage", "CI is green", undefined, undefined],
+    ["s1:request:1", "userMessage", "also check lint", "c-9", undefined],
+    ["s1:1", "agentMessage", "lint is clean", undefined, undefined],
   ]);
   assert.deepEqual(lap!.items.map((item) => [item.id, item.text]), [["s2:0", "lap work"]], "a goal lap has no request item");
+});
+
+// A subagent's report delivered into the owner's own run: mypi wrote it, so it is a notice there
+// too -- never the owner's message, and never a hidden one.
+test("a visible mypi message inside the owner's run is a notice; a hidden one is not shown", () => {
+  const [turn] = turnsOf(session(
+    marker("t1"), user("review the PR"), said("started a reviewer"),
+    mypiMessage("mypi-agent", "[Subagent r1 finished. Its report follows; it is not a message from the user.]", true),
+    mypiMessage("prompt-update", "tools changed", false), said("the reviewer found nothing"), settled("t1"),
+  ));
+  assert.deepEqual(turn!.items.map((item) => [item.id, item.selfStarted, item.clientId]), [
+    ["t1:request", undefined, "t1"],
+    ["t1:0", undefined, undefined],
+    ["t1:custom:0", true, undefined],
+    ["t1:1", undefined, undefined],
+  ]);
 });
 
 test("a self marker with nothing after it is not a turn; with only its message it is", () => {

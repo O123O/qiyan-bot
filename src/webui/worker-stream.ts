@@ -1,7 +1,8 @@
 import type { WebBus } from "./web-bus.ts";
 
 export type WorkerChatItem =
-  | { type: "user-message"; id: string; clientId?: string; text: string }
+  // selfStarted: a prompt neither you nor the worker wrote (mypi's own message); shown as a notice.
+  | { type: "user-message"; id: string; clientId?: string; selfStarted?: true; text: string }
   | { type: "agent-message"; id: string; text: string; phase?: string };
 
 export type WorkerChatEvent =
@@ -46,6 +47,7 @@ function mapItem(value: unknown): WorkerChatItem | undefined {
   if (item.type === "userMessage") {
     const text = inputText(item.content);
     if (!text) return undefined;
+    if (item.selfStarted === true) return { type: "user-message", id, selfStarted: true, text };
     const clientId = string(item.clientId);
     return { type: "user-message", id, ...(clientId ? { clientId } : {}), text };
   }
