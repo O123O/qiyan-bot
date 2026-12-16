@@ -252,17 +252,21 @@ Each step is its own PR with tests; the panel works at every step.
    parity test. (Done in the step-4 PR. Paged run reads and dropping `historyCache` move to step 6:
    the prompt matcher pairs runs with Cursor's transcript across the whole history, so a page
    cannot be built from its own runs alone, and the cost is to be measured before it is redesigned.)
-5. **Server `PanelTimeline`, protocol and browser together** (the client bundle ships with the
+5a. **Turn-free keys.** Live and history ids drop the turn (`u|a|e:${itemId}`), which ends the
+   duplicates that come from turn attribution (a Claude reply to a prompt it raised itself). The
+   browser's text and turn fallbacks stay until 5b, where the full reset replaces the one case
+   they still cover (a Cursor panel holding live rows across a lost run-to-turn mapping).
+5b. **Server `PanelTimeline`, protocol and browser together** (the client bundle ships with the
    server, so they change in one PR): subscribe-then-snapshot, upsert/delta/page/range-replace,
    replay-buffer coalescing and status lines out of it, and the key-only browser reducer with §6
    deleted.
 6. **Measure and soak.** Bot memory and CPU with 0, 1 and 4 panels open on long-running workers of
    each provider, before and after; live acceptance per provider.
 
-Steps 1–4 keep the id format today's browser builds (`u|a:${turnId}:${itemId}`), so each helps on
-its own where live and history already agree on the turn: Codex fully (its `item_completed` carries
-`turn_id`), Pi and Cursor mostly. Claude's duplicates come from turn attribution, so they end only at
-step 5, when the browser stops putting the turn id in the key.
+Steps 1–4 kept the id format the browser built (`u|a:${turnId}:${itemId}`), so each helped on its
+own where live and history already agreed on the turn: Codex fully (its `item_completed` carries
+`turn_id`), Pi and Cursor mostly. Duplicates from turn attribution (Claude) ended at 5a, when the key
+stopped carrying the turn id.
 
 ## Acceptance
 

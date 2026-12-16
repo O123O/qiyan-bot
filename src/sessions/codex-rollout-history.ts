@@ -246,8 +246,10 @@ function itemText(item: Record<string, unknown>): string {
 // The same id the panel gives the item live (`workerItemMessageId` in the web client): the parity
 // contract of docs/development/webui-single-timeline-design.md §1. Rows without a native item id
 // (old rollouts) keep the byte-offset id; no live twin of those can exist any more.
-const itemMessageId = (role: "you" | "worker", turnId: string, itemId: string): string =>
-  `${role === "you" ? "u" : "a"}:${turnId}:${itemId}`;
+// No turn in the key: a message's turn is display grouping only, and providers attribute a message to
+// different turns live and on reload (design §1).
+const itemMessageId = (role: "you" | "worker", itemId: string): string =>
+  `${role === "you" ? "u" : "a"}:${itemId}`;
 
 // When the item completed, as Codex recorded it; live `item/completed` carries the same value.
 function completedAt(payload: Record<string, unknown>, outer: Record<string, unknown> | undefined): number {
@@ -330,7 +332,7 @@ function parseRows(
       if (twin && native) {
         if (at > 0) twin.completedAt = at;
         if (turn && rawId) {
-          twin.id = itemMessageId("worker", turn, rawId);
+          twin.id = itemMessageId("worker", rawId);
           // The twin read first named no turn: it belongs to this one, for rollback and status too.
           twin.turnId = turn;
           rememberTurn(turn, twin.offset);
@@ -344,7 +346,7 @@ function parseRows(
     const displayTurn = turn ?? currentTurn ?? "";
     messages.push({
       // Keyed as the panel keys it live only when the record names its own turn; otherwise by offset.
-      id: turn && rawId ? itemMessageId("worker", turn, rawId) : `a:${threadId}:${offset}`,
+      id: turn && rawId ? itemMessageId("worker", rawId) : `a:${threadId}:${offset}`,
       turnId: displayTurn,
       body,
       completedAt: at,
@@ -424,7 +426,7 @@ function parseRows(
       rememberTurn(turn, row.offset, true);
       const body = stripSetup(itemText(item));
       if (body) messages.push({
-        id: itemId && string(payload.turn_id) ? itemMessageId("you", turn, itemId) : `u:${threadId}:${row.offset}`,
+        id: itemId && string(payload.turn_id) ? itemMessageId("you", itemId) : `u:${threadId}:${row.offset}`,
         turnId: turn,
         body,
         completedAt: completedAt(payload, outer),

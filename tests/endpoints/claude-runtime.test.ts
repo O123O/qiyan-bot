@@ -3033,9 +3033,8 @@ test("a fold under a seeded anchor is adopted, not dropped as a mismatch", async
 // Phase is not asserted: the stream carries a message before its stop reason settles, so the
 // live copy of a final answer can read as commentary until the transcript row replaces it.
 //
-// Scope: turns QiYan sent. A reply Claude writes to a prompt it raised itself is attributed to
-// the last QiYan turn live and to its own turn on reload, so its key still differs; that ends
-// when the server keys rows without the turn (plan step 5).
+// Scope: turns QiYan sent. A reply to a prompt Claude raised itself is covered by the test after
+// the last one in this file: it is attributed to different turns, and keyed without them.
 test("Claude live items and reloaded history give each message the same id, role, body and send id", async () => {
   const claude = new FakeClaude();
   const rt = makeRuntime(claude);
@@ -3048,7 +3047,7 @@ test("Claude live items and reloaded history give each message the same id, role
     if (event?.kind !== "item-completed" && event?.kind !== "item-started") return;
     const role = event.item.type === "user-message" ? "you" : "worker";
     live.push({
-      id: workerItemMessageId(role, event.turnId, event.item.id), role, body: event.item.text,
+      id: workerItemMessageId(role, event.item.id), role, body: event.item.text,
       ...(event.item.type === "user-message" && event.item.clientId ? { clientId: event.item.clientId } : {}),
     });
   });
@@ -3069,4 +3068,43 @@ test("Claude live items and reloaded history give each message the same id, role
 
   assert.equal(live.length, 4, "two sends and two answers streamed");
   assert.deepEqual(reloaded, live);
+});
+
+// The case turn-free keys exist for. Claude answers a prompt it raised itself (another session's
+// message) with no QiYan turn running, so the live stream attributes the reply to the last QiYan
+// turn; on reload the prompt opens a turn of its own and the reply sits in it. The key leaves the
+// turn out, so it is one message either way.
+test("a reply to a prompt Claude raised itself keeps one key live and on reload", async () => {
+  const claude = new FakeClaude();
+  const rt = makeRuntime(claude);
+  await rt.start();
+  const { thread } = await rt.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = thread.id;
+  const live: Array<{ id: string; turnId: string; body: string }> = [];
+  rt.onNotification((method, params) => {
+    const event = normalize(method, params as Record<string, unknown>);
+    if (event?.kind !== "item-completed" || event.item.type !== "agent-message") return;
+    live.push({ id: workerItemMessageId("worker", event.item.id), turnId: event.turnId, body: event.item.text });
+  });
+  await rt.request("turn/start", { threadId, clientUserMessageId: "to:web:1", input: [{ type: "text", text: "start" }] });
+  claude.answer(threadId, "started");
+  await delay(5);
+  const peerReply = claude.reply(threadId, "noted the other session's message");
+  await delay(5);
+
+  claude.seed(threadId, [
+    { type: "user", cwd: "/w", promptSource: "sdk", uuid: "to:web:1", message: { role: "user", content: "start" } },
+    { type: "assistant", cwd: "/w", uuid: "agent-0", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "started" }] } },
+    { type: "user", cwd: "/w", promptSource: "system", isMeta: true, origin: { kind: "peer" }, uuid: "peer-1",
+      message: { role: "user", content: "Another Claude session sent a message: hello" } },
+    { type: "assistant", cwd: "/w", uuid: peerReply, message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "noted the other session's message" }] } },
+  ]);
+  const page = await rt.request<{ data: unknown[] }>(
+    "thread/turns/list", { threadId, limit: 10, sortDirection: "asc", itemsView: "summary" });
+  const reloaded = workerConversationRows(page.data).filter((row) => row.role === "worker");
+
+  const liveReply = live.find((row) => row.body === "noted the other session's message")!;
+  const reloadedReply = reloaded.find((row) => row.body === "noted the other session's message")!;
+  assert.notEqual(liveReply.turnId, reloadedReply.turnId, "the two views do attribute it to different turns");
+  assert.equal(reloadedReply.id, liveReply.id);
 });

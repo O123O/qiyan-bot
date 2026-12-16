@@ -13,9 +13,9 @@ test("reconstructs all visible native user, commentary, and final messages with 
   }];
   const rows = pageWorkerConversation(turns, 20).messages;
   assert.deepEqual(rows.map((row) => [row.id, row.role, row.body, row.phase]), [
-    ["u:t1:u1", "you", "do X", undefined],
-    ["a:t1:c1", "worker", "working", "commentary"],
-    ["a:t1:a1", "worker", "did X", "final_answer"],
+    ["u:u1", "you", "do X", undefined],
+    ["a:c1", "worker", "working", "commentary"],
+    ["a:a1", "worker", "did X", "final_answer"],
   ]);
   assert.equal(rows[0]!.clientId, "client-u1");
   assert.equal(rows[0]!.completedAt, 1_700_000_000_000);
@@ -135,7 +135,7 @@ test("a self-started prompt becomes an event row, not one of yours", () => {
     items: [{ ...userMsg("p1", "Another session sent a message"), selfStarted: true }, agentMsg("a1", "noted")],
   }]);
   assert.deepEqual(rows.map((row) => [row.id, row.role, row.clientId]), [
-    ["e:t1:p1", "event", undefined],
-    ["a:t1:a1", "worker", undefined],
+    ["e:p1", "event", undefined],
+    ["a:a1", "worker", undefined],
   ]);
 });

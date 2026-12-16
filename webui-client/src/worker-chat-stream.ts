@@ -108,8 +108,10 @@ const utf8Bytes = (value: unknown): number => new TextEncoder().encode(JSON.stri
 
 // A live item's message id. History readers must produce the same id for the same item: that is
 // the parity contract (docs/development/webui-single-timeline-design.md §1), pinned per provider.
-export function workerItemMessageId(role: WorkerChatMessage["role"], turnId: string, itemId: string): string {
-  return `${role === "you" ? "u" : role === "event" ? "e" : "a"}:${turnId}:${itemId}`;
+// The turn is NOT part of it: providers attribute a message to different turns live and on reload
+// (a Claude reply to a prompt it raised itself), and every item id is already unique in its thread.
+export function workerItemMessageId(role: WorkerChatMessage["role"], itemId: string): string {
+  return `${role === "you" ? "u" : role === "event" ? "e" : "a"}:${itemId}`;
 }
 
 export type WorkerDraftCache = Map<string, WorkerChatMessage[]>;
@@ -373,7 +375,7 @@ function applyEvent(state: WorkerStreamState, envelope: WorkerEventEnvelope): Wo
     return next;
   }
   if (event.kind === "agent-message-delta") {
-    const id = workerItemMessageId("worker", event.turnId, event.itemId);
+    const id = workerItemMessageId("worker", event.itemId);
     const existing = state.messages.find((message) => message.id === id);
     if (existing && !existing.streaming) return state;
     const message: WorkerChatMessage = existing
@@ -385,7 +387,7 @@ function applyEvent(state: WorkerStreamState, envelope: WorkerEventEnvelope): Wo
   const completed = event.kind === "item-completed";
   const role = event.item.type !== "user-message" ? "worker" as const
     : event.item.selfStarted ? "event" as const : "you" as const;
-  const id = workerItemMessageId(role, event.turnId, event.item.id);
+  const id = workerItemMessageId(role, event.item.id);
   let messages = state.messages;
   const clientId = event.item.type === "user-message" ? event.item.clientId : undefined;
   const correlated = clientId
