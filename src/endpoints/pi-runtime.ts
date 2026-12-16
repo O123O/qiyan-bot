@@ -6,9 +6,9 @@ import { AppError, tagObservedOutcome } from "../core/errors.ts";
 import type { PermissionBlockedEvent } from "../app-server/managed-endpoint.ts";
 import { PiProcess, type PiEvent, type PiProcessOptions } from "../pi/rpc-process.ts";
 import {
-  agentItemId, compactionItemId, findSessionFile, GOAL_ENTRY, goalOf, hasLiveSchedule, listSessions, messageText, parseGoal,
-  readSessionEntries, saysSomething, sessionDir, terminalOf, TURN_MARKER, traceOf, turnsOf,
-  type PiEntry, type PiGoal, type PiHistoryTurn, type PiMessage, type PiSessionSummary,
+  agentItemId, compactionItemId, customItemId, findSessionFile, GOAL_ENTRY, goalOf, hasLiveSchedule, listSessions, messageText, parseGoal,
+  readSessionEntries, requestItemId, saysSomething, sessionDir, terminalOf, TURN_MARKER, traceOf, turnsOf,
+  type PiEntry, type PiGoal, type PiHistoryTurn, type PiMessage, type PiSessionSummary, visibleCustomText,
 } from "../pi/session-file.ts";
 import { carriesFinalAnswer, failureItemId, failureText, type TurnTerminal } from "./turn-terminal.ts";
 import type { EndpointLossKind, ManagedAppServerEndpoint } from "./types.ts";
@@ -103,6 +103,8 @@ interface ThreadState {
   ordinal: number;
   // User messages seen in the running turn; the first is its prompt, the rest are steers.
   userMessages: number;
+  // Visible custom messages (mypi's own) seen in the running turn, numbered as the file numbers them.
+  customs: number;
   lastAssistant?: PiMessage | undefined;
   lastTurnId?: string | undefined;
   compactions: Map<string, number>;
@@ -1030,7 +1032,37 @@ export class PiRuntime implements ManagedAppServerEndpoint {
           // The first user message of QiYan's turn is its prompt; each later one is a steer landing. A
           // run mypi started has no prompt of the owner's: each one is a steer.
           state.userMessages += 1;
-          if (state.selfTurn || state.userMessages > 1) state.steers.shift();
+          const ordinal = state.selfTurn ? state.userMessages : state.userMessages - 1;
+          const clientId = ordinal === 0 ? turnId : state.steers.shift()?.clientId;
+          // Published under the id and send id the file gives it, so the panel's pending copy is
+          // replaced by this one and a reload finds the same message.
+          const text = messageText(message);
+          if (text.length > 0) {
+            this.emit("item/completed", {
+              threadId, turnId,
+              ...(typeof message.timestamp === "number" ? { completedAtMs: message.timestamp } : {}),
+              item: {
+                type: "userMessage", id: requestItemId(turnId, ordinal), ...(clientId === undefined ? {} : { clientId }),
+                content: [{ type: "text", text, text_elements: [] }],
+              },
+            });
+          }
+          return;
+        }
+        if (message.role === "custom") {
+          // mypi's own message -- a subagent's report, a finished background command, a scheduled
+          // prompt. A notice: it is not the owner's, whatever role Pi gives it in the model's context.
+          const text = visibleCustomText(message);
+          if (text.length === 0) return;
+          this.emit("item/completed", {
+            threadId, turnId,
+            ...(typeof message.timestamp === "number" ? { completedAtMs: message.timestamp } : {}),
+            item: {
+              type: "userMessage", id: customItemId(turnId, state.customs), selfStarted: true,
+              content: [{ type: "text", text, text_elements: [] }],
+            },
+          });
+          state.customs += 1;
           return;
         }
         if (message.role !== "assistant") return;
@@ -1048,7 +1080,10 @@ export class PiRuntime implements ManagedAppServerEndpoint {
         if (!open) state.items.push(item);
         item.text = messageText(message);
         state.ordinal += 1;
-        this.emit("item/completed", { threadId, turnId, item: { ...item } });
+        this.emit("item/completed", {
+          threadId, turnId, item: { ...item },
+          ...(typeof message.timestamp === "number" ? { completedAtMs: message.timestamp } : {}),
+        });
         return;
       }
       case "tool_execution_start": {
@@ -1248,6 +1283,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     state.openItemId = undefined;
     state.ordinal = 0;
     state.userMessages = 0;
+    state.customs = 0;
     state.lastAssistant = undefined;
     state.thinking = "";
   }
@@ -1299,7 +1335,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
 
   private newState(cwd: string, threadSource: string | undefined): ThreadState {
     return {
-      cwd, busy: 0, items: [], ordinal: 0, userMessages: 0, compactions: new Map(), steers: [], steeringQueued: 0,
+      cwd, busy: 0, items: [], ordinal: 0, userMessages: 0, customs: 0, compactions: new Map(), steers: [], steeringQueued: 0,
       thinking: "", statusAt: Number.NEGATIVE_INFINITY, losses: [], goalVersion: 0, placed: new Map(),
       selfTurn: false, agentStarted: false, statuses: new Map(), ownCommands: 0,
       usage: { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0 },
