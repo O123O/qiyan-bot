@@ -140,8 +140,12 @@ export function reconstructClaudeThread(params: ReconstructClaudeThreadParams): 
       const origin = folded?.origin;
       const human = origin !== null && typeof origin === "object" && !Array.isArray(origin)
         && (origin as Record<string, unknown>).kind === "human";
-      const peer = origin !== null && typeof origin === "object" && !Array.isArray(origin)
-        && (origin as Record<string, unknown>).kind === "peer";
+      // Prompts Claude folds in on its own behalf: another session's message, or a continuation
+      // it queued itself. Shown as notices; task notifications stay out (thousands per session).
+      const originKind = origin !== null && typeof origin === "object" && !Array.isArray(origin)
+        ? (origin as Record<string, unknown>).kind
+        : undefined;
+      const peer = originKind === "peer" || originKind === "auto-continuation";
       const prompt = typeof folded?.prompt === "string" ? folded.prompt.trim() : "";
       if (!current || folded?.type !== "queued_command" || !(human || peer) || !prompt) continue;
       const foldedAt = timestampOf(folded) ?? timestampOf(record);

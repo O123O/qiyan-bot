@@ -155,6 +155,28 @@ test("a Claude snapshot row replaces its own pending message, and a row with the
   ]);
 });
 
+// A send made while a turn runs is folded into that turn: live it is keyed under its own send id,
+// on reload under the running turn and the attachment row. The send id is all that pairs them --
+// the text match that used to back this up is gone -- so it must end as one row, pending dropped.
+test("a Claude send folded into a running turn is one row live and after reload", () => {
+  let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "claude", ids.requestId), ids.subscriptionId);
+  state = addOptimisticWorkerMessage(state, "to:web:steer", "use bits", 10);
+  state = receiveWorkerEvent(state, envelope({
+    kind: "item-started", turnId: "to:web:steer", atMs: 11,
+    item: { type: "user-message", id: "to:web:steer", clientId: "to:web:steer", text: "use bits" },
+  }));
+  state = applyWorkerSnapshot(state, {
+    messages: [{
+      id: "u:to:web:running:attach-1", turnId: "to:web:running", body: "use bits", completedAt: 12, clientId: "to:web:steer",
+      terminalStatus: "inProgress", role: "you", turnOrder: 1, itemOrder: 2,
+    }],
+    hasOlder: false, terminalTurnIds: [], openTurnIds: ["to:web:running"],
+  });
+  assert.deepEqual(state.messages.map((message) => [message.clientId, message.optimistic, message.body]), [
+    ["to:web:steer", false, "use bits"],
+  ]);
+});
+
 // A prompt the worker's harness raised itself keeps its role through the reducer, so the panel
 // can show it as a notice instead of as something you said.
 test("a snapshot event row stays an event", () => {

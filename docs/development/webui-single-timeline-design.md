@@ -92,8 +92,10 @@ Keys per provider:
 - **Claude:** owner rows `clientId ?? rowUuid` (reconstruction sets `clientId = uuid` for the
   owner's own turns, which today it drops); worker rows `rowUuid:blockIndex`. Live rows carry no
   native time (the SDK stream has none, and the host's `at` is its own clock), so `at` is set only
-  by history. Phase is promoted to `final_answer` by the turn-completed event the runtime already
-  builds.
+  by history. A live row's phase can read `commentary` until its transcript row replaces it (the
+  stream carries a message before its stop reason settles); the panel renders no phase, and the
+  relay already gets the promoted phase from the turn-completed payload, so the server timeline
+  (step 5) takes phase from that payload rather than from the item.
 - **Pi:** `turnId:ordinal`, `turnId:request[:n]`, `turnId:failure`, as today, with the random ids
   removed: a self-run turn (`pi-runtime.ts` ~987) and a goal run (~680) take their id from the
   `qiyan.turn` marker (announce the turn when the marker is seen), and a rescued steer (~1170) keeps
@@ -200,6 +202,9 @@ browser across the deploy is ignored.
 - A Codex rollback (`thread_rolled_back`) has no live event; rolled-back rows leave on the next
   snapshot.
 - Claude's self-started prompts appear only from history (no live emission).
+- QiYan's own harness prompts to a Claude worker (e.g. "Your previous turn ended while waiting…")
+  are sent through the SDK like yours and indistinguishable in the transcript, so they render as
+  yours.
 - The owner's prompt of a Cursor run the SDK resumed after a dropped stream is not in the store, so
   it shows live and is absent on reload.
 
@@ -224,8 +229,8 @@ Each step is its own PR with tests; the panel works at every step.
 1. **Codex keys + parity harness.** `TimelineRow`, the parity-test helper, the Codex reader building
    rows from `item_completed` with item ids and `completed_at_ms` (per-turn format rule), remote
    helper filter to match; parity test on a real-rollout fixture.
-2. **Claude keys.** Turn-free keys, `clientId = uuid`, phase promotion, `event` role for
-   self-started prompts; parity test.
+2. **Claude keys.** `clientId = uuid`, `event` role for self-started prompts; parity test.
+   (Done in #130. Turn-free keys and live phase move to step 5.)
 3. **Pi keys.** Remove the random ids, live owner/custom rows, `event` role for mypi's own runs;
    measure the parse cache; parity test.
 4. **Cursor keys and reads.** clientId stamping including steers, paged run reads, drop

@@ -248,6 +248,8 @@ test("a prompt Claude raised itself is marked self-started and carries no send i
     { type: "user", promptSource: "sdk", uuid: "u1", origin: { kind: "human" }, message: { role: "user", content: "start" } },
     { type: "assistant", uuid: "a1", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "text", text: "working" }] } },
     { type: "attachment", uuid: "f1", attachment: { type: "queued_command", prompt: "peer note", origin: { kind: "peer" }, source_uuid: "s1" } },
+    { type: "attachment", uuid: "f2", attachment: { type: "queued_command", prompt: "continue", origin: { kind: "auto-continuation" } } },
+    { type: "attachment", uuid: "f3", attachment: { type: "queued_command", prompt: "<task-notification>x</task-notification>", origin: { kind: "task-notification" } } },
     { type: "assistant", uuid: "a2", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "done" }] } },
     { type: "user", promptSource: "system", isMeta: true, origin: { kind: "peer" }, uuid: "p1",
       message: { role: "user", content: "Another Claude session sent a message:\n<agent-message from=\"x\">hello</agent-message>" } },
@@ -260,6 +262,7 @@ test("a prompt Claude raised itself is marked self-started and carries no send i
   assert.deepEqual(users, [
     ["u1", "u1", false],
     ["f1", null, true],
+    ["f2", null, true],
     ["p1", null, true],
     ["w1", null, true],
   ]);
