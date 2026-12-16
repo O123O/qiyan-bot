@@ -91,7 +91,7 @@ export interface WebMessage {
   terminalStatus: string;
   turnOrder?: number;
   itemOrder?: number;
-  role?: "you"; // a prompt sent to the worker; absent ⇒ the worker's own reply
+  role?: "you" | "event"; // you: a prompt sent to the worker; event: one its harness raised itself; absent ⇒ the worker's own reply
   clientId?: string;
   phase?: string;
 }

@@ -149,7 +149,7 @@ function optionCells(session: Session): Array<{ name: string; label: string; val
     }];
   });
 }
-interface Msg { id?: string; turnId?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; turnOrder?: number; itemOrder?: number; }
+interface Msg { id?: string; turnId?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker" | "event"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; turnOrder?: number; itemOrder?: number; }
 type FileResult = { kind: "dir"; path: string; entries: Array<{ name: string; type: "dir" | "file" | "other" }> } | { kind: "file"; path: string; content: string; truncated: boolean; encoding: string } | { error: string };
 interface GitStatus { branch: string; ahead: number; behind: number; staged: string[]; changes: string[]; untracked: string[] }
 type Preview = { path?: string; session?: string | null } & (
@@ -819,7 +819,7 @@ export function App() {
   const shown: Msg[] = useMemo(() => {
     const streamNickname = selected ?? ASSIST_STREAM;
     const workerMessages: Msg[] = workerChat?.nickname === streamNickname ? workerChat.messages : [];
-    const assistantLive = selected === null ? workerMessages.filter((message) => message.role !== "you") : [];
+    const assistantLive = selected === null ? workerMessages.filter((message) => message.role !== "you" && message.role !== "event") : [];
     const base = selected === null
       ? mergeAssistantConversation([...history, ...(log[ASSIST] ?? [])], assistantLive)
       : [...workerMessages, ...(log[selected] ?? [])].sort((a, b) => when(a) - when(b)
@@ -1402,9 +1402,12 @@ export function App() {
               const relayWorker = presentation?.className === "worker-relay" ? m.worker : undefined;
               const open = m.turnId !== undefined && m.turnId in traces;
               const trace = open ? traces[m.turnId!]! : undefined;
-              return <div key={m.id ?? `${m.at ?? m.completedAt}-${i}`} className={`msg ${m.role === "you" ? "you" : presentation?.className ?? ""}`}
+              return <div key={m.id ?? `${m.at ?? m.completedAt}-${i}`} className={`msg ${m.role === "you" || m.role === "event" ? m.role : presentation?.className ?? ""}`}
                 onDoubleClick={relayWorker ? () => targetWorkerFromRelay(relayWorker) : undefined}>
-                <div className="when">{m.role === "you" ? "you" : m.role === "assistant"
+                <div className="when">{m.role === "you" ? "you" : m.role === "event"
+                  // Neither you nor the worker wrote this: its harness raised the prompt itself.
+                  ? `notice · ${m.completedAt ? new Date(m.completedAt).toLocaleString() : ""}`
+                  : m.role === "assistant"
                   ? relayWorker
                     ? <button type="button" className="worker-mention" title={`Message @${relayWorker}`} onClick={() => targetWorkerFromRelay(relayWorker)} onDoubleClick={(event) => event.stopPropagation()}>{presentation?.label ?? `Worker · ${relayWorker}`}</button>
                     : presentation?.label ?? "QiYan"
@@ -1414,7 +1417,7 @@ export function App() {
                     before any renderer sees it -- so a pasted config came out flush left. As
                     plain text the spaces are real spaces, which also means copying one back out
                     gives something you can paste into a terminal. Replies keep markdown. */}
-                {m.role === "you"
+                {m.role === "you" || m.role === "event"
                   ? <div className="verbatim">{m.body}</div>
                   : <div className="md"><MarkdownBody body={m.body} components={mdComponentsFor(selected ?? m.origin ?? null)} plugins={REMARK_CHAT_PLUGINS} /></div>}
                 {/* The turn's reasoning, on the LAST row of the turn -- where the answer ends
@@ -1425,7 +1428,7 @@ export function App() {
                     at all: ephemeral exec and error cards are merged into this list by
                     timestamp and carry no `turnId`, so comparing against the immediate
                     neighbour put a second toggle on a turn one of them landed inside. */}
-                {tracesEnabled && m.role !== "you" && m.turnId
+                {tracesEnabled && m.role !== "you" && m.role !== "event" && m.turnId
                   && m.turnId !== rendered.slice(i + 1).find((next) => next.turnId)?.turnId
                   && <div className="trace">
                     <button type="button" className="trace-toggle" onClick={() => toggleTrace(m.turnId!)}>

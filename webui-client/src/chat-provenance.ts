@@ -1,5 +1,5 @@
 interface AssistantMessageLike {
-  role?: "you" | "assistant" | "worker";
+  role?: "you" | "assistant" | "worker" | "event";
   worker?: string;
   origin?: string;
 }

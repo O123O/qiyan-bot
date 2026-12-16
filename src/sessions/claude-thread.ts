@@ -31,6 +31,10 @@ export interface ClaudeThreadItem {
   content?: Array<{ type: "text"; text: string; text_elements: unknown[] }>;
   text?: string;
   phase?: ClaudeMessagePhase | null;
+  // A prompt neither the owner nor the worker wrote: another Claude session's message, a
+  // scheduled wake-up, a folded peer message. Claude answers it like any prompt, so it still
+  // opens a turn, but the panel shows it as a notice rather than as something you said.
+  selfStarted?: true;
   // When this record was written. A turn carries only a start and an end, so consumers that
   // order by turn time collapse every item of a running turn onto its START -- and a message
   // you send mid-turn then sorts AFTER replies the worker writes minutes later, putting its
@@ -136,14 +140,21 @@ export function reconstructClaudeThread(params: ReconstructClaudeThreadParams): 
       const origin = folded?.origin;
       const human = origin !== null && typeof origin === "object" && !Array.isArray(origin)
         && (origin as Record<string, unknown>).kind === "human";
+      // Prompts Claude folds in on its own behalf: another session's message, or a continuation
+      // it queued itself. Shown as notices; task notifications stay out (thousands per session).
+      const originKind = origin !== null && typeof origin === "object" && !Array.isArray(origin)
+        ? (origin as Record<string, unknown>).kind
+        : undefined;
+      const peer = originKind === "peer" || originKind === "auto-continuation";
       const prompt = typeof folded?.prompt === "string" ? folded.prompt.trim() : "";
-      if (!current || folded?.type !== "queued_command" || !human || !prompt) continue;
+      if (!current || folded?.type !== "queued_command" || !(human || peer) || !prompt) continue;
       const foldedAt = timestampOf(folded) ?? timestampOf(record);
       const source = typeof folded.source_uuid === "string" && folded.source_uuid ? folded.source_uuid : null;
       current.turn.items.push({
         type: "userMessage",
         id: idOf(record) ?? `${current.turn.id}:folded:${current.turn.items.length}`,
-        clientId: source,
+        clientId: peer ? null : source,
+        ...(peer ? { selfStarted: true as const } : {}),
         content: [{ type: "text", text: prompt, text_elements: [] }],
         ...(foldedAt === undefined ? {} : { atMs: foldedAt }),
       });
@@ -161,10 +172,18 @@ export function reconstructClaudeThread(params: ReconstructClaudeThreadParams): 
       // still wins, so transcripts written by the retired one-shot path keep their ids.
       const text = visibleClaudeUserText(record.message);
       const recordAt = timestampOf(record);
+      // Claude writes a prompt it raised itself with promptSource "system"; yours come from the
+      // SDK or the CLI. Task notifications are system prompts too, but never open a turn (above).
+      const selfStarted = record.promptSource === "system";
+      // The send id. A QiYan send hands the SDK its clientUserMessageId as the row's uuid, so the
+      // uuid IS the id the live item and the panel's pending row carry: history pairs with them
+      // exactly, instead of by matching text. A CLI-typed turn's uuid pairs with nothing, harmlessly.
+      const clientId = selfStarted ? null : marker ?? idOf(record) ?? null;
       const userItem: ClaudeThreadItem = {
         type: "userMessage",
         id: idOf(record) ?? `${rowId}:user`,
-        clientId: marker ?? null,
+        clientId,
+        ...(selfStarted ? { selfStarted: true as const } : {}),
         ...(recordAt === undefined ? {} : { atMs: recordAt }),
         ...(text ? { content: [{ type: "text", text, text_elements: [] }] } : {}),
       };

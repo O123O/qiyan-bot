@@ -6,7 +6,9 @@ export interface WorkerChatMessage {
   body: string;
   completedAt: number;
   terminalStatus: string;
-  role: "you" | "worker";
+  // "event": a prompt neither you nor the worker wrote (another session's message, a scheduled
+  // wake-up). Shown as a notice. History-only today: no provider streams these live.
+  role: "you" | "worker" | "event";
   clientId?: string;
   phase?: string;
   turnOrder?: number;
@@ -48,7 +50,7 @@ export interface WorkerSnapshot {
     body: string;
     completedAt: number;
     terminalStatus: string;
-    role?: "you";
+    role?: "you" | "event";
     clientId?: string;
     phase?: string;
     turnOrder?: number;
@@ -215,18 +217,6 @@ export function addOptimisticWorkerMessage(state: WorkerStreamState, clientId: s
 
 export function removeOptimisticWorkerMessage(state: WorkerStreamState, clientId: string): WorkerStreamState {
   return { ...state, messages: state.messages.filter((message) => !(message.optimistic && message.clientId === clientId)) };
-}
-
-function matchingClaudeOptimistic(
-  state: WorkerStreamState,
-  messages: WorkerChatMessage[],
-  body: string,
-  eligible: (message: WorkerChatMessage) => boolean = () => true,
-): WorkerChatMessage | undefined {
-  if (state.provider !== "claude") return undefined;
-  return messages.find((message) => (
-    message.optimistic && message.role === "you" && message.body === body && eligible(message)
-  ));
 }
 
 function upsert(messages: WorkerChatMessage[], message: WorkerChatMessage): WorkerChatMessage[] {
@@ -398,12 +388,9 @@ function applyEvent(state: WorkerStreamState, envelope: WorkerEventEnvelope): Wo
   const clientId = event.item.type === "user-message" ? event.item.clientId : undefined;
   const correlated = clientId
     ? messages.find((message) => message.clientId === clientId && message.role === role)
-    : role === "you" && !messages.some((message) => message.id === id)
-      ? matchingClaudeOptimistic(state, messages, event.item.text)
-      : undefined;
+    : undefined;
   const correlatedIndex = correlated ? messages.indexOf(correlated) : -1;
   if (clientId) messages = messages.filter((message) => message.id === id || message.clientId !== clientId || message.role !== role);
-  else if (correlated) messages = messages.filter((message) => message.id !== correlated.id);
   const existingById = messages.find((message) => message.id === id);
   const existing = existingById ?? correlated;
   if (!completed && existingById && !existingById.streaming) return messages === state.messages ? state : { ...state, messages };
@@ -464,28 +451,14 @@ export function applyWorkerSnapshot(
   }
   const snapshotMessages = snapshot.messages.map((message): WorkerChatMessage => ({
     ...message,
-    role: message.role === "you" ? "you" : "worker",
+    role: message.role === "you" || message.role === "event" ? message.role : "worker",
     terminalStatus: open.has(message.turnId) ? liveTerminalStatus.get(message.turnId) ?? "" : message.terminalStatus,
     streaming: false,
     optimistic: false,
     live: false,
   }));
   let messages = state.messages;
-  for (const snapshotMessage of snapshotMessages) {
-    let message = snapshotMessage;
-    if (message.role === "you" && !message.clientId && !messages.some((candidate) => candidate.id === message.id)) {
-      const correlated = matchingClaudeOptimistic(state, messages, message.body, (candidate) => (
-        message.completedAt > 0 ? message.completedAt >= candidate.completedAt : open.has(message.turnId)
-      ));
-      if (correlated) {
-        messages = messages.filter((candidate) => candidate.id !== correlated.id);
-        message = {
-          ...message,
-          completedAt: correlated.completedAt,
-          ...(correlated.clientId ? { clientId: correlated.clientId } : {}),
-        };
-      }
-    }
+  for (const message of snapshotMessages) {
     if (message.clientId) messages = messages.filter((candidate) => !(candidate.optimistic && candidate.clientId === message.clientId));
     messages = mergeSnapshotMessage(messages, message);
   }

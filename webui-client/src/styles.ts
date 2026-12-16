@@ -69,6 +69,7 @@ body { margin:0; }
 .msg.you { background:var(--you); margin-left:15%; }
 .msg.qiyan { border-color:var(--qiyan-border); }
 .msg.worker-relay { border-color:var(--worker-relay-border); }
+.msg.event { background:transparent; border-style:dashed; color:var(--muted); font-size:13px; margin:0 8% 10px; }
 .msg .when { color:var(--muted); font-size:11px; margin-bottom:4px; }
 .worker-mention { padding:0; border:0; background:transparent; color:inherit; font:inherit; cursor:pointer; }
 .worker-mention:hover, .worker-mention:focus-visible { color:var(--accent); text-decoration:underline; }
