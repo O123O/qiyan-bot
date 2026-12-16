@@ -14,6 +14,9 @@ import { createHistoryScanBudget, ThreadHistoryReader } from "../../src/app-serv
 import { NativeSessionState } from "../../src/sessions/native-session-state.ts";
 import { repairActiveTurnIdentity } from "../../src/sessions/native-session-probe.ts";
 import { createTestDatabase } from "../../src/storage/database.ts";
+import { normalize } from "../../src/webui/worker-stream.ts";
+import { workerConversationRows } from "../../src/webui/worker-conversation.ts";
+import { workerItemMessageId } from "../../webui-client/src/worker-chat-stream.ts";
 
 // One fake standing in for both halves of a Claude endpoint: the host that runs turns
 // (one long-lived session per thread) and the native transcript Claude writes while they
@@ -3023,4 +3026,47 @@ test("a fold under a seeded anchor is adopted, not dropped as a mismatch", async
   assert.deepEqual(republished?.items?.map((item: any) => item.text),
     ["first background line", "two files failed"],
     "the answer the user was waiting for rides out with the report, under the turn on disk");
+});
+
+// The parity contract (docs/development/webui-single-timeline-design.md §1): every message the
+// panel sees live has the id, role, body and send id that a reload of the transcript gives it.
+// Phase is not asserted: the stream carries a message before its stop reason settles, so the
+// live copy of a final answer can read as commentary until the transcript row replaces it.
+//
+// Scope: turns QiYan sent. A reply Claude writes to a prompt it raised itself is attributed to
+// the last QiYan turn live and to its own turn on reload, so its key still differs; that ends
+// when the server keys rows without the turn (plan step 5).
+test("Claude live items and reloaded history give each message the same id, role, body and send id", async () => {
+  const claude = new FakeClaude();
+  const rt = makeRuntime(claude);
+  await rt.start();
+  const { thread } = await rt.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = thread.id;
+  const live: Array<{ id: string; role: string; body: string; clientId?: string }> = [];
+  rt.onNotification((method, params) => {
+    const event = normalize(method, params as Record<string, unknown>);
+    if (event?.kind !== "item-completed" && event?.kind !== "item-started") return;
+    const role = event.item.type === "user-message" ? "you" : "worker";
+    live.push({
+      id: workerItemMessageId(role, event.turnId, event.item.id), role, body: event.item.text,
+      ...(event.item.type === "user-message" && event.item.clientId ? { clientId: event.item.clientId } : {}),
+    });
+  });
+
+  await rt.request("turn/start", { threadId, clientUserMessageId: "to:web:1", input: [{ type: "text", text: "first question" }] });
+  claude.replyWithSettledStopReasonOnlyOnDisk(threadId, "first answer");
+  claude.complete(threadId);
+  await delay(5);
+  await rt.request("turn/start", { threadId, clientUserMessageId: "to:web:2", input: [{ type: "text", text: "second question" }] });
+  claude.answer(threadId, "second answer");
+  await delay(5);
+
+  const page = await rt.request<{ data: unknown[] }>(
+    "thread/turns/list", { threadId, limit: 10, sortDirection: "asc", itemsView: "summary" });
+  const reloaded = workerConversationRows(page.data).map((row) => ({
+    id: row.id, role: row.role, body: row.body, ...(row.clientId ? { clientId: row.clientId } : {}),
+  }));
+
+  assert.equal(live.length, 4, "two sends and two answers streamed");
+  assert.deepEqual(reloaded, live);
 });

@@ -75,8 +75,8 @@ test("a previewed markdown file keeps CommonMark semantics", async () => {
   assert.doesNotMatch(preview, /REMARK_CHAT_PLUGINS/u, "the file preview must keep CommonMark");
   // The browser test builds its own DOM, so it cannot see whether the app actually routes your
   // messages to the verbatim branch. Without this, deleting that branch passes everything.
-  assert.match(source, /m\.role === "you"\s*\n?\s*\? <div className="verbatim">\{m\.body\}<\/div>/u,
-    "your own messages must render verbatim, not through markdown");
+  assert.match(source, /m\.role === "you" \|\| m\.role === "event"\s*\n?\s*\? <div className="verbatim">\{m\.body\}<\/div>/u,
+    "your own messages, and notices the worker's harness raised, must render verbatim, not through markdown");
   assert.match(source, /: <div className="md"><MarkdownBody/u, "replies must still render markdown");
   // The render() helper above replicates the app's plugin list; pin that it has not drifted.
   assert.match(source, /const REMARK_PLUGINS = \[remarkGfm, remarkMath, remarkFilePaths\];/u);

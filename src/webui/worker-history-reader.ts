@@ -15,7 +15,7 @@ export interface WorkerHistoryMessage {
   terminalStatus: string;
   turnOrder: number;
   itemOrder: number;
-  role?: "you";
+  role?: "you" | "event";
   clientId?: string;
   phase?: string;
 }

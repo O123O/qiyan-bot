@@ -229,3 +229,39 @@ test("a folded task notification is not mistaken for a user message", () => {
 
   assert.deepEqual(turns[0]!.items.map((item) => item.type), ["userMessage"], "only the real turn-starting message");
 });
+
+// Claude's row uuid is the clientUserMessageId QiYan handed the SDK, so it is the send id the
+// live item and the panel's pending row carry. History reporting it pairs the three exactly.
+test("an owner turn's send id is its row uuid", () => {
+  const v = reconstructClaudeThread({ threadId: "t", cwd: "/w", records: [
+    { type: "user", promptSource: "sdk", uuid: "to:web:1", message: { role: "user", content: "hi" } },
+  ] });
+  assert.equal(v.turns[0]?.items[0]?.clientId, "to:web:1");
+  assert.equal(v.turns[0]?.items[0]?.selfStarted, undefined);
+});
+
+// Prompts Claude raised itself -- another session's message, a scheduled wake-up, a peer
+// message folded into a running turn -- are answered like any prompt, but nobody typed them.
+// Shapes as written by Claude Code 2.x transcripts (text redacted).
+test("a prompt Claude raised itself is marked self-started and carries no send id", () => {
+  const v = reconstructClaudeThread({ threadId: "t", cwd: "/w", records: [
+    { type: "user", promptSource: "sdk", uuid: "u1", origin: { kind: "human" }, message: { role: "user", content: "start" } },
+    { type: "assistant", uuid: "a1", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "text", text: "working" }] } },
+    { type: "attachment", uuid: "f1", attachment: { type: "queued_command", prompt: "peer note", origin: { kind: "peer" }, source_uuid: "s1" } },
+    { type: "assistant", uuid: "a2", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "done" }] } },
+    { type: "user", promptSource: "system", isMeta: true, origin: { kind: "peer" }, uuid: "p1",
+      message: { role: "user", content: "Another Claude session sent a message:\n<agent-message from=\"x\">hello</agent-message>" } },
+    { type: "assistant", uuid: "a3", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "noted" }] } },
+    { type: "user", promptSource: "system", isMeta: true, turnOrigin: "scheduled", uuid: "w1",
+      message: { role: "user", content: "keep going" } },
+  ] });
+  const users = v.turns.flatMap((turn) => turn.items.filter((item) => item.type === "userMessage"))
+    .map((item) => [item.id, item.clientId ?? null, item.selfStarted ?? false]);
+  assert.deepEqual(users, [
+    ["u1", "u1", false],
+    ["f1", null, true],
+    ["p1", null, true],
+    ["w1", null, true],
+  ]);
+  assert.deepEqual(v.turns.map((turn) => turn.id), ["u1", "p1", "w1"], "a self-raised prompt still opens its turn");
+});

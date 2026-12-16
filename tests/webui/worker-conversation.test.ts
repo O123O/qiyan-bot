@@ -126,3 +126,16 @@ test("a turn whose items carry no timestamps still orders by the turn", () => {
   }]);
   assert.deepEqual(rows.map((row) => [row.role, row.completedAt]), [["you", 1_786_000_000_000], ["worker", 1_786_000_090_000]]);
 });
+
+// A prompt the worker's harness raised itself becomes a notice row with its own id prefix, and
+// never carries a send id: nothing you sent can pair with it.
+test("a self-started prompt becomes an event row, not one of yours", () => {
+  const rows = workerConversationRows([{
+    id: "t1", status: "completed", startedAt: 1_700_000_000, completedAt: 1_700_000_005,
+    items: [{ ...userMsg("p1", "Another session sent a message"), selfStarted: true }, agentMsg("a1", "noted")],
+  }]);
+  assert.deepEqual(rows.map((row) => [row.id, row.role, row.clientId]), [
+    ["e:t1:p1", "event", undefined],
+    ["a:t1:a1", "worker", undefined],
+  ]);
+});

@@ -85,18 +85,20 @@ test("a reloaded message rejoins its live twin even when their phases disagree",
   assert.deepEqual(state.messages.map((message) => message.body), ["Yes — and it should unify more cleanly."]);
 });
 
-test("a native Claude user event replaces the oldest exact pending message without a client marker", () => {
+// Claude's row uuid IS the send id, so a pending message pairs with its own native row by id.
+// Text decides nothing: two pending sends of the same words stay two until each row arrives.
+test("a native Claude user event replaces only the pending message with its send id", () => {
   let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "claude", ids.requestId), ids.subscriptionId);
   state = addOptimisticWorkerMessage(state, "to:web:first", "repeat", 10);
   state = addOptimisticWorkerMessage(state, "to:web:second", "repeat", 11);
   state = receiveWorkerEvent(state, envelope({
-    kind: "item-started", turnId: "native", atMs: 12,
-    item: { type: "user-message", id: "u1", text: "repeat" },
+    kind: "item-started", turnId: "to:web:second", atMs: 12,
+    item: { type: "user-message", id: "to:web:second", clientId: "to:web:second", text: "repeat" },
   }));
 
   assert.deepEqual(state.messages.map((message) => [message.id, message.clientId, message.optimistic]), [
-    ["u:native:u1", "to:web:first", false],
-    ["optimistic:to:web:second", "to:web:second", true],
+    ["optimistic:to:web:first", "to:web:first", true],
+    ["u:to:web:second:to:web:second", "to:web:second", false],
   ]);
 });
 
@@ -125,32 +127,46 @@ test("the status line is cleared when its own turn ends", () => {
   assert.equal(state.status, undefined);
 });
 
-test("a new Claude snapshot row replaces its pending message but an older identical row does not", () => {
+test("a Claude snapshot row replaces its own pending message, and a row with the same text does not", () => {
   let state = beginWorkerSubscription("worker", "claude", ids.requestId);
   state = addOptimisticWorkerMessage(state, "to:web:pending", "repeat", 10);
   state = applyWorkerSnapshot(state, {
     messages: [{
-      id: "u:old:u1", turnId: "old", body: "repeat", completedAt: 5,
-      terminalStatus: "inProgress", role: "you", turnOrder: 1, itemOrder: 1,
+      id: "u:old:old", turnId: "old", body: "repeat", completedAt: 5, clientId: "old",
+      terminalStatus: "completed", role: "you", turnOrder: 1, itemOrder: 1,
     }],
-    hasOlder: false, terminalTurnIds: [], openTurnIds: ["old"],
+    hasOlder: false, terminalTurnIds: ["old"], openTurnIds: [],
   });
   assert.deepEqual(state.messages.map((message) => [message.id, message.optimistic]), [
-    ["u:old:u1", false],
+    ["u:old:old", false],
     ["optimistic:to:web:pending", true],
   ]);
 
   state = applyWorkerSnapshot(state, {
     messages: [{
-      id: "u:new:u1", turnId: "new", body: "repeat", completedAt: 12,
+      id: "u:to:web:pending:to:web:pending", turnId: "to:web:pending", body: "repeat", completedAt: 12, clientId: "to:web:pending",
       terminalStatus: "inProgress", role: "you", turnOrder: 2, itemOrder: 1,
     }],
-    hasOlder: false, terminalTurnIds: [], openTurnIds: ["new"],
+    hasOlder: false, terminalTurnIds: [], openTurnIds: ["to:web:pending"],
   });
   assert.deepEqual(state.messages.map((message) => [message.id, message.clientId, message.optimistic]), [
-    ["u:old:u1", undefined, false],
-    ["u:new:u1", "to:web:pending", false],
+    ["u:old:old", "old", false],
+    ["u:to:web:pending:to:web:pending", "to:web:pending", false],
   ]);
+});
+
+// A prompt the worker's harness raised itself keeps its role through the reducer, so the panel
+// can show it as a notice instead of as something you said.
+test("a snapshot event row stays an event", () => {
+  let state = beginWorkerSubscription("worker", "claude", ids.requestId);
+  state = applyWorkerSnapshot(state, {
+    messages: [{
+      id: "e:t1:r1", turnId: "t1", body: "Another Claude session sent a message", completedAt: 5,
+      terminalStatus: "completed", role: "event", turnOrder: 1, itemOrder: 0,
+    }],
+    hasOlder: false, terminalTurnIds: ["t1"], openTurnIds: [],
+  });
+  assert.deepEqual(state.messages.map((message) => [message.id, message.role]), [["e:t1:r1", "event"]]);
 });
 
 // An agent message streamed while the session believed a stale turn was still running carries

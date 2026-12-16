@@ -6,7 +6,7 @@ import { Buffer } from "node:buffer";
 export interface WorkerConvoRow {
   id: string;
   turnId: string;
-  role: "you" | "worker";
+  role: "you" | "worker" | "event";
   body: string;
   completedAt: number;
   terminalStatus: string;
@@ -37,7 +37,7 @@ const userInputText = (content: unknown): string => Array.isArray(content)
 
 const stripSetup = (text: string): string => text.replace(/^\s*<environment_context>[\s\S]*?<\/environment_context>\s*/iu, "").trim();
 
-type NativeItem = { type?: string; id?: string; clientId?: string | null; text?: string; phase?: string | null; content?: unknown; itemOrder?: number; atMs?: number };
+type NativeItem = { type?: string; id?: string; clientId?: string | null; selfStarted?: boolean; text?: string; phase?: string | null; content?: unknown; itemOrder?: number; atMs?: number };
 type NativeTurn = { id?: string; status?: string; startedAt?: number | null; completedAt?: number | null; items?: NativeItem[]; turnOrder?: number };
 
 export function openWorkerTurnIds(turns: readonly unknown[]): string[] {
@@ -120,6 +120,11 @@ export function workerConversationRows(turns: readonly unknown[]): WorkerConvoRo
       if (item.type === "userMessage") {
         const body = stripSetup(userInputText(item.content));
         if (!body) return;
+        // A prompt the worker's harness raised itself is a notice, not a message from you.
+        if (item.selfStarted === true) {
+          rows.push({ id: `e:${turnId}:${itemId}`, turnId, role: "event", body, completedAt: itemAt || startedMs, terminalStatus: status, turnOrder: stableTurnOrder, itemOrder: stableItemOrder });
+          return;
+        }
         const clientId = typeof item.clientId === "string" && item.clientId ? item.clientId : undefined;
         rows.push({ id: `u:${turnId}:${itemId}`, turnId, role: "you", body, completedAt: itemAt || startedMs, terminalStatus: status, turnOrder: stableTurnOrder, itemOrder: stableItemOrder, ...(clientId ? { clientId } : {}) });
         return;

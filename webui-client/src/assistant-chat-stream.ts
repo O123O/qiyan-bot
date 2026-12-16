@@ -4,7 +4,7 @@ export interface AssistantConversationMessage {
   completedAt?: number;
   turnId?: string;
   phase?: string;
-  role?: "you" | "assistant" | "worker";
+  role?: "you" | "assistant" | "worker" | "event";
 }
 
 function deduplicate<T extends AssistantConversationMessage>(messages: readonly T[]): T[] {

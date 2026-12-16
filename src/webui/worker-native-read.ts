@@ -130,7 +130,7 @@ export async function readReadyWorkerTurns(
       messages: conversation.messages.map((row) => ({
         id: row.id, turnId: row.turnId, body: row.body, completedAt: row.completedAt,
         terminalStatus: row.terminalStatus, turnOrder: row.turnOrder, itemOrder: row.itemOrder,
-        ...(row.role === "you" ? { role: "you" as const } : {}),
+        ...(row.role === "worker" ? {} : { role: row.role }),
         ...(row.clientId ? { clientId: row.clientId } : {}),
         ...(row.phase ? { phase: row.phase } : {}),
       })),
