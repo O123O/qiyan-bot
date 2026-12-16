@@ -7,6 +7,7 @@ import {
   applyWorkerSnapshot,
   beginWorkerHistory,
   beginWorkerSubscription,
+  failWorkerHistory,
   receiveWorkerEvent,
   receiveWorkerState,
   removeOptimisticWorkerMessage,
@@ -169,7 +170,7 @@ test("a seq gap reads the newest page and replaces the range it covers", () => {
   state = beginWorkerHistory(state, true).state;
   const atSeq = state.lastSeq;
   state = receiveWorkerEvent(state, envelope({ kind: "item-completed", turnId: "t2", item: { type: "agent-message", id: "after-read", text: "newer than the page" } }, { seq: atSeq + 1 }));
-  state = applyWorkerSnapshot(state, snapshot([row("a:earlier", 9), row("a:kept", 11), row("a:new", 12)], { atSeq, hasOlder: true }));
+  state = applyWorkerSnapshot(state, snapshot([row("a:earlier", 9), row("a:kept", 11), row("a:new", 12)], { atSeq, hasOlder: true, openTurnIds: ["t"] }));
   assert.deepEqual(state.messages.map((message) => message.id), [
     "a:scrolled-back", "a:earlier", "a:kept", "a:new", "a:writing", "optimistic:pending", "a:after-read",
   ]);
@@ -285,4 +286,65 @@ test("the panel reloads only on a subscribe, a gap or a dead cursor -- never on 
   const source = await readFile(new URL("../../webui-client/src/App.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(source, /RECOVERY_RETRY_MS|scheduleCompletionReloads|Recovery|WorkerDraft/u);
   assert.match(source, /m\.type === "worker\/state"/u);
+});
+
+test("a turn's end stops its streaming rows and owes one merge-only newest read", () => {
+  let state = opened();
+  state = receiveWorkerEvent(state, envelope({ kind: "agent-message-delta", turnId: "turn", itemId: "cut", delta: "interrupted mid" }));
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "turn", status: "interrupted" }));
+  assert.deepEqual(state.messages.map((message) => [message.streaming, message.terminalStatus]), [[false, "interrupted"]]);
+  assert.equal(state.reloadPending, true);
+  assert.equal(state.replacePending, false);
+  state = applyWorkerSnapshot(beginWorkerHistory(state, true).state, snapshot([row("e:self", 9, { role: "event", body: "raised itself" })], { atSeq: state.lastSeq }));
+  assert.deepEqual(state.messages.map((message) => message.id), ["e:self", "a:cut"], "merged, nothing removed");
+});
+
+test("a replace drops a streaming row whose turn the page shows finished", () => {
+  let state = opened();
+  state = receiveWorkerEvent(state, envelope({ kind: "agent-message-delta", turnId: "done", itemId: "cut", delta: "never written" }));
+  state = receiveWorkerEvent(state, envelope({ kind: "agent-message-delta", turnId: "running", itemId: "live", delta: "still going" }));
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-started", turnId: "x" }, { seq: state.lastSeq + 2 }));
+  state = applyWorkerSnapshot(beginWorkerHistory(state, true).state, snapshot([], { atSeq: state.lastSeq, openTurnIds: ["running"], terminalTurnIds: ["done"] }));
+  assert.deepEqual(state.messages.map((message) => message.id), ["a:live"]);
+});
+
+test("a new subscription or a discontinuity replaces every row, older pages included", () => {
+  let state = opened("cursor", { hasOlder: true, nextCursor: "c1" });
+  state = applyWorkerSnapshot(state, snapshot([row("a:run-1:0", 1)], { hasOlder: true, nextCursor: "c2" }), "c1");
+  state = applyWorkerSnapshot(state, snapshot([row("a:turn-9:0", 9)], { hasOlder: true, nextCursor: "c1" }));
+  state = receiveWorkerEvent(state, envelope({ kind: "stream-discontinuity" }));
+  state = applyWorkerSnapshot(beginWorkerHistory(state, true).state, snapshot([row("a:run-9:0", 9)], { atSeq: state.lastSeq, hasOlder: true, nextCursor: "fresh" }));
+  assert.deepEqual(state.messages.map((message) => message.id), ["a:run-9:0"]);
+  assert.equal(state.olderCursor, "fresh", "paging restarts from the new page");
+});
+
+test("a range replace keeps rows from older pages even when their time sorts inside the range", () => {
+  let state = opened("codex", { hasOlder: true, nextCursor: "c1" });
+  // Codex pages by byte offset: an older page can hold a row completed after the newest page's first.
+  state = applyWorkerSnapshot(state, snapshot([row("a:late-older", 50)], { hasOlder: false }), "c1");
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-started", turnId: "x" }, { seq: 5 }));
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-started", turnId: "y" }, { seq: 7 }));
+  state = applyWorkerSnapshot(beginWorkerHistory(state, true).state, snapshot([row("a:new", 40), row("a:newer", 60)], { atSeq: 7, hasOlder: true }));
+  assert.deepEqual(state.messages.map((message) => message.id), ["a:new", "a:late-older", "a:newer"]);
+});
+
+test("a failed newest read stays owed for a bounded number of retries", () => {
+  let state = opened();
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    state = beginWorkerHistory(state, true).state;
+    state = failWorkerHistory(state, true);
+    assert.equal(state.reloadPending, attempt < 3, `attempt ${attempt}`);
+  }
+  assert.equal(failWorkerHistory(beginWorkerHistory(state, false).state, false).reloadPending, false, "an older page is not retried");
+  state = applyWorkerSnapshot(beginWorkerHistory(state, true).state, snapshot([]));
+  assert.equal(state.reloadFailures, 0);
+});
+
+test("a replacing page clears a status line whose turn it shows finished", () => {
+  let state = opened("cursor");
+  state = receiveWorkerState(state, stateEvent({ kind: "status-updated", turnId: "t", text: "working", atMs: 1 }));
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-started", turnId: "x" }, { seq: 3 }));
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-started", turnId: "y" }, { seq: 5 }));
+  state = applyWorkerSnapshot(beginWorkerHistory(state, true).state, snapshot([], { atSeq: 5, terminalTurnIds: ["t"] }));
+  assert.equal(state.status, undefined);
 });

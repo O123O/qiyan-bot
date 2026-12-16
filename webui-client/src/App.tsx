@@ -38,7 +38,7 @@ import {
   applyWorkerSnapshot,
   beginWorkerHistory,
   beginWorkerSubscription,
-  finishWorkerHistory,
+  failWorkerHistory,
   receiveWorkerEvent,
   receiveWorkerState,
   removeOptimisticWorkerMessage,
@@ -493,9 +493,11 @@ export function App() {
         // a live worker moves constantly. Re-read the newest page for a fresh one -- once: a worker
         // writing steadily can fail that read the same way, and retrying without a ceiling spins.
         const stale = !retried && (reason.includes("cursor is stale") || reason.includes("transcript changed during"));
-        replaceWorker(stale ? resetWorkerHistory(latest) : finishWorkerHistory(latest));
+        const failed = stale ? resetWorkerHistory(latest) : failWorkerHistory(latest, before === undefined);
+        replaceWorker(failed);
         if (stale) queueMicrotask(() => { void workerPageLoaderRef.current?.(nickname, subscriptionId, undefined, true); });
-        else if (!abort.signal.aborted) push(nickname, { role: "assistant", body: `Error: ${reason}`, at: Date.now() });
+        // One report per run of failures: a newest read is retried, and each retry would say it again.
+        else if (!abort.signal.aborted && failed.reloadFailures <= 1) push(nickname, { role: "assistant", body: `Error: ${reason}`, at: Date.now() });
       }
     } finally {
       if (workerHistoryAbortRef.current === abort) workerHistoryAbortRef.current = null;

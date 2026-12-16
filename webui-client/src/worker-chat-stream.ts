@@ -21,6 +21,10 @@ export interface WorkerChatMessage {
   // that began before this seq is older than the row and must not overwrite it.
   seq: number;
   pos?: WorkerRowPosition;
+  // Read from a page older than the newest. A newest page's range is decided by position, and an
+  // older page's rows are not always ordered by it (Codex pages by byte offset, sorted by time), so
+  // only a full reset removes them.
+  older?: true;
   arrival: number;
 }
 
@@ -100,6 +104,12 @@ export interface WorkerStreamState {
   // The next newest page replaces the rows in the range it covers instead of merging into them,
   // because events were missed and rows they would have changed or removed cannot be trusted.
   replacePending: boolean;
+  // ...and replaces every row, older pages included: after a new subscription or a discontinuity
+  // the runtime may key the same messages differently (a Cursor run re-keyed before a restart).
+  replaceAll: boolean;
+  // Newest reads that failed in a row. Retried up to MAX_RELOAD_FAILURES, then left to the next
+  // subscribe, gap or completed turn.
+  reloadFailures: number;
   // Live count of the work Claude started for itself. Session-scoped, not turn-scoped: it
   // outlives the turn that began it, so it is not part of the message list.
   tasks?: { background: number; subagents: number; descriptions: string[] };
@@ -113,6 +123,7 @@ export interface WorkerStreamState {
 }
 
 const MAX_ACTIVE_MESSAGES = 1_000;
+const MAX_RELOAD_FAILURES = 3;
 const MAX_ACTIVE_MESSAGE_BYTES = 4 * 1024 * 1024;
 const MAX_ACTIVE_MESSAGE_BODY_BYTES = 512 * 1024;
 const LIVE_TRUNCATION_MARKER = "[earlier live output truncated by Web UI]\n";
@@ -141,7 +152,7 @@ export function beginWorkerSubscription(
   }
   return {
     nickname, mappingId, provider, requestId, lastSeq: 0, messages: [], arrivals: 0,
-    reloadPending: false, replacePending: false,
+    reloadPending: false, replacePending: false, replaceAll: false, reloadFailures: 0,
     historyInFlight: false, historyLoaded: false, hasOlder: false, olderCursor: undefined,
   };
 }
@@ -158,7 +169,7 @@ export function acknowledgeWorkerSubscription(
   if (mappingId !== state.mappingId) {
     return {
       ...base, mappingId, subscriptionId, lastSeq: 0, messages: [],
-      reloadPending: true, replacePending: false,
+      reloadPending: true, replacePending: false, replaceAll: false, reloadFailures: 0,
       historyInFlight: false, historyLoaded: false, hasOlder: false, olderCursor: undefined,
     };
   }
@@ -170,7 +181,7 @@ export function acknowledgeWorkerSubscription(
   return {
     ...base, subscriptionId, lastSeq: 0,
     messages: state.messages.map((message) => message.seq === 0 ? message : { ...message, seq: 0 }),
-    reloadPending: true, replacePending: true,
+    reloadPending: true, replacePending: true, replaceAll: true,
   };
 }
 
@@ -179,8 +190,11 @@ export function beginWorkerHistory(state: WorkerStreamState, newest: boolean): {
   return { state: { ...state, historyInFlight: true, ...(newest ? { reloadPending: false } : {}) }, started: true };
 }
 
-export function finishWorkerHistory(state: WorkerStreamState): WorkerStreamState {
-  return { ...state, historyInFlight: false };
+// A read that failed. A failed newest read is still owed, and is retried a bounded number of times.
+export function failWorkerHistory(state: WorkerStreamState, newest: boolean): WorkerStreamState {
+  if (!newest) return { ...state, historyInFlight: false };
+  const reloadFailures = state.reloadFailures + 1;
+  return { ...state, historyInFlight: false, reloadFailures, reloadPending: state.reloadPending || reloadFailures < MAX_RELOAD_FAILURES };
 }
 
 // A paging cursor the server can no longer honour (the window it pinned has moved). Forget it,
@@ -236,16 +250,19 @@ function capMessageBody(message: WorkerChatMessage): WorkerChatMessage {
 }
 
 function applyEvent(state: WorkerStreamState, event: WorkerChatEvent, seq: number): WorkerStreamState {
-  if (event.kind === "stream-discontinuity") return { ...state, reloadPending: true, replacePending: true };
+  if (event.kind === "stream-discontinuity") return { ...state, reloadPending: true, replacePending: true, replaceAll: true };
   if (event.kind === "turn-started") return state;
   if (event.kind === "turn-completed") {
     const terminalStatus = event.status ?? "completed";
     // The status line dies with its turn. Leaving it up would show a finished worker still
     // "analyzing the mismatch script", which is worse than showing nothing.
     const { status: _ended, ...withoutStatus } = state;
+    // A message the turn ended in the middle of is not still streaming. One newest read (merge,
+    // not replace) then brings what only the record has: a self-raised prompt, a follow-up run.
     return {
       ...(state.status?.turnId === event.turnId ? withoutStatus : state),
-      messages: state.messages.map((message) => message.turnId === event.turnId ? { ...message, terminalStatus } : message),
+      messages: state.messages.map((message) => message.turnId === event.turnId ? { ...message, terminalStatus, streaming: false } : message),
+      reloadPending: true, reloadFailures: 0,
     };
   }
   if (event.kind === "agent-message-delta") {
@@ -339,6 +356,7 @@ export function applyWorkerSnapshot(state: WorkerStreamState, snapshot: WorkerSn
   // Replace only if nothing went missing again while this page was read: that page predates the
   // new gap, and the next read will do the replacing.
   const replacing = newest && state.replacePending && !state.reloadPending;
+  const replaceAll = replacing && state.replaceAll;
   let messages = [...state.messages];
   let arrivals = state.arrivals;
   const covered = new Set<string>();
@@ -354,13 +372,14 @@ export function applyWorkerSnapshot(state: WorkerStreamState, snapshot: WorkerSn
     if (existing && !existing.optimistic && existing.seq > atSeq) {
       // The panel heard about this row after the read began: its content is newer than the page's.
       message = { ...existing, id: row.id, pos, completedAt: row.completedAt || existing.completedAt };
+      if (newest) delete message.older;
     } else {
       if (!existing) arrivals += 1;
       message = {
         id: row.id, turnId: row.turnId, body: row.body, completedAt: row.completedAt,
         terminalStatus: open.has(row.turnId) ? existing?.terminalStatus ?? "" : row.terminalStatus,
         role, ...(row.clientId ? { clientId: row.clientId } : {}), ...(row.phase ? { phase: row.phase } : {}),
-        streaming: false, optimistic: false, seq: 0, pos, arrival: existing?.arrival ?? arrivals,
+        streaming: false, optimistic: false, seq: 0, pos, ...(newest ? {} : { older: true as const }), arrival: existing?.arrival ?? arrivals,
       };
     }
     covered.add(message.id);
@@ -374,20 +393,26 @@ export function applyWorkerSnapshot(state: WorkerStreamState, snapshot: WorkerSn
   if (replacing) {
     // The page is the truth for its range: rows in it that the page lacks are gone (a rollback, a
     // live row never written), and live-only rows the panel heard of before the read began would be
-    // in it if they had been kept. Rows older than the range -- pages scrolled back to -- stay.
-    const start = snapshot.hasOlder ? rangeStart : undefined;
+    // in it if they had been kept. Rows older than the range -- pages scrolled back to -- stay,
+    // unless the whole timeline is being replaced.
+    const start = snapshot.hasOlder && !replaceAll ? rangeStart : undefined;
     messages = messages.filter((message) => {
       if (covered.has(message.id) || message.optimistic || message.seq > atSeq) return true;
-      if (message.pos) return start !== undefined && comparePosition(message.pos, start) < 0;
-      // A message still streaming on this subscription may not be written yet; dropping it would
-      // restart it from the next delta.
-      return message.streaming && message.seq > 0;
+      if (message.pos) return start !== undefined && (Boolean(message.older) || comparePosition(message.pos, start) < 0);
+      // A message still streaming in a turn still running may not be written yet; dropping it
+      // would restart it from the next delta.
+      return message.streaming && message.seq > 0 && open.has(message.turnId);
     });
   }
-  const resetCursor = !state.historyLoaded || !newest;
+  const resetCursor = !state.historyLoaded || !newest || replaceAll;
+  // A status line whose turn the replacing page shows finished lost its turn-completed.
+  const { status: _ended, ...withoutStatus } = state;
+  const base = replacing && state.status && snapshot.terminalTurnIds.includes(state.status.turnId) ? withoutStatus : state;
   return {
-    ...state, arrivals, messages: capMessages(messages.sort(compareMessages)),
+    ...base, arrivals, messages: capMessages(messages.sort(compareMessages)),
     replacePending: replacing ? false : state.replacePending,
+    replaceAll: replacing ? false : state.replaceAll,
+    reloadFailures: newest ? 0 : state.reloadFailures,
     historyInFlight: false, historyLoaded: true,
     hasOlder: resetCursor ? snapshot.hasOlder : state.hasOlder,
     olderCursor: resetCursor ? snapshot.nextCursor : state.olderCursor,

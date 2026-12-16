@@ -66,7 +66,7 @@ test("a stale history cursor self-heals instead of reporting", async () => {
   assert.match(source, /stale \? resetWorkerHistory\(latest\)/u, "the dead cursor is dropped");
   assert.match(source, /if \(stale\) queueMicrotask\(\(\) => \{ void workerPageLoaderRef\.current\?\.\(nickname, subscriptionId, undefined, true\); \}\);/u,
     "and the newest page is re-read, marked as the one permitted retry");
-  assert.match(source, /else if \(!abort\.signal\.aborted\) push\(nickname, \{ role: "assistant", body: `Error: \$\{reason\}`/u,
+  assert.match(source, /else if \(!abort\.signal\.aborted && failed\.reloadFailures <= 1\) push\(nickname, \{ role: "assistant", body: `Error: \$\{reason\}`/u,
     "other errors are still reported");
 });
 

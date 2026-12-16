@@ -220,6 +220,15 @@ browser across the deploy is ignored.
   yours.
 - The owner's prompt of a Cursor run the SDK resumed after a dropped stream is not in the store, so
   it shows live and is absent on reload.
+- Rows the record has and the live stream never carried (a Claude self-raised prompt, a Pi message
+  while idle, a Cursor follow-up run) appear at the next newest read: on subscribe, after a gap, or
+  the one merge-only read each completed turn triggers.
+- A panel opened in the middle of a streamed message shows it from the next delta until the item
+  completes.
+- Display order is the history reader's `[completedAt, turnOrder, itemOrder]`. Codex pages by byte
+  offset, so in the rare case its record completes items out of order, rows from different pages
+  can sort by time against the record's order. A range replace never removes a row from an older
+  page for that reason; only a full reset (new subscription, discontinuity) does.
 
 ## Failure catalogue the design must pass
 
