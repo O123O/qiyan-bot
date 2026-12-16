@@ -503,7 +503,9 @@ export function App() {
       if (workerHistoryAbortRef.current === abort) workerHistoryAbortRef.current = null;
       const latest = workerRef.current;
       if (latest?.nickname === nickname && latest.subscriptionId === subscriptionId && latest.reloadPending && !latest.historyInFlight) {
-        queueMicrotask(() => { void workerPageLoaderRef.current?.(nickname, subscriptionId); });
+        // A retry after a failure waits a little: a busy shared or ssh read clears in moments, not microseconds.
+        const delay = latest.reloadFailures === 0 ? 0 : latest.reloadFailures === 1 ? 500 : 2_000;
+        window.setTimeout(() => { void workerPageLoaderRef.current?.(nickname, subscriptionId); }, delay);
       }
     }
     return true;

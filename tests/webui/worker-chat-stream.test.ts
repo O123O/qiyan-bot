@@ -348,3 +348,16 @@ test("a replacing page clears a status line whose turn it shows finished", () =>
   state = applyWorkerSnapshot(beginWorkerHistory(state, true).state, snapshot([], { atSeq: 5, terminalTurnIds: ["t"] }));
   assert.equal(state.status, undefined);
 });
+
+test("a turn ending during a replacing read does not postpone the replace", () => {
+  let state = opened();
+  state = applyWorkerSnapshot(state, snapshot([row("a:rolled-back", 1)]));
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-started", turnId: "x" }, { seq: 3 }));
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-started", turnId: "y" }, { seq: 5 }));
+  state = beginWorkerHistory(state, true).state;
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "y" }, { seq: 6 }));
+  state = applyWorkerSnapshot(state, snapshot([], { atSeq: 5 }));
+  assert.deepEqual(state.messages, []);
+  assert.equal(state.replacePending, false);
+  assert.equal(state.reloadPending, true, "the completed turn's read is still owed");
+});

@@ -107,6 +107,9 @@ export interface WorkerStreamState {
   // ...and replaces every row, older pages included: after a new subscription or a discontinuity
   // the runtime may key the same messages differently (a Cursor run re-keyed before a restart).
   replaceAll: boolean;
+  // Events were missed since the newest read in flight began: that page cannot do the replacing.
+  // Not set by a completed turn, whose read is owed but which missed nothing.
+  missedDuringRead: boolean;
   // Newest reads that failed in a row. Retried up to MAX_RELOAD_FAILURES, then left to the next
   // subscribe, gap or completed turn.
   reloadFailures: number;
@@ -152,7 +155,7 @@ export function beginWorkerSubscription(
   }
   return {
     nickname, mappingId, provider, requestId, lastSeq: 0, messages: [], arrivals: 0,
-    reloadPending: false, replacePending: false, replaceAll: false, reloadFailures: 0,
+    reloadPending: false, replacePending: false, replaceAll: false, missedDuringRead: false, reloadFailures: 0,
     historyInFlight: false, historyLoaded: false, hasOlder: false, olderCursor: undefined,
   };
 }
@@ -169,25 +172,25 @@ export function acknowledgeWorkerSubscription(
   if (mappingId !== state.mappingId) {
     return {
       ...base, mappingId, subscriptionId, lastSeq: 0, messages: [],
-      reloadPending: true, replacePending: false, replaceAll: false, reloadFailures: 0,
+      reloadPending: true, replacePending: false, replaceAll: false, missedDuringRead: true, reloadFailures: 0,
       historyInFlight: false, historyLoaded: false, hasOlder: false, olderCursor: undefined,
     };
   }
   if (replay.resumed && !replay.replayGap) return { ...base, subscriptionId };
   if (replay.resumed) {
-    return { ...base, subscriptionId, lastSeq: replay.latestSeq ?? state.lastSeq, reloadPending: true, replacePending: true };
+    return { ...base, subscriptionId, lastSeq: replay.latestSeq ?? state.lastSeq, reloadPending: true, replacePending: true, missedDuringRead: true };
   }
   // A new subscription numbers from 1 again: no seq this panel holds means anything against it.
   return {
     ...base, subscriptionId, lastSeq: 0,
     messages: state.messages.map((message) => message.seq === 0 ? message : { ...message, seq: 0 }),
-    reloadPending: true, replacePending: true, replaceAll: true,
+    reloadPending: true, replacePending: true, replaceAll: true, missedDuringRead: true,
   };
 }
 
 export function beginWorkerHistory(state: WorkerStreamState, newest: boolean): { state: WorkerStreamState; started: boolean } {
   if (state.historyInFlight) return { state, started: false };
-  return { state: { ...state, historyInFlight: true, ...(newest ? { reloadPending: false } : {}) }, started: true };
+  return { state: { ...state, historyInFlight: true, ...(newest ? { reloadPending: false, missedDuringRead: false } : {}) }, started: true };
 }
 
 // A read that failed. A failed newest read is still owed, and is retried a bounded number of times.
@@ -250,7 +253,7 @@ function capMessageBody(message: WorkerChatMessage): WorkerChatMessage {
 }
 
 function applyEvent(state: WorkerStreamState, event: WorkerChatEvent, seq: number): WorkerStreamState {
-  if (event.kind === "stream-discontinuity") return { ...state, reloadPending: true, replacePending: true, replaceAll: true };
+  if (event.kind === "stream-discontinuity") return { ...state, reloadPending: true, replacePending: true, replaceAll: true, missedDuringRead: true };
   if (event.kind === "turn-started") return state;
   if (event.kind === "turn-completed") {
     const terminalStatus = event.status ?? "completed";
@@ -329,7 +332,7 @@ export function receiveWorkerEvent(state: WorkerStreamState, envelope: WorkerEve
   const first = Number.isSafeInteger(envelope.firstSeq) && envelope.firstSeq! <= envelope.seq ? envelope.firstSeq! : envelope.seq;
   const gap = state.lastSeq > 0 && first !== state.lastSeq + 1;
   return gap
-    ? { ...next, lastSeq: envelope.seq, reloadPending: true, replacePending: true }
+    ? { ...next, lastSeq: envelope.seq, reloadPending: true, replacePending: true, missedDuringRead: true }
     : { ...next, lastSeq: envelope.seq };
 }
 
@@ -355,7 +358,7 @@ export function applyWorkerSnapshot(state: WorkerStreamState, snapshot: WorkerSn
   const open = new Set(snapshot.openTurnIds);
   // Replace only if nothing went missing again while this page was read: that page predates the
   // new gap, and the next read will do the replacing.
-  const replacing = newest && state.replacePending && !state.reloadPending;
+  const replacing = newest && state.replacePending && !state.missedDuringRead;
   const replaceAll = replacing && state.replaceAll;
   let messages = [...state.messages];
   let arrivals = state.arrivals;
