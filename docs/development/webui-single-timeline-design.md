@@ -242,8 +242,10 @@ Each step is its own PR with tests; the panel works at every step.
    cache; parity test. (Done in the step-3 PR. The "random ids" mostly do not diverge: a goal run and
    a rescued steer start through `startRun`, which writes that id as the turn marker, and a self run
    takes its marker's id. The exception, a run with no marker at all, is in §7.)
-4. **Cursor keys and reads.** clientId stamping including steers, paged run reads, drop
-   `historyCache`; parity test.
+4. **Cursor keys.** clientId stamping (prompt, steers, a steer's follow-up run), live owner rows;
+   parity test. (Done in the step-4 PR. Paged run reads and dropping `historyCache` move to step 6:
+   the prompt matcher pairs runs with Cursor's transcript across the whole history, so a page
+   cannot be built from its own runs alone, and the cost is to be measured before it is redesigned.)
 5. **Server `PanelTimeline`, protocol and browser together** (the client bundle ships with the
    server, so they change in one PR): subscribe-then-snapshot, upsert/delta/page/range-replace,
    replay-buffer coalescing and status lines out of it, and the key-only browser reducer with §6

@@ -87,6 +87,12 @@ interface ThreadState {
   // for those until the panel is reopened. The durable fix is a relay keyed on what the store
   // owns, which is a change of its own.
   runTurnIds: Map<string, string>;
+  // The send ids of the messages QiYan put into a turn after its prompt, in order, keyed by turn
+  // id: history numbers them `turn:request:n` and stamps the nth with the nth id, so the panel pairs
+  // its pending bubble with the stored row by id, not by text. And for a steer Cursor queued as a
+  // follow-up run, that run's id to the steer's send id. Same lifetime and bound as `runTurnIds`.
+  steerIds: Map<string, string[]>;
+  followUpIds: Map<string, string>;
   // Bumped whenever anything that could change this thread's transcript happens. The cache
   // below is keyed on it, so a stale page is impossible by construction rather than by TTL.
   generation: number;
@@ -343,7 +349,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("ENDPOINT_UNAVAILABLE", "cursor agent was created without an id to resume it by");
     }
     this.threads.set(agentId, {
-      cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), generation: 0,
+      cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), steerIds: new Map(), followUpIds: new Map(), generation: 0,
       ...(threadSource === undefined ? {} : { threadSource }),
     });
     return this.threadView(agentId, cwd);
@@ -356,7 +362,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (existing) return this.threadView(threadId, existing.cwd);
     const sessionId = randomUUID();
     await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
-    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), generation: 0 });
+    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), steerIds: new Map(), followUpIds: new Map(), generation: 0 });
     // A goal this agent already has -- set by its model before QiYan last restarted -- reaches the
     // panel now, rather than at the end of whatever turn runs next.
     this.watchGoal(threadId, true);
@@ -423,7 +429,16 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw error;
     }
     this.emitter.emit("notification", "turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
+    // The prompt, under the id and send id the re-keyed history gives it.
+    this.publishOwnerMessage(threadId, turnId, `${turnId}:request`, turnId, input.text);
     return { turn: { id: turnId, status: "inProgress" } };
+  }
+
+  private publishOwnerMessage(threadId: string, turnId: string, itemId: string, clientId: string, text: string): void {
+    if (text.length === 0) return;
+    this.emitter.emit("notification", "item/completed", {
+      threadId, turnId, item: { type: "userMessage", id: itemId, clientId, content: [{ type: "text", text, text_elements: [] }] },
+    });
   }
 
   // The SDK says what the caller must do and QiYan does exactly that (see cursor-host/sdk.ts).
@@ -450,6 +465,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("OPERATION_CONFLICT",
         `turn ${expected} is no longer running (${running} is); send it as a new turn instead`);
     }
+    const clientId = typeof params.clientUserMessageId === "string" && params.clientUserMessageId.length > 0
+      ? params.clientUserMessageId : undefined;
     const result = await this.pluginRequest<{ outcome: "delivered" | "queued" | "resend"; followUpTurnId?: string }>(
       "steer", [state.sessionId, text]);
     if (result.outcome === "resend") {
@@ -472,8 +489,15 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
           `cursor queued the steer as a follow-up it did not name; it will run on ${threadId}, `
           + "and QiYan cannot correlate which turn it becomes");
       }
+      if (clientId !== undefined) remember(state.followUpIds, result.followUpTurnId, clientId);
       return { turnId: result.followUpTurnId, queued: true };
     }
+    // Numbered by arrival, as the stored run numbers the messages sent into it. One with no send id
+    // still takes its place, or every later steer would be stamped with its neighbour's id.
+    const steers = state.steerIds.get(running) ?? [];
+    steers.push(clientId ?? "");
+    remember(state.steerIds, running, steers);
+    if (clientId !== undefined) this.publishOwnerMessage(threadId, running, `${running}:request:${steers.length}`, clientId, text);
     return { turnId: running };
   }
 
@@ -636,9 +660,11 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // narrows an impossible case; it is not a total guarantee.
       data: page.map((turn) => {
         const mapped = state.runTurnIds.get(turn.id);
-        if (mapped === undefined || claimed.has(mapped)) return rekeyTurn(turn, undefined);
+        if (mapped === undefined || claimed.has(mapped)) {
+          return rekeyTurn(turn, undefined, sendIdsOf(undefined, state.followUpIds.get(turn.id)));
+        }
         claimed.add(mapped);
-        return rekeyTurn(turn, mapped);
+        return rekeyTurn(turn, mapped, sendIdsOf(state.steerIds.get(mapped), mapped));
       }),
       nextCursor: next < ordered.length ? (page.at(-1)?.id ?? null) : null,
     };
@@ -1282,19 +1308,40 @@ function rememberRun(state: { runTurnIds: Map<string, string> }, runId: string, 
 // `tests/cursor-host/split-agreement.test.ts` is what holds this. It drives ONE sequence of SDK
 // messages through both splitters and compares the items, so changing either rule alone turns
 // it red -- which two fixtures, one per side, could never do.
-function rekeyTurn(turn: HistoryTurn, turnId: string | undefined): Record<string, unknown> {
+function rekeyTurn(turn: HistoryTurn, turnId: string | undefined, sendIds: (suffix: string) => string | undefined): Record<string, unknown> {
   const base = {
     status: turn.status, itemsView: "full",
     ...(turn.startedAt === undefined ? {} : { startedAt: turn.startedAt }),
     ...(turn.completedAt === undefined ? {} : { completedAt: turn.completedAt }),
   };
-  if (turnId === undefined || turnId === turn.id) return { id: turn.id, ...base, items: turn.items };
+  const id = turnId ?? turn.id;
   return {
-    id: turnId, ...base,
-    items: turn.items.map((item) => (item.id.startsWith(`${turn.id}:`)
-      ? { ...item, id: `${turnId}:${item.id.slice(turn.id.length + 1)}` }
-      : item)),
+    id, ...base,
+    items: turn.items.map((item) => {
+      if (!item.id.startsWith(`${turn.id}:`)) return item;
+      const suffix = item.id.slice(turn.id.length + 1);
+      const clientId = item.type === "userMessage" ? sendIds(suffix) : undefined;
+      return { ...item, id: `${id}:${suffix}`, ...(clientId ? { clientId } : {}) };
+    }),
   };
+}
+
+// The send id of an owner message, by its place in the turn: the prompt's is the turn's own (or a
+// follow-up's steer id), the nth message sent into it is the nth recorded steer. Unknown -- a turn
+// this process did not run, a steer sent without an id -- stays unstamped.
+function sendIdsOf(steers: readonly string[] | undefined, promptId: string | undefined): (suffix: string) => string | undefined {
+  return (suffix) => {
+    if (suffix === "request") return promptId;
+    const match = /^request:(\d+)$/u.exec(suffix);
+    const id = match ? steers?.[Number(match[1]) - 1] : undefined;
+    return id ? id : undefined;
+  };
+}
+
+function remember<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_REKEYED_TURNS) map.delete(map.keys().next().value!);
 }
 
 function assistantText(message: Record<string, unknown>): string {
