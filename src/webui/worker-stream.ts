@@ -56,7 +56,7 @@ function mapItem(value: unknown): WorkerChatItem | undefined {
   return undefined;
 }
 
-function normalize(method: string, params: Record<string, unknown>): WorkerChatEvent | undefined {
+export function normalize(method: string, params: Record<string, unknown>): WorkerChatEvent | undefined {
   // Task activity is session-scoped, not turn-scoped: it outlives the turn that began it,
   // so it carries no turnId and must be normalized before the turnId guard below.
   if (method === "thread/tasks/updated") {

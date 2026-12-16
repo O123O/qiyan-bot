@@ -103,6 +103,12 @@ const MAX_ACTIVE_MESSAGE_BODY_BYTES = 512 * 1024;
 const LIVE_TRUNCATION_MARKER = "[earlier live output truncated by Web UI]\n";
 const utf8Bytes = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).byteLength;
 
+// A live item's message id. History readers must produce the same id for the same item: that is
+// the parity contract (docs/development/webui-single-timeline-design.md §1), pinned per provider.
+export function workerItemMessageId(role: "you" | "worker", turnId: string, itemId: string): string {
+  return `${role === "you" ? "u" : "a"}:${turnId}:${itemId}`;
+}
+
 export type WorkerDraftCache = Map<string, WorkerChatMessage[]>;
 
 export function beginWorkerSubscription(
@@ -376,7 +382,7 @@ function applyEvent(state: WorkerStreamState, envelope: WorkerEventEnvelope): Wo
     return next;
   }
   if (event.kind === "agent-message-delta") {
-    const id = `a:${event.turnId}:${event.itemId}`;
+    const id = workerItemMessageId("worker", event.turnId, event.itemId);
     const existing = state.messages.find((message) => message.id === id);
     if (existing && !existing.streaming) return state;
     const message: WorkerChatMessage = existing
@@ -387,7 +393,7 @@ function applyEvent(state: WorkerStreamState, envelope: WorkerEventEnvelope): Wo
 
   const completed = event.kind === "item-completed";
   const role = event.item.type === "user-message" ? "you" as const : "worker" as const;
-  const id = `${role === "you" ? "u" : "a"}:${event.turnId}:${event.item.id}`;
+  const id = workerItemMessageId(role, event.turnId, event.item.id);
   let messages = state.messages;
   const clientId = event.item.type === "user-message" ? event.item.clientId : undefined;
   const correlated = clientId

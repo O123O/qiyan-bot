@@ -396,7 +396,7 @@ test("the helper keeps the same rollout lines as the local reader, and reports w
     { timeoutMs: 5_000, maxOutputBytes: 1024 * 1024 },
   )).stdout, "read-rollout-slice");
   const whole = await read(8 * 1024 * 1024);
-  assert.deepEqual(whole.rows.map((row) => row.line), [lines[0], lines[1], lines[3]]);
+  assert.deepEqual(whole.rows.map((row) => row.line), [lines[0], lines[1], lines[2], lines[3]]);
   assert.equal(whole.lineStart, 0);
   // A slice starting mid-line reports the start of the next whole line.
   const total = Buffer.byteLength(lines.join("\n"));

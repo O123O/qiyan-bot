@@ -1,0 +1,456 @@
+[
+ {
+  "timestamp": "2026-12-15T22:08:48.989Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "task_started",
+   "turn_id": "turn-1"
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:08:49.024Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797372529024,
+   "completed_at_ms": 1797372529024,
+   "item": {
+    "type": "UserMessage",
+    "id": "item-2",
+    "client_id": "to:web:redacted-0",
+    "content": [
+     {
+      "type": "text",
+      "text": "redacted message 1",
+      "text_elements": []
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:08:51.087Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797372530462,
+   "completed_at_ms": 1797372531087,
+   "item": {
+    "type": "AgentMessage",
+    "id": "msg_3",
+    "phase": "commentary",
+    "content": [
+     {
+      "type": "Text",
+      "text": "redacted message 2"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:08:51.088Z",
+  "type": "response_item",
+  "payload": {
+   "type": "message",
+   "id": "msg_3",
+   "role": "assistant",
+   "phase": "commentary",
+   "internal_chat_message_metadata_passthrough": {
+    "turn_id": "turn-1"
+   },
+   "content": [
+    {
+     "type": "output_text",
+     "text": "redacted message 2"
+    }
+   ]
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:09:39.529Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797372578654,
+   "completed_at_ms": 1797372579528,
+   "item": {
+    "type": "AgentMessage",
+    "id": "msg_4",
+    "phase": "commentary",
+    "content": [
+     {
+      "type": "Text",
+      "text": "redacted message 3"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:09:39.529Z",
+  "type": "response_item",
+  "payload": {
+   "type": "message",
+   "id": "msg_4",
+   "role": "assistant",
+   "phase": "commentary",
+   "internal_chat_message_metadata_passthrough": {
+    "turn_id": "turn-1"
+   },
+   "content": [
+    {
+     "type": "output_text",
+     "text": "redacted message 3"
+    }
+   ]
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:10:39.274Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797372638631,
+   "completed_at_ms": 1797372639274,
+   "item": {
+    "type": "AgentMessage",
+    "id": "msg_5",
+    "phase": "commentary",
+    "content": [
+     {
+      "type": "Text",
+      "text": "redacted message 4"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:10:39.275Z",
+  "type": "response_item",
+  "payload": {
+   "type": "message",
+   "id": "msg_5",
+   "role": "assistant",
+   "phase": "commentary",
+   "internal_chat_message_metadata_passthrough": {
+    "turn_id": "turn-1"
+   },
+   "content": [
+    {
+     "type": "output_text",
+     "text": "redacted message 4"
+    }
+   ]
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:12:00.068Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797372719279,
+   "completed_at_ms": 1797372720068,
+   "item": {
+    "type": "AgentMessage",
+    "id": "msg_6",
+    "phase": "commentary",
+    "content": [
+     {
+      "type": "Text",
+      "text": "redacted message 5"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:12:00.069Z",
+  "type": "response_item",
+  "payload": {
+   "type": "message",
+   "id": "msg_6",
+   "role": "assistant",
+   "phase": "commentary",
+   "internal_chat_message_metadata_passthrough": {
+    "turn_id": "turn-1"
+   },
+   "content": [
+    {
+     "type": "output_text",
+     "text": "redacted message 5"
+    }
+   ]
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:13:05.243Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797372785242,
+   "completed_at_ms": 1797372785243,
+   "item": {
+    "type": "UserMessage",
+    "id": "item-7",
+    "client_id": "to:web:redacted-5",
+    "content": [
+     {
+      "type": "text",
+      "text": "redacted message 6",
+      "text_elements": []
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:13:07.639Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797372786914,
+   "completed_at_ms": 1797372787639,
+   "item": {
+    "type": "AgentMessage",
+    "id": "msg_8",
+    "phase": "commentary",
+    "content": [
+     {
+      "type": "Text",
+      "text": "redacted message 7"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:13:07.640Z",
+  "type": "response_item",
+  "payload": {
+   "type": "message",
+   "id": "msg_8",
+   "role": "assistant",
+   "phase": "commentary",
+   "internal_chat_message_metadata_passthrough": {
+    "turn_id": "turn-1"
+   },
+   "content": [
+    {
+     "type": "output_text",
+     "text": "redacted message 7"
+    }
+   ]
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:13:54.234Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797372834234,
+   "completed_at_ms": 1797372834234,
+   "item": {
+    "type": "AgentMessage",
+    "id": "call_9",
+    "phase": "final_answer",
+    "delivery": "async",
+    "content": [
+     {
+      "type": "Text",
+      "text": "redacted message 8"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:16:51.626Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797373010630,
+   "completed_at_ms": 1797373011626,
+   "item": {
+    "type": "AgentMessage",
+    "id": "msg_10",
+    "phase": "commentary",
+    "content": [
+     {
+      "type": "Text",
+      "text": "redacted message 9"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:16:51.627Z",
+  "type": "response_item",
+  "payload": {
+   "type": "message",
+   "id": "msg_10",
+   "role": "assistant",
+   "phase": "commentary",
+   "internal_chat_message_metadata_passthrough": {
+    "turn_id": "turn-1"
+   },
+   "content": [
+    {
+     "type": "output_text",
+     "text": "redacted message 9"
+    }
+   ]
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:18:43.621Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797373122674,
+   "completed_at_ms": 1797373123621,
+   "item": {
+    "type": "AgentMessage",
+    "id": "msg_11",
+    "phase": "commentary",
+    "content": [
+     {
+      "type": "Text",
+      "text": "redacted message 10"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:18:43.622Z",
+  "type": "response_item",
+  "payload": {
+   "type": "message",
+   "id": "msg_11",
+   "role": "assistant",
+   "phase": "commentary",
+   "internal_chat_message_metadata_passthrough": {
+    "turn_id": "turn-1"
+   },
+   "content": [
+    {
+     "type": "output_text",
+     "text": "redacted message 10"
+    }
+   ]
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:21:19.156Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797373277311,
+   "completed_at_ms": 1797373279156,
+   "item": {
+    "type": "AgentMessage",
+    "id": "msg_12",
+    "phase": "commentary",
+    "content": [
+     {
+      "type": "Text",
+      "text": "redacted message 11"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:21:19.158Z",
+  "type": "response_item",
+  "payload": {
+   "type": "message",
+   "id": "msg_12",
+   "role": "assistant",
+   "phase": "commentary",
+   "internal_chat_message_metadata_passthrough": {
+    "turn_id": "turn-1"
+   },
+   "content": [
+    {
+     "type": "output_text",
+     "text": "redacted message 11"
+    }
+   ]
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:22:07.345Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "thread",
+   "turn_id": "turn-1",
+   "started_at_ms": 1797373322512,
+   "completed_at_ms": 1797373327345,
+   "item": {
+    "type": "AgentMessage",
+    "id": "msg_13",
+    "phase": "final_answer",
+    "content": [
+     {
+      "type": "Text",
+      "text": "redacted message 12"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:22:07.346Z",
+  "type": "response_item",
+  "payload": {
+   "type": "message",
+   "id": "msg_13",
+   "role": "assistant",
+   "phase": "final_answer",
+   "internal_chat_message_metadata_passthrough": {
+    "turn_id": "turn-1"
+   },
+   "content": [
+    {
+     "type": "output_text",
+     "text": "redacted message 12"
+    }
+   ]
+  }
+ },
+ {
+  "timestamp": "2026-12-15T22:22:07.368Z",
+  "type": "event_msg",
+  "payload": {
+   "type": "task_complete",
+   "turn_id": "turn-1"
+  }
+ }
+]

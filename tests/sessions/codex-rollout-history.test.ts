@@ -290,7 +290,7 @@ test("agent item events are not read as a second copy of the worker's answer", a
       type: "UserMessage", id: "item-1", content: [{ type: "text", text: "ask", text_elements: [] }],
     })),
     row(300, completedItem("2026-01-01T00:00:02Z", "turn-1", { type: "AgentMessage", id: "item-2", text: "answer" })),
-    row(400, message("2026-01-01T00:00:03Z", "assistant", "answer", "final_answer")),
+    row(400, { ...message("2026-01-01T00:00:03Z", "assistant", "answer", "final_answer"), payload: { ...message("2026-01-01T00:00:03Z", "assistant", "answer", "final_answer").payload, id: "item-2" } }),
   ];
   const page = await readCodexRolloutHistoryPage({
     readSlice: async () => ({ device: "1", inode: "2", size: 500, start: 0, end: 500, lineStart: 0, rows }),
@@ -356,7 +356,7 @@ test("reads a reply delivered asynchronously, which Codex writes only as a compl
   const rows = [
     row(100, event("2026-01-01T00:00:00Z", "task_started", "turn-1")),
     row(200, itemCompleted("2026-01-01T00:00:01Z", "turn-1", { type: "UserMessage", id: "u1", client_id: "to:web:1", content: [{ type: "text", text: "is mine largest?" }] })),
-    row(300, message("2026-01-01T00:00:02Z", "assistant", "checking", "commentary", "turn-1")),
+    row(300, { ...message("2026-01-01T00:00:02Z", "assistant", "checking", "commentary", "turn-1"), payload: { ...message("2026-01-01T00:00:02Z", "assistant", "checking", "commentary", "turn-1").payload, id: "msg_1" } }),
     // The ordinary reply's own completed item: its twin is the response_item above, so it must not be read again.
     row(350, itemCompleted("2026-01-01T00:00:02Z", "turn-1", { type: "AgentMessage", id: "msg_1", phase: "commentary", content: [{ type: "Text", text: "checking" }] })),
     row(400, itemCompleted("2026-01-01T00:00:03Z", "turn-1", { type: "AgentMessage", id: "call_1", phase: "final_answer", delivery: "async", content: [{ type: "Text", text: "Yes, yours is the largest." }] })),
