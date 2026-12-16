@@ -737,6 +737,15 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     return { stopped: Math.max(0, before - remaining), remaining };
   }
 
+  // The panel's task counter, as Claude and Cursor feed it: sent on every change, during a turn
+  // too, and with zeros once mypi's `tasks` line clears.
+  private publishTasks(threadId: string, state: ThreadState): void {
+    const activity = activityOf(state);
+    this.emit("thread/tasks/updated", {
+      threadId, background: activity?.backgroundTasks ?? 0, subagents: activity?.subagents ?? 0, descriptions: [],
+    });
+  }
+
   // Idle, or active with the background work that keeps it so; a running turn says it itself.
   private publishActivity(threadId: string, state: ThreadState): void {
     if (state.running) return;
@@ -1087,7 +1096,10 @@ export class PiRuntime implements ManagedAppServerEndpoint {
           const text = typeof event.statusText === "string" ? event.statusText : "";
           const before = state.statuses.get(event.statusKey) ?? "";
           if (text.length > 0) state.statuses.set(event.statusKey, text); else state.statuses.delete(event.statusKey);
-          if (event.statusKey === "tasks" && before !== text) this.publishActivity(threadId, state);
+          if (event.statusKey === "tasks" && before !== text) {
+            this.publishTasks(threadId, state);
+            this.publishActivity(threadId, state);
+          }
           if (!keptAlive(state)) this.scheduleReap(threadId, state);
           else if (state.reapTimer) { clearTimeout(state.reapTimer); state.reapTimer = undefined; }
         } else if (method === "notify" && typeof event.message === "string" && state.ownCommands === 0) {

@@ -848,3 +848,15 @@ test("background work beside a running turn is the turn's, and a turn's end leav
   assert.deepEqual(notifications.filter(([method]) => method === "thread/status/changed").at(-1), ["thread/status/changed", { threadId, status: { type: "idle" } }]);
   await runtime.closeConnection();
 });
+
+test("the panel's task counter follows mypi's tasks line, during a turn too, back to zero", async () => {
+  const { runtime, started, notifications } = await setup();
+  const { threadId, pi } = await started();
+  await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "go" });
+  const tasks = () => notifications.filter(([method]) => method === "thread/tasks/updated").map(([, params]) => params);
+  pi.emit({ type: "extension_ui_request", id: "t", method: "setStatus", statusKey: "tasks", statusText: "2 subagents running, 1 background command" });
+  assert.deepEqual(tasks().at(-1), { threadId, background: 1, subagents: 2, descriptions: [] }, "counted while the turn runs");
+  pi.emit({ type: "extension_ui_request", id: "t", method: "setStatus", statusKey: "tasks" });
+  assert.deepEqual(tasks().at(-1), { threadId, background: 0, subagents: 0, descriptions: [] }, "cleared when mypi clears the line");
+  await runtime.closeConnection();
+});
