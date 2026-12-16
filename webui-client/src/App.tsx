@@ -9,6 +9,7 @@ import hljs from "highlight.js/lib/common";
 import "katex/dist/katex.min.css";
 import { describeAge, describeWorkerTasks, formatGoalStatus, plainStatusText, selectedWorkerGoal, type WorkerGoal } from "./goal-presentation";
 import { createBrowserUuid } from "./browser-uuid";
+import { copyText } from "./copy-text";
 import { assistantMessagePresentation, workerMentionDraft } from "./chat-provenance";
 import { joinFilesystemPath, markdownBaseDir, parentFilesystemPath, resolveMarkdownRef } from "./filesystem-path";
 import { explorerRequestSignature, explorerRootToLoad } from "./explorer-loading";
@@ -78,6 +79,21 @@ const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkFilePaths];
 // author really did write markdown, and hard-breaking it would misrepresent the document.
 const REMARK_CHAT_PLUGINS = [...REMARK_PLUGINS, remarkBreaks];
 const REHYPE_PLUGINS = [rehypeHighlight, rehypeKatex];
+
+// Copies a message's source -- the markdown as written, not the rendered text, which drops link
+// targets and code fences. Its own state, so the "copied" flash re-renders this button only.
+const CopySource = memo(function CopySource({ body }: { body: string }) {
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  useEffect(() => {
+    if (state === "idle") return undefined;
+    const timer = setTimeout(() => setState("idle"), 1_500);
+    return () => clearTimeout(timer);
+  }, [state]);
+  return <button type="button" className="msg-action" title="Copy the message source (markdown)"
+    onClick={() => { void copyText(body).then((ok) => setState(ok ? "copied" : "failed")); }}>
+    {state === "copied" ? "copied" : state === "failed" ? "copy failed" : "copy"}
+  </button>;
+});
 
 // Rendering one message parses markdown, highlights code and typesets maths. Redoing that for
 // every visible message whenever any unrelated state changes is what made typing in the
@@ -365,6 +381,14 @@ export function App() {
   // `null` means "fetching"; `{ error }` means the read failed and says why -- a trace that is
   // refused must not look like a trace that is empty.
   const [traces, setTraces] = useState<Record<string, TraceView>>({});
+  // Messages shown as their markdown source instead of rendered, so any part can be selected as
+  // written. A view choice only: not stored, and cleared with the tab.
+  const [sourceRows, setSourceRows] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleSource = useCallback((rowKey: string) => setSourceRows((current) => {
+    const next = new Set(current);
+    if (!next.delete(rowKey)) next.add(rowKey);
+    return next;
+  }), []);
   const toggleTrace = useCallback((turnId: string) => {
     setTraces((current) => {
       // Open -> closed, and a fetch in flight is left alone rather than restarted.
@@ -651,7 +675,7 @@ export function App() {
 
   // On tab switch: reset the render window, pin to bottom, and lazily load the transcript + file root.
   useEffect(() => {
-    setVisible(RENDER_CAP); stickRef.current = true; preserveRef.current = null;
+    setVisible(RENDER_CAP); stickRef.current = true; preserveRef.current = null; setSourceRows(new Set());
     // Each tab keeps its own unsent draft, so switching away to check something does not cost
     // you what you were writing.
     setText(readDraft(selected ?? ASSIST));
@@ -1289,7 +1313,10 @@ export function App() {
               const relayWorker = presentation?.className === "worker-relay" ? m.worker : undefined;
               const open = m.turnId !== undefined && m.turnId in traces;
               const trace = open ? traces[m.turnId!]! : undefined;
-              return <div key={m.id ?? `${m.at ?? m.completedAt}-${i}`} className={`msg ${m.role === "you" || m.role === "event" ? m.role : presentation?.className ?? ""}`}
+              const rowKey = m.id ?? `${m.at ?? m.completedAt}-${i}`;
+              const rendersMarkdown = m.role !== "you" && m.role !== "event";
+              const showSource = rendersMarkdown && sourceRows.has(rowKey);
+              return <div key={rowKey} className={`msg ${m.role === "you" || m.role === "event" ? m.role : presentation?.className ?? ""}`}
                 onDoubleClick={relayWorker ? () => targetWorkerFromRelay(relayWorker) : undefined}>
                 <div className="when">{m.role === "you" ? "you" : m.role === "event"
                   // Neither you nor the worker wrote this: its harness raised the prompt itself.
@@ -1298,13 +1325,17 @@ export function App() {
                   ? relayWorker
                     ? <button type="button" className="worker-mention" title={`Message @${relayWorker}`} onClick={() => targetWorkerFromRelay(relayWorker)} onDoubleClick={(event) => event.stopPropagation()}>{presentation?.label ?? `Worker · ${relayWorker}`}</button>
                     : presentation?.label ?? "QiYan"
-                  : `${m.completedAt ? new Date(m.completedAt).toLocaleString() : ""} · ${m.terminalStatus ?? ""}`}</div>
+                  : `${m.completedAt ? new Date(m.completedAt).toLocaleString() : ""} · ${m.terminalStatus ?? ""}`}
+                  <span className="msg-actions">{rendersMarkdown && <button type="button" className="msg-action" aria-pressed={showSource}
+                    title={showSource ? "Show the rendered message" : "Show the markdown source, to select any part of it"}
+                    onClick={() => toggleSource(rowKey)}>{showSource ? "rendered" : "source"}</button>}
+                  <CopySource body={m.body} /></span></div>
                 {/* Your own messages render exactly as you wrote them. Markdown is what strips
                     indentation -- CommonMark drops leading whitespace on a continuation line
                     before any renderer sees it -- so a pasted config came out flush left. As
                     plain text the spaces are real spaces, which also means copying one back out
                     gives something you can paste into a terminal. Replies keep markdown. */}
-                {m.role === "you" || m.role === "event"
+                {!rendersMarkdown || showSource
                   ? <div className="verbatim">{m.body}</div>
                   : <div className="md"><MarkdownBody body={m.body} components={mdComponentsFor(selected ?? m.origin ?? null)} plugins={REMARK_CHAT_PLUGINS} /></div>}
                 {/* The turn's reasoning, on the LAST row of the turn -- where the answer ends

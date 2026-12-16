@@ -70,7 +70,12 @@ body { margin:0; }
 .msg.qiyan { border-color:var(--qiyan-border); }
 .msg.worker-relay { border-color:var(--worker-relay-border); }
 .msg.event { background:transparent; border-style:dashed; color:var(--muted); font-size:13px; margin:0 8% 10px; }
-.msg .when { color:var(--muted); font-size:11px; margin-bottom:4px; }
+.msg .when { color:var(--muted); font-size:11px; margin-bottom:4px; display:flex; gap:8px; align-items:baseline; }
+.msg-action { background:none; border:0; padding:0; color:var(--muted); font:inherit; font-size:11px; cursor:pointer; opacity:0; }
+.msg-actions { margin-left:auto; display:flex; gap:10px; }
+.msg:hover .msg-action, .msg-action:focus-visible, .msg-action[aria-pressed="true"] { opacity:.7; }
+.msg-action:hover { opacity:1; text-decoration:underline; }
+@media (hover: none) { .msg-action { opacity:.6; } }
 .worker-mention { padding:0; border:0; background:transparent; color:inherit; font:inherit; cursor:pointer; }
 .worker-mention:hover, .worker-mention:focus-visible { color:var(--accent); text-decoration:underline; }
 .md { word-break:break-word; } .md > *:first-child { margin-top:0; } .md > *:last-child { margin-bottom:0; }
