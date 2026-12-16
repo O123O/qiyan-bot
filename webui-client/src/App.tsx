@@ -486,6 +486,9 @@ export function App() {
       replaceWorker(merged);
       setHasOlder((value) => ({ ...value, [nickname]: merged.hasOlder }));
     } catch (error) {
+      // Aborted by a resubscribe, which already reset the read state and may have started a newer
+      // read: this one neither failed nor owns `historyInFlight` any more.
+      if (abort.signal.aborted) return true;
       const latest = workerRef.current;
       if (latest?.nickname === nickname && latest.subscriptionId === subscriptionId) {
         const reason = String((error as { error?: string }).error ?? error);
@@ -497,7 +500,7 @@ export function App() {
         replaceWorker(failed);
         if (stale) queueMicrotask(() => { void workerPageLoaderRef.current?.(nickname, subscriptionId, undefined, true); });
         // One report per run of failures: a newest read is retried, and each retry would say it again.
-        else if (!abort.signal.aborted && failed.reloadFailures <= 1) push(nickname, { role: "assistant", body: `Error: ${reason}`, at: Date.now() });
+        else if (failed.reloadFailures <= 1) push(nickname, { role: "assistant", body: `Error: ${reason}`, at: Date.now() });
       }
     } finally {
       if (workerHistoryAbortRef.current === abort) workerHistoryAbortRef.current = null;

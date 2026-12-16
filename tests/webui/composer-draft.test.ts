@@ -66,7 +66,7 @@ test("a stale history cursor self-heals instead of reporting", async () => {
   assert.match(source, /stale \? resetWorkerHistory\(latest\)/u, "the dead cursor is dropped");
   assert.match(source, /if \(stale\) queueMicrotask\(\(\) => \{ void workerPageLoaderRef\.current\?\.\(nickname, subscriptionId, undefined, true\); \}\);/u,
     "and the newest page is re-read, marked as the one permitted retry");
-  assert.match(source, /else if \(!abort\.signal\.aborted && failed\.reloadFailures <= 1\) push\(nickname, \{ role: "assistant", body: `Error: \$\{reason\}`/u,
+  assert.match(source, /else if \(failed\.reloadFailures <= 1\) push\(nickname, \{ role: "assistant", body: `Error: \$\{reason\}`/u,
     "other errors are still reported");
 });
 
@@ -74,6 +74,7 @@ test("a stale history cursor self-heals instead of reporting", async () => {
 // spins invisibly -- one ssh round trip per attempt, holding the endpoint's work lease.
 test("a stale-cursor recovery is attempted once, then reported", async () => {
   const source = await readFile(new URL("../../webui-client/src/App.tsx", import.meta.url), "utf8");
+  assert.match(source, /if \(abort\.signal\.aborted\) return true;/u, "an aborted read is not a failure");
   assert.match(source, /const stale = !retried && \(reason\.includes\("cursor is stale"\)/u,
     "a retry that fails again falls through to the normal error path");
 });
