@@ -953,9 +953,9 @@ function filteredRolloutLines(bytes, absoluteStart, completeStart, completeEnd) 
           && (line.includes('"type":"user_message"') || line.includes('"type":"task_started"') || line.includes('"type":"task_complete"')
             || line.includes('"type":"turn_aborted"') || line.includes('"type":"thread_rolled_back"')
             // Must match relevantRolloutLine in src/sessions/codex-rollout-history.ts: the owner's
-            // message as current Codex writes it, and replies delivered asynchronously.
+            // message and the worker's replies as current Codex writes them, with their item ids.
             || (line.includes('"type":"item_completed"') && line.includes('"type":"UserMessage"'))
-            || (line.includes('"type":"item_completed"') && line.includes('"type":"AgentMessage"') && line.includes('"delivery":"async"'))));
+            || (line.includes('"type":"item_completed"') && line.includes('"type":"AgentMessage"'))));
       if (relevant) rows.push({ offset: absoluteStart + start, line });
     }
     if (newline < 0) break;
