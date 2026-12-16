@@ -312,22 +312,46 @@ function parseRows(
   };
 
   const sorted = [...rows].sort((left, right) => left.offset - right.offset);
-  // Which turns record the worker's replies as `item_completed` AgentMessage items. Decided per
-  // turn, not per file: a thread started on an old Codex and resumed on a new one holds both
-  // formats. For those turns the `response_item` copy of each reply is skipped; older turns,
-  // which have no item records, are read from `response_item` as before.
-  const itemTurns = new Set<string>();
-  for (const row of sorted) {
-    if (!row.line.includes('"type":"item_completed"') || !row.line.includes('"type":"AgentMessage"')) continue;
-    try {
-      const payload = record(record(JSON.parse(row.line))?.payload);
-      const turn = string(payload?.turn_id);
-      const item = record(payload?.item);
-      // Only an item whose text this reader can take: otherwise skipping the `response_item` copy
-      // would lose the reply rather than dedupe it.
-      if (turn && item?.type === "AgentMessage" && agentItemText(item)) itemTurns.add(turn);
-    } catch { /* an unparsable line is skipped below too */ }
-  }
+  // A worker reply is recorded twice in current rollouts -- an `item_completed` AgentMessage and a
+  // `response_item` -- under the SAME id (an async reply only as the item). Keep whichever comes
+  // first and drop its twin by that id, so each reply is read once whatever order or page split
+  // the two records land in, and whatever the turn of either.
+  const agentRows = new Map<string, number>();
+  // `native`: the record is the `item_completed`, whose completion time and turn are the ones the
+  // panel saw live, so they win over the `response_item` twin's whichever is read first. A record
+  // with no readable text is not registered, so its twin still supplies the reply.
+  const agentRow = (
+    native: boolean, rawId: string | undefined, turn: string | undefined, offset: number,
+    body: string, at: number, phase: string | undefined,
+  ): void => {
+    const seen = rawId === undefined ? undefined : agentRows.get(rawId);
+    if (seen !== undefined) {
+      const twin = messages[seen];
+      if (twin && native) {
+        if (at > 0) twin.completedAt = at;
+        if (turn && rawId) twin.id = itemMessageId("worker", turn, rawId);
+      }
+      return;
+    }
+    if (!body) return;
+    const index = messages.length;
+    const displayTurn = turn ?? currentTurn ?? "";
+    messages.push({
+      // Keyed as the panel keys it live only when the record names its own turn; otherwise by offset.
+      id: turn && rawId ? itemMessageId("worker", turn, rawId) : `a:${threadId}:${offset}`,
+      turnId: displayTurn,
+      body,
+      completedAt: at,
+      terminalStatus: "unknown",
+      turnOrder: offset,
+      itemOrder: offset,
+      offset,
+      ...(phase ? { phase } : {}),
+    });
+    if (rawId !== undefined) agentRows.set(rawId, index);
+    if (displayTurn) rememberTurn(displayTurn, offset);
+    else unassigned.push(index);
+  };
 
   for (const row of sorted) {
     let outer: Record<string, unknown> | undefined;
@@ -381,25 +405,8 @@ function parseRows(
       // turn kept working): those have no `response_item` at all. Measured on one long Codex turn,
       // 7 of its 8 final answers were async.
       if (item?.type === "AgentMessage") {
-        const turn = string(payload.turn_id) ?? currentTurn ?? "";
-        const body = agentItemText(item);
-        if (!body) continue;
-        const index = messages.length;
-        const phase = string(item.phase);
-        const itemId = string(item.id);
-        messages.push({
-          id: turn && itemId ? itemMessageId("worker", turn, itemId) : `a:${threadId}:${row.offset}`,
-          turnId: turn,
-          body,
-          completedAt: completedAt(payload, outer),
-          terminalStatus: "unknown",
-          turnOrder: row.offset,
-          itemOrder: row.offset,
-          offset: row.offset,
-          ...(phase ? { phase } : {}),
-        });
-        if (turn) rememberTurn(turn, row.offset);
-        else unassigned.push(index);
+        agentRow(true, string(item.id), string(payload.turn_id), row.offset, agentItemText(item),
+          completedAt(payload, outer), string(item.phase));
         continue;
       }
       // Otherwise only the owner's message. The worker's other replies are read from
@@ -445,25 +452,8 @@ function parseRows(
     const role = payload.role;
     if (role !== "assistant") continue;
     const metadata = record(payload.internal_chat_message_metadata_passthrough);
-    const turn = string(metadata?.turn_id) ?? currentTurn ?? "";
-    if (turn && itemTurns.has(turn)) continue;
-    const body = messageText(payload);
-    if (!body) continue;
-    const index = messages.length;
-    const phase = string(payload.phase);
-    messages.push({
-      id: `a:${threadId}:${row.offset}`,
-      turnId: turn,
-      body,
-      completedAt: timestamp(outer.timestamp),
-      terminalStatus: "unknown",
-      turnOrder: row.offset,
-      itemOrder: row.offset,
-      offset: row.offset,
-      ...(phase ? { phase } : {}),
-    });
-    if (turn) rememberTurn(turn, row.offset);
-    else unassigned.push(index);
+    agentRow(false, string(payload.id), string(metadata?.turn_id), row.offset, messageText(payload),
+      timestamp(outer.timestamp), string(payload.phase));
   }
 
   if (unassigned.length > 0) {

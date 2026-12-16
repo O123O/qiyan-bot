@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { readCodexRolloutHistoryPage } from "../../src/sessions/codex-rollout-history.ts";
 import { normalize } from "../../src/webui/worker-stream.ts";
@@ -56,7 +57,7 @@ function rolloutLines(item: Item): unknown[] {
   return [{
     timestamp: iso(item.completedAtMs + 3), type: "response_item",
     payload: {
-      type: "message", role: "assistant", phase: item.phase,
+      type: "message", id: item.id, role: "assistant", phase: item.phase,
       internal_chat_message_metadata_passthrough: { turn_id: item.turnId },
       content: [{ type: "output_text", text: item.text }],
     },
@@ -114,4 +115,66 @@ test("codex: a thread resumed on a newer Codex reads each format once, per turn"
   assert.deepEqual(page.messages.map((message) => message.body),
     ["old question", "old answer", "start the run", "Starting it now."]);
   assert.equal(page.messages[3]!.id, workerItemMessageId("worker", "turn-1", "msg_a1"));
+});
+
+// Cut from a real rollout (2026-12-15), text redacted and ids renamed, records kept in the order
+// Codex wrote them: each ordinary reply's `item_completed` first, its `response_item` after.
+const realTurn = JSON.parse(readFileSync(new URL("./fixtures/codex-rollout-turn.json", import.meta.url), "utf8")) as Array<{
+  type: string; payload: { type: string; turn_id?: string; item?: { type: string; id: string; delivery?: string; content: Array<{ text: string }> } };
+}>;
+const realItems = realTurn.flatMap((line) => line.payload.type === "item_completed" && line.payload.item ? [{ turnId: line.payload.turn_id!, item: line.payload.item }] : []);
+
+test("codex (real record order): every item is read once, under the id the panel uses live", async () => {
+  const page = await history(realTurn);
+  assert.deepEqual(page.messages.map((message) => [message.id, message.body]), realItems.map(({ turnId, item }) => [
+    workerItemMessageId(item.type === "UserMessage" ? "you" : "worker", turnId, item.id), item.content[0]!.text,
+  ]));
+  assert.ok(realItems.some(({ item }) => item.delivery === "async"), "the fixture must hold an async reply");
+});
+
+test("codex: paging through a turn splits nothing into two ids", async () => {
+  const slice = rows(realTurn);
+  const size = slice.at(-1)!.offset + Buffer.byteLength(slice.at(-1)!.line) + 1;
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  for (let pageCount = 0; pageCount < 20; pageCount += 1) {
+    const page = await readCodexRolloutHistoryPage({
+      readSlice: async (_path, _thread, before) => {
+        const end = before ?? size;
+        return { device: "1", inode: "2", size, start: 0, end, lineStart: 0, rows: slice.filter((row) => row.offset < end) };
+      },
+    }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 3, ...(cursor ? { cursor } : {}) }, new AbortController().signal);
+    ids.unshift(...page.messages.map((message) => message.id));
+    cursor = page.nextCursor;
+    if (!cursor) break;
+  }
+  assert.equal(new Set(ids).size, ids.length, `no message twice: ${ids.join(", ")}`);
+  assert.equal(ids.length, realItems.length);
+});
+
+test("codex: a reply whose records name no turn is read once, by offset", async () => {
+  const page = await history([
+    { timestamp: iso(500), type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } },
+    { timestamp: iso(600), type: "event_msg", payload: { type: "item_completed", completed_at_ms: 600, item: { type: "AgentMessage", id: "msg_x", content: [{ type: "Text", text: "no turn" }] } } },
+    { timestamp: iso(601), type: "response_item", payload: { type: "message", id: "msg_x", role: "assistant", content: [{ type: "output_text", text: "no turn" }] } },
+  ]);
+  assert.deepEqual(page.messages.map((message) => message.body), ["no turn"]);
+  assert.match(page.messages[0]!.id, /^a:thread:\d+$/u);
+});
+
+test("codex: an item whose text this reader cannot take does not hide its twin", async () => {
+  const page = await history([
+    { timestamp: iso(500), type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } },
+    { timestamp: iso(600), type: "event_msg", payload: { type: "item_completed", turn_id: "turn-1", completed_at_ms: 600, item: { type: "AgentMessage", id: "msg_y", content: [{ type: "Unknown", data: 1 }] } } },
+    { timestamp: iso(601), type: "response_item", payload: { type: "message", id: "msg_y", role: "assistant", internal_chat_message_metadata_passthrough: { turn_id: "turn-1" }, content: [{ type: "output_text", text: "still here" }] } },
+  ]);
+  assert.deepEqual(page.messages.map((message) => [message.id, message.body]), [["a:turn-1:msg_y", "still here"]]);
+});
+
+test("codex: a rollback removes the item-keyed messages of the turns it undoes", async () => {
+  const page = await history([
+    ...realTurn,
+    { timestamp: iso(9_000_000_000_000), type: "event_msg", payload: { type: "thread_rolled_back", num_turns: 1 } },
+  ]);
+  assert.deepEqual(page.messages, []);
 });
