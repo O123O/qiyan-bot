@@ -874,6 +874,9 @@ test("Pi live items and reloaded history give each message the same id, role, bo
   const at = (n: number) => 1_700_000_000_000 + n;
   const prompt = { role: "user", content: "review the PR", timestamp: at(1) };
   const first = assistant("started a reviewer", { timestamp: at(2) });
+  // An image-only steer has no text to show, but it is still an owner message: numbering must count it
+  // on both sides, or every later steer's id differs.
+  const image = { role: "user", content: [{ type: "image", data: "", mimeType: "image/png" }], timestamp: at(2.5) };
   const steer = { role: "user", content: "check lint too", timestamp: at(3) };
   const report = { role: "custom", customType: "mypi-agent", content: "[Subagent r1 finished.] nothing found", display: true, timestamp: at(4) };
   const hidden = { role: "custom", customType: "prompt-update", content: "tools changed", display: false, timestamp: at(5) };
@@ -883,6 +886,7 @@ test("Pi live items and reloaded history give each message the same id, role, bo
 
   await runtime.request("turn/start", { threadId, clientUserMessageId: "t-1", input: "review the PR" });
   for (const message of [prompt, first]) pi.emit({ type: "message_end", message });
+  pi.emit({ type: "message_end", message: image });
   await runtime.request("turn/steer", { threadId, clientUserMessageId: "c-1", input: "check lint too", expectedTurnId: "t-1" });
   for (const message of [steer, report, hidden, answer]) pi.emit({ type: "message_end", message });
   pi.emit({ type: "agent_settled", aborted: false });
@@ -914,7 +918,7 @@ test("Pi live items and reloaded history give each message the same id, role, bo
     : { type: "message", message };
   await writeSession(agentDir, "/proj", threadId, [
     { type: "custom", customType: "qiyan.turn", data: { turnId: "t-1" } },
-    entry(prompt), entry(first),
+    entry(prompt), entry(first), entry(image),
     { type: "custom", customType: "qiyan.steer", data: { clientId: "c-1" } },
     entry(steer), entry(report), entry(hidden), entry(answer),
     { type: "custom", customType: "qiyan.settled", data: { turnId: "t-1", aborted: false } },

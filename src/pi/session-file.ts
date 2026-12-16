@@ -115,11 +115,11 @@ export async function findSessionFile(dir: string, sessionId: string): Promise<s
 // several pages per load.
 //
 // Bounded by bytes as well as count: parsed entries hold a few times the file's size, and 64 long
-// sessions held at once is not light. The byte budget is counted in file bytes; a file larger than
-// the whole budget is parsed for its caller and not kept.
+// sessions held at once is not light. The budget is counted in file bytes (so the heap it allows is a
+// few times larger); a file larger than the whole budget is parsed for its caller and not kept.
 const cache = new Map<string, { size: number; mtimeMs: number; entries: PiEntry[] }>();
 const MAX_CACHED = 64;
-const MAX_CACHED_BYTES = 32 * 1024 * 1024;
+const MAX_CACHED_BYTES = 16 * 1024 * 1024;
 let cachedBytes = 0;
 
 export async function readSessionEntries(path: string): Promise<PiEntry[]> {
@@ -367,12 +367,14 @@ function buildTurn(turn: RawTurn, running: boolean): PiHistoryTurn {
     const message = entry.message;
     if (message.role === "user") {
       const text = messageText(message);
-      if (text.length === 0) continue;
-      // A self turn's owner messages are all steers, numbered after its own request.
+      // A self turn's owner messages are all steers, numbered after its own request. Every owner
+      // message is numbered, shown or not (an image-only steer has no text): the live view counts
+      // each one it sees, and skipping one here would shift every later steer's id.
       const ordinal = turn.self ? requests + 1 : requests;
+      requests += 1;
+      if (text.length === 0) continue;
       const id = requestItemId(turnId, ordinal);
       const clientId = ordinal === 0 ? (turn.marked ? turnId : undefined) : turn.clientIds.get(entry);
-      requests += 1;
       const at = atMs(entry);
       // `content` as typed parts: the transcript reader reads a user message's `content`, and drops
       // an item in any other shape without a word.
