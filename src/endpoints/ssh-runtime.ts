@@ -27,7 +27,7 @@ import {
 
 export const REMOTE_HELPER_SHA256 = "bcdc8f7fdff91e67821e2558e3b11bb10f35617d5ed5dfae396b4409bc6f057b";
 export const REMOTE_LAUNCHER_SHA256 = "315bf0e4f68ba7b1ba77f78c31590beff2e14b2ab75e9aef00ad0174232849d9";
-export const REMOTE_CLAUDE_HOST_SHA256 = "abc6c3b4a13e71ab00fc01d995f5c7e77b556657a9466d91d7817772df149696";
+export const REMOTE_CLAUDE_HOST_SHA256 = "3f9a45640f50ca6bd94afa7464ba0ac7409641ccbc3d1ad9eb4ada13175fafb6";
 export const REMOTE_CLAUDE_HOST_LAUNCHER_SHA256 = "a90315d1675a9b796a64bb3a4d64b2619b5e414b6a80155f426d51123c92d1a2";
 // Shared by both proxies, which are the same kind of channel and have no reason to diverge.
 // maxPreludeBytes is spent twice over: as a one-shot budget for startup output, and after
