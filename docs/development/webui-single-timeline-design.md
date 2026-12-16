@@ -1,0 +1,256 @@
+# Web UI worker chat: one timeline, keyed on the server
+
+Status: proposed (2026-12-16). Supersedes the browser-side reconciliation in
+`webui-active-worker-stream-design.md` §"Snapshot/live merge", `webui-worker-item-reconciliation.md`
+and `webui-worker-message-flow-repair.md`. Their subscription model, foreground-only reads and
+bounded browser retention stay.
+
+## Problem
+
+The worker chat panel is rebuilt in the browser from sources that do not share identities:
+
+- live events relayed from the provider runtime;
+- history pages read from each provider's native record (Codex rollout, Claude transcript, Pi
+  session file, Cursor agent store), each with its own id scheme, clock and ordering;
+- optimistic rows for messages the owner just sent;
+- a draft cache across tab switches, and per-turn recovery queues after reconnects.
+
+`mergeSnapshotMessage` (`webui-client/src/worker-chat-stream.ts`) reunites a live row with its
+reloaded copy by id, then clientId, then turn+role+body, then any live row with the same body.
+Every difference between how a provider reports a message live and on reload therefore shows up as
+a duplicate, a vanished message, or a misordered one. The record since July: 41 fixes to this flow,
+in nine classes (catalogue below). The fixes converge on nothing because the seam is structural.
+
+Fact-finding (2026-12-16, one pass per provider plus a bug catalogue) found:
+
+| Provider | Live id | History id | Exact match possible? |
+|---|---|---|---|
+| Codex | `turnId:itemId` | `threadId:byteOffset` (rollout reader) | Yes: the rollout's `item_completed` lines carry `turn_id` + item id |
+| Claude | `turnId:rowUuid:block` | `turnId:rowUuid:block` | Yes, if the turn id is dropped from the key (turn attribution differs live vs reload) |
+| Pi | `turnId:ordinal` | `turnId:ordinal` | Yes, except three places that assign random ids |
+| Cursor | `clientMessageId:i` | `runId:i`, re-keyed to the turn id while the runtime holds the mapping | Yes while the mapping is held; owner prompts of SDK-resumed runs are not stored |
+
+Times also disagree: live rows mostly take the browser's `Date.now()`, history rows take a native
+timestamp (and Codex history used the turn's start for every item before v1.9.3). Ordering then
+falls back to page-relative `turnOrder`/`itemOrder` that restart on every page.
+
+Concrete case, nt4-qaopd 2026-12-15: 7 of 8 final answers in a long Codex turn were
+`delivery:"async"` replies the history reader never read, so each existed only in the browser and
+vanished on reload. Fixed narrowly in #125; the class it belongs to is what this design removes.
+
+## Goals
+
+1. A message has **one key**, the same live and on reload, and one well-defined place in the
+   order, decided on the server.
+2. The browser renders what the server sends. It matches nothing by text and keeps no recovery
+   queues.
+3. The server stays light (owner's constraint, the reason QiYan has no history store):
+   - no timeline state for a worker whose panel is not open (the small per-worker task-count and
+     status-line entries the bus records today stay: one entry each, replaced, not accumulated);
+   - no copy of history, on disk or in memory, beyond what one open panel is streaming;
+   - per-panel state bounded and freed when the panel closes;
+   - a history page reads a bounded slice of the native record.
+4. The native record stays the only source of truth.
+
+Non-goals: the render window, composer drafts in localStorage, chat-adapter (Slack/Telegram)
+delivery, the QiYan assistant tab.
+
+## Design
+
+### 1. The row contract (per provider adapter)
+
+Every provider's live path and history path produce the same row type:
+
+```ts
+interface TimelineRow {
+  key: string;          // stable identity; equal live and on reload
+  at?: number;          // native completion time in ms, when the source carries one
+  role: "you" | "worker" | "event";
+  body: string;
+  turnId: string;       // display grouping only; never part of the key
+  phase?: string;       // final_answer | commentary | ...
+  clientId?: string;    // the send id, when the row is the owner's message
+  status: "streaming" | "complete" | "failed" | "interrupted";
+}
+```
+
+`role: "event"` is for messages neither the owner nor the worker wrote, which today render as the
+owner's: a Pi run that mypi started itself with a visible message (a subagent's report -- mypi's own
+text says "it is not a message from the user" --, a finished background task, a scheduled prompt),
+and Claude's self-started prompts ("Another Claude session sent a message", task notifications,
+continuations). The panel shows them as a notice, as Pi's own CLI does (a labelled
+`[mypi-agent]` box), not as a bubble from either side.
+
+Keys per provider:
+
+- **Codex:** the item id from `item_completed` (`UserMessage`; `AgentMessage`, async or not); live
+  uses the same id from `item/started`/`item/completed`. `at` = `completed_at_ms` in the rollout,
+  `completedAtMs` live -- the completion time, because a panel opened mid-item never sees
+  `item/started`. The format is decided **per turn, not per file**: a June thread resumed under a
+  newer Codex holds both. For a turn with no `AgentMessage` `item_completed`, agent rows come from
+  `response_item` with the byte-offset key, as today (no live twin can exist for those turns).
+- **Claude:** owner rows `clientId ?? rowUuid` (reconstruction sets `clientId = uuid` for the
+  owner's own turns, which today it drops); worker rows `rowUuid:blockIndex`. Live rows carry no
+  native time (the SDK stream has none, and the host's `at` is its own clock), so `at` is set only
+  by history. Phase is promoted to `final_answer` by the turn-completed event the runtime already
+  builds.
+- **Pi:** `turnId:ordinal`, `turnId:request[:n]`, `turnId:failure`, as today, with the random ids
+  removed: a self-run turn (`pi-runtime.ts` ~987) and a goal run (~680) take their id from the
+  `qiyan.turn` marker (announce the turn when the marker is seen), and a rescued steer (~1170) keeps
+  its own clientId. Owner and custom (scheduled, subagent) messages get live rows from
+  `message_end` -- to be confirmed in step 3 that Pi emits it for `custom_message` entries, and with
+  what time; until then `at` is asserted only for user and assistant rows. `at` = Pi's
+  `message.timestamp` (the entry's own `timestamp` when absent), on both paths.
+- **Cursor:** live keeps keying by turn id (`turnId:index`), and history maps run id to turn id
+  through `runTurnIds`, as today. That mapping is lost on a bot restart, an endpoint loss and
+  `thread/unsubscribe`; history then keys by run id, while an open panel may still hold the live
+  rows keyed by turn id. So whenever the mapping is dropped, the server sends that worker's open
+  panels a **full reset** (replace every row, not a range), and nothing pairs across the two.
+  The runtime stamps the clientId on owner rows it sent, steers included (it knows the id when
+  it sends, as Pi's runtime does). `at` only from history (store `createdAt`).
+
+A **parity test per provider** pins the contract: recorded live notifications and a history read
+of the same native record must produce identical `key`, `role` and `body` for every completed row,
+in the same relative order; `at` is asserted too for Codex and Pi, whose live paths carry the native
+time. Pi and Cursor already have split-agreement tests to extend; Codex and Claude get fixtures cut
+from real records.
+
+### 2. Order
+
+The server decides order. Each row it sends carries its position (or none, if it is live-only),
+and the browser inserts the row by that position -- not by when the upsert arrived.
+
+- Every history row carries an **absolute** position in its record: the byte offset (Codex, Claude),
+  the entry index counted from the start of the file (Pi), or the store's own sequence (Cursor).
+  Never a position counted from the end, which shifts as the record grows.
+- A row with a history position sorts by it. A live-only row (not yet seen in any history read)
+  follows every positioned row, in arrival order.
+- Within the range a snapshot covers, the snapshot's order wins: a live row it contains takes its
+  position from it.
+- Ties are broken by position or arrival, **never by key** (keys are random strings; `:10` sorts
+  before `:2` as text).
+- The bot's clock is never mixed with a remote host's clock: a row without a native time is placed by
+  arrival, not stamped with the server's receive time.
+
+### 3. The server timeline (per open panel)
+
+`worker-stream.ts` becomes a per-subscription `PanelTimeline`:
+
+- **Open:** subscribe to live events first, then read the newest history page. The snapshot is
+  stamped with the seq at which the read started; live events after that seq are applied on top.
+  An upsert never moves a row backwards: `complete` is not replaced by `streaming`, and longer live
+  text is not replaced by a shorter snapshot body for a row still streaming.
+- **Live:** normalize each notification into a `TimelineRow` (or a delta for a streaming row) and
+  send `upsert { row, seq }` / `delta { key, text, seq }`. Status line and task counts travel as
+  today.
+- **Older:** `page { before } → { rows, olderCursor }`; the browser prepends.
+- **Reconnect:** the browser sends its last `seq`. Within the replay buffer the server replays;
+  otherwise it sends a fresh snapshot of the newest page, and the browser replaces the rows in the
+  range that snapshot covers, keeping older pages it had scrolled back to (keys are exact, so this is
+  a plain upsert plus removal within the range).
+- **State held:** only the text of rows still streaming and the clientIds of this panel's pending
+  sends, dropped on unsubscribe. The browser upserts by key, so the server needs no record of what it
+  already sent.
+
+The bus replay buffer (500 events / 2 MB per subscription) stays, with two changes so a long turn's
+reconnect replays instead of forcing a reload: status lines stop taking its slots (they are state,
+re-sent on reconnect as #110/#116 already do), and consecutive deltas for the same key are coalesced
+into one upsert inside the buffer.
+
+### 4. The owner's sends
+
+The browser shows a send immediately as a pending row keyed by its `clientId`, and drops it when a
+row with that `clientId` arrives. That is the only client-side matching, and it is exact.
+
+Each runtime stamps the clientId on the owner rows it sent. The one place that cannot is a Cursor run
+the SDK resumed after a dropped stream, whose prompt the store does not record. There is no stored
+owner row to stamp: the prompt exists only as the live row the runtime emitted, with its clientId,
+and on reload it is absent (§7). Nothing matches text in the
+browser, and nothing matches across workers.
+
+### 5. History read cost
+
+Reads stay bounded per page:
+
+- **Codex:** unchanged bound (8–32 MB from the end); the item-id change adds no reads.
+- **Claude:** unchanged (256 KB tail windows). "Load older" stops re-reading windows it has read.
+- **Pi:** unchanged until measured. The parsed-entries cache also serves goal, schedule and other
+  readers that need the whole file, and the active branch can point far back in the file, so a tail
+  read only works for a linear branch. Measure first; if the cache is a real cost, bound it to
+  threads with an open panel or a live process.
+- **Cursor:** read only the runs a page needs (runs list is paged; events per run), instead of
+  decoding the whole store and transcript per read; remove the per-worker `historyCache`.
+
+### 6. What the browser loses
+
+From `WorkerStreamState`: `retainedMessageIds`, `initialHistoryPending`, `recoveryTurnIds`,
+`pendingRecoveryTurnIds`, `reconcilePending`, `recoveredTurnIds`, `observedTurnIds`,
+`terminalTurns`, `recentBoundaryPending`, and per-message `live`/`turnOrder`/`itemOrder`.
+Functions: `mergeSnapshotMessage`, `mergeStreamingText`, `matchingClaudeOptimistic`,
+`queueRecovery` and the recovery drain, `discardWorkerHistoryCursor`, `beginWorkerReconnect`, the
+draft cache, and in `App.tsx` the recovery/completion/reconciliation retry timers. What stays:
+subscription ids, `lastSeq`, a `Map<key, row>` rendered in server order, pending sends by clientId,
+`hasOlder`/`olderCursor`, tasks, status, composer drafts and scroll state. A draft cache left in a
+browser across the deploy is ignored.
+
+### 7. Known limits, by design
+
+- A row that streamed live and was never written to the native record (a turn interrupted
+  mid-message) disappears on reload. The record is the truth.
+- A Codex rollback (`thread_rolled_back`) has no live event; rolled-back rows leave on the next
+  snapshot.
+- Claude's self-started prompts appear only from history (no live emission).
+- The owner's prompt of a Cursor run the SDK resumed after a dropped stream is not in the store, so
+  it shows live and is absent on reload.
+
+## Failure catalogue the design must pass
+
+| Class | Past fixes | Outcome under this design |
+|---|---|---|
+| Live/history identity mismatch | 7 | Removed: one key per provider, parity-tested |
+| History reader drops messages | 9 | Not removed by design; each reader gets the parity test, which catches it |
+| Paging / bounded reads | 11 | Moves to the server; the browser holds only an opaque cursor |
+| Optimistic send / draft | 6 | Exact clientId acknowledgement only |
+| Timestamp / ordering | 3 (+2 shared) | Removed: order from absolute native position, then arrival; no clocks compared |
+| Status line seeding | 4 | Unchanged mechanism, server-held as today |
+| Reconnect / replay gap | 4 | Removed: replay or replace, never merge |
+| Streaming deltas | 3 | Coalesced on the server under the row's key |
+| Render window | 1 | Out of scope |
+
+## Implementation plan
+
+Each step is its own PR with tests; the panel works at every step.
+
+1. **Codex keys + parity harness.** `TimelineRow`, the parity-test helper, the Codex reader building
+   rows from `item_completed` with item ids and `completed_at_ms` (per-turn format rule), remote
+   helper filter to match; parity test on a real-rollout fixture.
+2. **Claude keys.** Turn-free keys, `clientId = uuid`, phase promotion, `event` role for
+   self-started prompts; parity test.
+3. **Pi keys.** Remove the random ids, live owner/custom rows, `event` role for mypi's own runs;
+   measure the parse cache; parity test.
+4. **Cursor keys and reads.** clientId stamping including steers, paged run reads, drop
+   `historyCache`; parity test.
+5. **Server `PanelTimeline`, protocol and browser together** (the client bundle ships with the
+   server, so they change in one PR): subscribe-then-snapshot, upsert/delta/page/range-replace,
+   replay-buffer coalescing and status lines out of it, and the key-only browser reducer with §6
+   deleted.
+6. **Measure and soak.** Bot memory and CPU with 0, 1 and 4 panels open on long-running workers of
+   each provider, before and after; live acceptance per provider.
+
+Steps 1–4 keep the id format today's browser builds (`u|a:${turnId}:${itemId}`), so each helps on
+its own where live and history already agree on the turn: Codex fully (its `item_completed` carries
+`turn_id`), Pi and Cursor mostly. Claude's duplicates come from turn attribution, so they end only at
+step 5, when the browser stops putting the turn id in the key.
+
+## Acceptance
+
+- Parity tests pass for all four providers on real-record fixtures.
+- For each provider, a live acceptance run shows no duplicate and no vanished row across: reload
+  mid-turn, tab switch, reconnect after the replay buffer is exceeded, a mid-turn send, compaction,
+  a panel opened mid-message, and bot restart -- apart from the limits in §7.
+- A Codex thread whose rollout mixes the old and new formats reads every message once.
+- Messages from mypi's own runs and Claude's self-started prompts render as notices, not as the
+  owner's.
+- With no panel open the bot holds no per-worker timeline state; with four open on long-running
+  workers, the RSS increase stays within the replay buffers plus streaming rows.
+- `npm run check` passes; the deleted browser state is gone, not unused.
