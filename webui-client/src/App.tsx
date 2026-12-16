@@ -37,22 +37,15 @@ import {
   addOptimisticWorkerMessage,
   applyWorkerSnapshot,
   beginWorkerHistory,
-  beginWorkerReconnect,
   beginWorkerSubscription,
-  dequeueWorkerRecovery,
-  drainWorkerRecoveryAfterAttempt,
-  discardWorkerHistoryCursor,
   failWorkerHistory,
-  finishWorkerHistory,
   receiveWorkerEvent,
+  receiveWorkerState,
   removeOptimisticWorkerMessage,
-  requeueWorkerRecovery,
-  retainWorkerDraftMessages,
-  storeWorkerDraftMessages,
-  takeWorkerDraftMessages,
-  type WorkerDraftCache,
+  resetWorkerHistory,
   type WorkerEventEnvelope,
   type WorkerSnapshot,
+  type WorkerStateEnvelope,
   type WorkerStreamState,
 } from "./worker-chat-stream";
 
@@ -112,7 +105,6 @@ const writeDraft = (tab: string, value: string): void => {
 // elements, allocated synchronously while the modal opens.
 const MAX_NUMBERED_LINES = 5_000;
 const TOP_PX = 120, BOTTOM_PX = 80;
-const RECOVERY_RETRY_MS = [500, 1_500, 3_000] as const;
 
 interface SessionOption { name: string; settable: boolean; requested: string | null; applied: string | null; maxModeValues?: string[] }
 interface Session { nickname: string; mappingId: string; endpoint: string; provider: string; projectDir: string; lifecycleState: string; nativeStatus: string | null; activeTurnId: string | null; model: string | null; effort: string | null; options?: SessionOption[]; host: string; goal: WorkerGoal | null; }
@@ -149,7 +141,7 @@ function optionCells(session: Session): Array<{ name: string; label: string; val
     }];
   });
 }
-interface Msg { id?: string; turnId?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker" | "event"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; turnOrder?: number; itemOrder?: number; }
+interface Msg { id?: string; turnId?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker" | "event"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; }
 type FileResult = { kind: "dir"; path: string; entries: Array<{ name: string; type: "dir" | "file" | "other" }> } | { kind: "file"; path: string; content: string; truncated: boolean; encoding: string } | { error: string };
 interface GitStatus { branch: string; ahead: number; behind: number; staged: string[]; changes: string[]; untracked: string[] }
 type Preview = { path?: string; session?: string | null } & (
@@ -293,6 +285,17 @@ function escapeHtml(value: string): string {
 }
 
 const when = (m: Msg) => m.completedAt ?? m.at ?? 0;
+// The worker's rows keep the order the timeline gave them (native position, then arrival); the
+// panel's own cards (command output, errors) are slotted in by time without reordering those.
+function interleaveByTime(rows: Msg[], cards: Msg[]): Msg[] {
+  const merged: Msg[] = [];
+  let card = 0;
+  for (const row of rows) {
+    while (card < cards.length && when(cards[card]!) < when(row)) merged.push(cards[card++]!);
+    merged.push(row);
+  }
+  return card < cards.length ? [...merged, ...cards.slice(card)] : merged;
+}
 
 export function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -403,15 +406,11 @@ export function App() {
   const sessionsRef = useRef(sessions); sessionsRef.current = sessions;
   const assistantSessionRef = useRef(assistantSession); assistantSessionRef.current = assistantSession;
   const workerRef = useRef<WorkerStreamState | null>(workerChat); workerRef.current = workerChat;
-  const workerDraftsRef = useRef<WorkerDraftCache>(new Map());
   const wsRef = useRef<WebSocket | null>(null);
   const workerSubscriptionTargetRef = useRef<WorkerSubscriptionTarget | null>(null);
-  const workerPageLoaderRef = useRef<((nickname: string, subscriptionId: string, snapshotPending: boolean, before?: string, recoveredTurnId?: string, reconcileLatest?: boolean) => Promise<boolean>) | null>(null);
+  const workerPageLoaderRef = useRef<((nickname: string, subscriptionId: string, before?: string, retried?: boolean) => Promise<boolean>) | null>(null);
   const assistantHistoryAbortRef = useRef<AbortController | null>(null);
   const workerHistoryAbortRef = useRef<AbortController | null>(null);
-  const recoveryRetriesRef = useRef(new Map<string, { attempt: number; timer: number }>());
-  const completionReloadsRef = useRef(new Map<string, number[]>());
-  const reconciliationRetryRef = useRef<{ subscriptionId: string; attempt: number; timer: number } | null>(null);
   const workerHistoryAutoFillsRef = useRef(new Map<string, WorkerHistoryAutoFillState>());
   const workerTailRevisionRef = useRef("");
   const push = (k: string, m: Msg) => setLog((prev) => {
@@ -422,70 +421,6 @@ export function App() {
   // Mirrors replaceWorker: the ref is what callbacks with no deps read, the state is what
   // renders. Keeping them in one writer is what stops the two disagreeing about the run.
   const applyHistory = useCallback((next: Msg[]) => { historyRef.current = next; setHistory(next); }, []);
-  const clearRecoveryRetries = useCallback(() => {
-    for (const retry of recoveryRetriesRef.current.values()) window.clearTimeout(retry.timer);
-    recoveryRetriesRef.current.clear();
-    for (const timers of completionReloadsRef.current.values()) for (const timer of timers) window.clearTimeout(timer);
-    completionReloadsRef.current.clear();
-    if (reconciliationRetryRef.current) window.clearTimeout(reconciliationRetryRef.current.timer);
-    reconciliationRetryRef.current = null;
-  }, []);
-  const scheduleRecoveryRetry = useCallback((nickname: string, subscriptionId: string, turnId: string): boolean => {
-    const key = `${subscriptionId}:${turnId}`;
-    const previous = recoveryRetriesRef.current.get(key);
-    const attempt = previous?.attempt ?? 0;
-    if (attempt >= RECOVERY_RETRY_MS.length) {
-      recoveryRetriesRef.current.delete(key);
-      return false;
-    }
-    if (previous) window.clearTimeout(previous.timer);
-    const timer = window.setTimeout(() => {
-      const current = workerRef.current;
-      if (!current || current.nickname !== nickname || current.subscriptionId !== subscriptionId
-        || current.historyInFlight || !current.pendingRecoveryTurnIds.includes(turnId)) return;
-      replaceWorker({ ...current, pendingRecoveryTurnIds: current.pendingRecoveryTurnIds.filter((id) => id !== turnId) });
-      void workerPageLoaderRef.current?.(nickname, subscriptionId, true, undefined, turnId);
-    }, RECOVERY_RETRY_MS[attempt]);
-    recoveryRetriesRef.current.set(key, { attempt: attempt + 1, timer });
-    return true;
-  }, [replaceWorker]);
-  const scheduleCompletionReloads = useCallback((nickname: string, subscriptionId: string, turnId: string): void => {
-    const key = `${subscriptionId}:${turnId}`;
-    for (const timer of completionReloadsRef.current.get(key) ?? []) window.clearTimeout(timer);
-    const timers = RECOVERY_RETRY_MS.map((delay, index) => window.setTimeout(() => {
-      const current = workerRef.current;
-      if (current?.nickname === nickname && current.subscriptionId === subscriptionId) {
-        void workerPageLoaderRef.current?.(nickname, subscriptionId, false).then((started) => {
-          const latest = workerRef.current;
-          if (!started && latest?.nickname === nickname && latest.subscriptionId === subscriptionId && latest.historyInFlight) {
-            replaceWorker({ ...latest, reconcilePending: true });
-          }
-        });
-      }
-      if (index === RECOVERY_RETRY_MS.length - 1) completionReloadsRef.current.delete(key);
-    }, delay));
-    completionReloadsRef.current.set(key, timers);
-  }, [replaceWorker]);
-  const scheduleReconciliationRetry = useCallback((nickname: string, subscriptionId: string): boolean => {
-    const previous = reconciliationRetryRef.current?.subscriptionId === subscriptionId
-      ? reconciliationRetryRef.current
-      : null;
-    const attempt = previous?.attempt ?? 0;
-    if (attempt >= RECOVERY_RETRY_MS.length) {
-      reconciliationRetryRef.current = null;
-      return false;
-    }
-    if (previous) window.clearTimeout(previous.timer);
-    const timer = window.setTimeout(() => {
-      const current = workerRef.current;
-      if (!current || current.nickname !== nickname || current.subscriptionId !== subscriptionId
-        || current.historyInFlight || !current.reconcilePending) return;
-      replaceWorker({ ...current, reconcilePending: false });
-      void workerPageLoaderRef.current?.(nickname, subscriptionId, true, undefined, undefined, true);
-    }, RECOVERY_RETRY_MS[attempt]);
-    reconciliationRetryRef.current = { subscriptionId, attempt: attempt + 1, timer };
-    return true;
-  }, [replaceWorker]);
 
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem("qiyan-theme", theme); }, [theme]);
   // A clock, only while a status line is on screen. The row reports how long ago the worker
@@ -531,10 +466,13 @@ export function App() {
       if (assistantHistoryAbortRef.current === abort) assistantHistoryAbortRef.current = null;
     }
   }, [applyHistory]);
-  const loadWorkerPage = useCallback(async (nickname: string, subscriptionId: string, snapshotPending: boolean, before?: string, recoveredTurnId?: string, reconcileLatest = false, staleRetry = false): Promise<boolean> => {
+  // One history page: the newest (`before` undefined) or the one older than `before`. Every newest
+  // read that is still owed -- a new subscription, a replay gap, a discontinuity, a dead cursor --
+  // is taken up when this one ends, so nothing waits on a timer.
+  const loadWorkerPage = useCallback(async (nickname: string, subscriptionId: string, before?: string, retried = false): Promise<boolean> => {
     const current = workerRef.current;
     if (!current || current.nickname !== nickname || current.subscriptionId !== subscriptionId) return false;
-    const started = beginWorkerHistory(current, snapshotPending);
+    const started = beginWorkerHistory(current, before === undefined);
     if (!started.started) return false;
     replaceWorker(started.state);
     const abort = new AbortController();
@@ -544,71 +482,37 @@ export function App() {
       const page = await api<WorkerSnapshot>(`/api/sessions/${nickname}/messages?limit=${PAGE}${cursor}&subscriptionId=${encodeURIComponent(subscriptionId)}`, { signal: abort.signal });
       const latest = workerRef.current;
       if (!latest || latest.nickname !== nickname || latest.subscriptionId !== subscriptionId) return true;
-      // NOT preserved on a stale retry: preserving would keep the cursor `discardWorkerHistoryCursor`
-      // just cleared and drop the fresh one this call fetched, leaving paging permanently dead
-      // and silent -- a scroll-up that does nothing rather than one that errors.
-      const merged = applyWorkerSnapshot(latest, page, recoveredTurnId, before === undefined && latest.historyLoaded && !staleRetry);
+      const merged = applyWorkerSnapshot(latest, page, before);
       replaceWorker(merged);
-      if (reconcileLatest && reconciliationRetryRef.current?.subscriptionId === subscriptionId) {
-        window.clearTimeout(reconciliationRetryRef.current.timer);
-        reconciliationRetryRef.current = null;
-      }
       setHasOlder((value) => ({ ...value, [nickname]: merged.hasOlder }));
-      if (recoveredTurnId && merged.recoveredTurnIds.includes(recoveredTurnId)) {
-        const key = `${subscriptionId}:${recoveredTurnId}`;
-        const retry = recoveryRetriesRef.current.get(key);
-        if (retry) window.clearTimeout(retry.timer);
-        recoveryRetriesRef.current.delete(key);
-      }
     } catch (error) {
+      // Aborted by a resubscribe, which already reset the read state and may have started a newer
+      // read: this one neither failed nor owns `historyInFlight` any more.
+      if (abort.signal.aborted) return true;
       const latest = workerRef.current;
       if (latest?.nickname === nickname && latest.subscriptionId === subscriptionId) {
         const reason = String((error as { error?: string }).error ?? error);
-        // A stale cursor is not a failure to report, it is a cursor to throw away. It pins the
-        // window it was issued against, and a live worker invalidates that constantly. Retrying
-        // it printed the same error on every scroll-to-top for the rest of the session.
-        // Once only. The re-read is itself snapshot-pinned in places, so on a worker writing
-        // steadily it can fail the same way -- and retrying without a ceiling spins invisibly,
-        // one ssh round trip per attempt, holding the endpoint's work lease each time.
-        const stale = !staleRetry && (reason.includes("cursor is stale") || reason.includes("transcript changed during"));
-        let failed = stale
-          ? discardWorkerHistoryCursor(latest)
-          : latest.initialHistoryPending ? failWorkerHistory(latest) : finishWorkerHistory(latest);
-        if (recoveredTurnId) failed = requeueWorkerRecovery(failed, recoveredTurnId);
-        if (reconcileLatest) failed = { ...failed, reconcilePending: true };
+        // A stale cursor is not a failure to report, it is a cursor to throw away: it pins a window
+        // a live worker moves constantly. Re-read the newest page for a fresh one -- once: a worker
+        // writing steadily can fail that read the same way, and retrying without a ceiling spins.
+        const stale = !retried && (reason.includes("cursor is stale") || reason.includes("transcript changed during"));
+        const failed = stale ? resetWorkerHistory(latest) : failWorkerHistory(latest, before === undefined);
         replaceWorker(failed);
-        if (stale) {
-          // Re-read the newest page so paging resumes from a window the server will answer.
-          setHasOlder((value) => ({ ...value, [nickname]: true }));
-          void loadWorkerPage(nickname, subscriptionId, snapshotPending, undefined, undefined, false, true);
-        } else push(nickname, { role: "assistant", body: `Error: ${reason}`, at: Date.now() });
+        if (stale) queueMicrotask(() => { void workerPageLoaderRef.current?.(nickname, subscriptionId, undefined, true); });
+        // One report per run of failures: a newest read is retried, and each retry would say it again.
+        else if (failed.reloadFailures <= 1) push(nickname, { role: "assistant", body: `Error: ${reason}`, at: Date.now() });
       }
     } finally {
       if (workerHistoryAbortRef.current === abort) workerHistoryAbortRef.current = null;
       const latest = workerRef.current;
-      if (latest && latest.nickname === nickname && latest.subscriptionId === subscriptionId) {
-        const reconcileRetryScheduled = reconcileLatest && latest.reconcilePending
-          ? scheduleReconciliationRetry(nickname, subscriptionId)
-          : false;
-        const retryScheduled = recoveredTurnId !== undefined && latest.pendingRecoveryTurnIds.includes(recoveredTurnId)
-          ? scheduleRecoveryRetry(nickname, subscriptionId, recoveredTurnId)
-          : false;
-        const retryState = reconcileLatest && latest.reconcilePending && !reconcileRetryScheduled
-          ? { ...latest, reconcilePending: false }
-          : latest;
-        const queued = reconcileRetryScheduled
-          ? { state: retryState }
-          : drainWorkerRecoveryAfterAttempt(retryState, recoveredTurnId, retryScheduled);
-        if (queued.state !== latest) replaceWorker(queued.state);
-        if (queued.reconcileLatest) {
-          queueMicrotask(() => { void workerPageLoaderRef.current?.(nickname, subscriptionId, true, undefined, undefined, true); });
-        } else if (queued.turnId) {
-          queueMicrotask(() => { void workerPageLoaderRef.current?.(nickname, subscriptionId, true, undefined, queued.turnId); });
-        }
+      if (latest?.nickname === nickname && latest.subscriptionId === subscriptionId && latest.reloadPending && !latest.historyInFlight) {
+        // A retry after a failure waits a little: a busy shared or ssh read clears in moments, not microseconds.
+        const delay = latest.reloadFailures === 0 ? 0 : latest.reloadFailures === 1 ? 500 : 2_000;
+        window.setTimeout(() => { void workerPageLoaderRef.current?.(nickname, subscriptionId); }, delay);
       }
     }
     return true;
-  }, [replaceWorker, scheduleReconciliationRetry, scheduleRecoveryRetry]);
+  }, [replaceWorker]);
   workerPageLoaderRef.current = loadWorkerPage;
   const openPreview = useCallback((path: string, session: string | null) => {
     setSrcMode(false);
@@ -662,12 +566,8 @@ export function App() {
       && previous?.nickname === streamNickname && previous.mappingId === mappingId) return;
     workerHistoryAbortRef.current?.abort();
     workerHistoryAbortRef.current = null;
-    clearRecoveryRetries();
     workerHistoryAutoFillsRef.current.clear();
     const sameWorker = previous?.nickname === streamNickname && previous.mappingId === mappingId;
-    if (previous && !sameWorker) {
-      storeWorkerDraftMessages(workerDraftsRef.current, previous);
-    }
     if (!session) {
       workerSubscriptionTargetRef.current = null;
       replaceWorker(null);
@@ -679,18 +579,12 @@ export function App() {
     const resume = sameWorker && previous?.subscriptionId
       ? { subscriptionId: previous.subscriptionId, afterSeq: previous.lastSeq }
       : undefined;
-    const retained = sameWorker && previous
-      ? retainWorkerDraftMessages(previous)
-      : takeWorkerDraftMessages(workerDraftsRef.current, streamNickname, mappingId);
-    const next = resume && previous
-      ? beginWorkerReconnect(previous, requestId)
-      : beginWorkerSubscription(streamNickname, session.provider ?? "codex", requestId, retained, mappingId);
-    replaceWorker(next);
+    // Another worker's panel starts empty and reads its newest page; nothing of it is kept here.
+    replaceWorker(beginWorkerSubscription(streamNickname, session.provider ?? "codex", requestId, mappingId, previous));
     socket.send(JSON.stringify({ type: "worker/subscribe", nickname: streamNickname, requestId,
       ...(resume ? { resumeSubscriptionId: resume.subscriptionId, afterSeq: resume.afterSeq } : {}) }));
-  }, [clearRecoveryRetries, replaceWorker]);
+  }, [replaceWorker]);
 
-  useEffect(() => () => clearRecoveryRetries(), [clearRecoveryRetries]);
   useEffect(() => () => assistantHistoryAbortRef.current?.abort(), []);
   useEffect(() => () => workerHistoryAbortRef.current?.abort(), []);
   useEffect(() => { void loadSessions(); }, [loadSessions]);
@@ -728,24 +622,21 @@ export function App() {
             latestSeq: Number.isSafeInteger(m.latestSeq) ? m.latestSeq : undefined,
           });
           replaceWorker(acknowledged);
-          if (m.resumed !== true || m.replayGap === true) {
-            void workerPageLoaderRef.current?.(m.nickname, m.subscriptionId, true, undefined, undefined, true);
-          }
+          if (acknowledged.reloadPending) void workerPageLoaderRef.current?.(m.nickname, m.subscriptionId);
         } else if (m.type === "worker/event") {
           const current = workerRef.current;
           if (!current) return;
           const next = receiveWorkerEvent(current, m as WorkerEventEnvelope);
           if (next === current) return;
           replaceWorker(next);
-          if (m.event?.kind === "turn-completed") scheduleCompletionReloads(next.nickname, next.subscriptionId!, m.event.turnId);
           if (!stickRef.current) setVisible((value) => value + 1);
-          const queued = dequeueWorkerRecovery(next);
-          if ((queued.reconcileLatest || queued.turnId) && queued.state.subscriptionId) {
-            replaceWorker(queued.state);
-            void workerPageLoaderRef.current?.(
-              queued.state.nickname, queued.state.subscriptionId, true, undefined, queued.turnId, queued.reconcileLatest,
-            );
-          }
+          // A gap or discontinuity owes a newest read; one in flight takes it up when it ends.
+          if (next.reloadPending && next.subscriptionId) void workerPageLoaderRef.current?.(next.nickname, next.subscriptionId);
+        } else if (m.type === "worker/state") {
+          const current = workerRef.current;
+          if (!current) return;
+          const next = receiveWorkerState(current, m as WorkerStateEnvelope);
+          if (next !== current) replaceWorker(next);
         } else if (m.type === "worker/subscription-error") {
           const current = workerRef.current;
           if (current && current.requestId === m.requestId) {
@@ -756,7 +647,7 @@ export function App() {
     };
     connect();
     return () => { stop = true; try { ws.close(); } catch { /* closing */ } };
-  }, [loadHistory, replaceWorker, scheduleCompletionReloads, subscribeWorker]);
+  }, [loadHistory, replaceWorker, subscribeWorker]);
 
   // On tab switch: reset the render window, pin to bottom, and lazily load the transcript + file root.
   useEffect(() => {
@@ -822,9 +713,7 @@ export function App() {
     const assistantLive = selected === null ? workerMessages.filter((message) => message.role !== "you" && message.role !== "event") : [];
     const base = selected === null
       ? mergeAssistantConversation([...history, ...(log[ASSIST] ?? [])], assistantLive)
-      : [...workerMessages, ...(log[selected] ?? [])].sort((a, b) => when(a) - when(b)
-      || (a.turnOrder ?? Number.MAX_SAFE_INTEGER) - (b.turnOrder ?? Number.MAX_SAFE_INTEGER)
-      || (a.itemOrder ?? Number.MAX_SAFE_INTEGER) - (b.itemOrder ?? Number.MAX_SAFE_INTEGER));
+      : interleaveByTime(workerMessages, log[selected] ?? []);
     return base.filter((m) => m.body.trim());
   }, [selected, workerChat, log, history]);
   const rendered = shown.slice(Math.max(0, shown.length - visible));
@@ -862,7 +751,7 @@ export function App() {
     // and it re-establishes a cursor for the next attempt.
     if (selected !== null && workerCursor === undefined && hasOlder[selected]
       && workerChat?.nickname === selected && workerChat.subscriptionId && !workerChat.historyInFlight) {
-      void loadWorkerPage(selected, workerChat.subscriptionId, false);
+      void loadWorkerPage(selected, workerChat.subscriptionId);
       return;
     }
     if (assistantCursor === undefined && workerCursor === undefined) return;
@@ -873,7 +762,7 @@ export function App() {
       if (selected !== null) {
         const active = workerRef.current;
         if (active?.nickname === selected && active.subscriptionId && workerCursor !== undefined) {
-          await loadWorkerPage(selected, active.subscriptionId, false, workerCursor);
+          await loadWorkerPage(selected, active.subscriptionId, workerCursor);
           setVisible((value) => value + PAGE);
         }
         return;
@@ -911,8 +800,7 @@ export function App() {
   // viewport and cross its latest terminal-turn boundary; both searches stay capped and older
   // history remains lazy on scroll-up.
   useLayoutEffect(() => {
-    if (selected === null || !workerChat || workerChat.nickname !== selected || !workerChat.subscriptionId
-      || workerChat.pendingRecoveryTurnIds.length > 0) return;
+    if (selected === null || !workerChat || workerChat.nickname !== selected || !workerChat.subscriptionId) return;
     const key = `${selected}:${workerChat.subscriptionId}`;
     const previous = workerHistoryAutoFillsRef.current.get(key);
     if (!workerChat.olderCursor || workerChat.historyInFlight || loadingOlder || previous?.cursor === workerChat.olderCursor) return;
@@ -924,7 +812,6 @@ export function App() {
       loadingOlder,
       cursor: workerChat.olderCursor,
       attempts: previous?.attempts ?? 0,
-      recentBoundaryPending: workerChat.recentBoundaryPending,
       scrollHeight: el.scrollHeight,
       clientHeight: el.clientHeight,
     });
@@ -936,7 +823,7 @@ export function App() {
     queueMicrotask(() => {
       const current = workerRef.current;
       if (current?.nickname === selected && current.subscriptionId === workerChat.subscriptionId) {
-        const load = workerPageLoaderRef.current?.(selected, workerChat.subscriptionId!, false, cursor);
+        const load = workerPageLoaderRef.current?.(selected, workerChat.subscriptionId!, cursor);
         void load?.then((started) => {
           if (started) return;
           const consumed = workerHistoryAutoFillsRef.current.get(key);
@@ -1065,7 +952,7 @@ export function App() {
       const mappingId = session?.mappingId ?? "";
       const timeline = active?.nickname === target && active.mappingId === mappingId
         ? active
-        : beginWorkerSubscription(target, session?.provider ?? "codex", createBrowserUuid(), [], mappingId);
+        : beginWorkerSubscription(target, session?.provider ?? "codex", createBrowserUuid(), mappingId);
       replaceWorker(addOptimisticWorkerMessage(timeline, `to:web:${clientInputId}`, body, Date.now()));
     } else if (inputDisplayMode === "ephemeral") {
       push(key, {

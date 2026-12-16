@@ -220,6 +220,15 @@ browser across the deploy is ignored.
   yours.
 - The owner's prompt of a Cursor run the SDK resumed after a dropped stream is not in the store, so
   it shows live and is absent on reload.
+- Rows the record has and the live stream never carried (a Claude self-raised prompt, a Pi message
+  while idle, a Cursor follow-up run) appear at the next newest read: on subscribe, after a gap, or
+  the one merge-only read each completed turn triggers.
+- A panel opened in the middle of a streamed message shows it from the next delta until the item
+  completes.
+- Display order is the history reader's `[completedAt, turnOrder, itemOrder]`. Codex pages by byte
+  offset, so in the rare case its record completes items out of order, rows from different pages
+  can sort by time against the record's order. A range replace never removes a row from an older
+  page for that reason; only a full reset (new subscription, discontinuity) does.
 
 ## Failure catalogue the design must pass
 
@@ -260,6 +269,16 @@ Each step is its own PR with tests; the panel works at every step.
    server, so they change in one PR): subscribe-then-snapshot, upsert/delta/page/range-replace,
    replay-buffer coalescing and status lines out of it, and the key-only browser reducer with §6
    deleted.
+   As built, it needed no new server object: the bus and the history reader already were the
+   per-panel timeline. Each history page carries `atSeq`, the subscription's seq when the native
+   read began (0 when it joined another viewer's read); a row the panel last heard about after
+   that seq keeps its live content and takes only the page's position. Position is the reader's
+   own page order `[completedAt, turnOrder, itemOrder]` -- the key its paging cursor already sorts
+   by -- rather than a new byte-offset field. Status lines and task counts travel as
+   `worker/state`, outside the seq stream, re-sent after every `worker/subscribed`. A coalesced
+   delta entry records each delta's offset, so a resume inside it replays the rest, and carries
+   `firstSeq` so the panel checks continuity from there. A gap, a discontinuity or a non-resumed
+   subscribe makes the next newest page replace its range; nothing else reloads.
 6. **Measure and soak.** Bot memory and CPU with 0, 1 and 4 panels open on long-running workers of
    each provider, before and after; live acceptance per provider.
 

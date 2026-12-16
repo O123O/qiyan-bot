@@ -22,6 +22,10 @@ export interface WorkerHistoryMessage {
 
 export interface WorkerHistoryPage {
   messages: WorkerHistoryMessage[];
+  // The subscription's seq when the native read began: a live event numbered after it may be newer
+  // than the page, so the panel keeps that event's content over the page's. 0 when the read was
+  // already running for another viewer, since it may predate everything this one was sent.
+  atSeq: number;
   hasOlder: boolean;
   nextCursor?: string;
   openTurnIds: string[];
@@ -100,7 +104,9 @@ export function createWorkerHistoryReader(deps: {
 
     const key = `${identityKey(subscription)}\0${limit}\0${before ?? ""}`;
     let native = reads.get(key);
+    let atSeq = 0;
     if (!native) {
+      atSeq = deps.bus.latestSeq(subscriptionId) ?? 0;
       const controller = new AbortController();
       const created: NativeRead = { controller, consumers: new Set(), promise: Promise.resolve({ messages: [], hasOlder: false, openTurnIds: [], terminalTurnIds: [] }) };
       created.promise = deps.readTurns(subscription.endpointId, subscription.threadId, subscription.mappingId, limit, before, controller.signal)
@@ -126,6 +132,7 @@ export function createWorkerHistoryReader(deps: {
       }
       return {
         messages: nativePage.messages,
+        atSeq,
         hasOlder: nativePage.hasOlder,
         ...(nativePage.nextCursor ? { nextCursor: nativePage.nextCursor } : {}),
         openTurnIds: nativePage.openTurnIds,

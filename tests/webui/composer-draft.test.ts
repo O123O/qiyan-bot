@@ -63,24 +63,20 @@ test("a stale history cursor self-heals instead of reporting", async () => {
   const source = await readFile(new URL("../../webui-client/src/App.tsx", import.meta.url), "utf8");
   assert.match(source, /reason\.includes\("cursor is stale"\) \|\| reason\.includes\("transcript changed during"\)/u,
     "both server-side staleness messages are treated as recoverable");
-  assert.match(source, /\? discardWorkerHistoryCursor\(latest\)/u, "the dead cursor is dropped");
-  assert.match(source, /void loadWorkerPage\(nickname, subscriptionId, snapshotPending, undefined, undefined, false, true\);/u,
+  assert.match(source, /stale \? resetWorkerHistory\(latest\)/u, "the dead cursor is dropped");
+  assert.match(source, /if \(stale\) queueMicrotask\(\(\) => \{ void workerPageLoaderRef\.current\?\.\(nickname, subscriptionId, undefined, true\); \}\);/u,
     "and the newest page is re-read, marked as the one permitted retry");
-  assert.match(source, /\} else push\(nickname, \{ role: "assistant", body: `Error: \$\{reason\}`/u,
+  assert.match(source, /else if \(failed\.reloadFailures <= 1\) push\(nickname, \{ role: "assistant", body: `Error: \$\{reason\}`/u,
     "other errors are still reported");
 });
 
-// The re-read is itself snapshot-pinned in places, so on a steadily-writing worker it can fail
-// the same way. Retrying without a ceiling spins invisibly -- one ssh round trip per attempt,
-// holding the endpoint's work lease, and the stale branch reports nothing.
+// The re-read can fail the same way on a steadily-writing worker. Retrying without a ceiling
+// spins invisibly -- one ssh round trip per attempt, holding the endpoint's work lease.
 test("a stale-cursor recovery is attempted once, then reported", async () => {
   const source = await readFile(new URL("../../webui-client/src/App.tsx", import.meta.url), "utf8");
-  assert.match(source, /const stale = !staleRetry && \(reason\.includes\("cursor is stale"\)/u,
+  assert.match(source, /if \(abort\.signal\.aborted\) return true;/u, "an aborted read is not a failure");
+  assert.match(source, /const stale = !retried && \(reason\.includes\("cursor is stale"\)/u,
     "a retry that fails again falls through to the normal error path");
-  assert.match(source, /void loadWorkerPage\(nickname, subscriptionId, snapshotPending, undefined, undefined, false, true\);/u,
-    "the recovery marks itself as the retry, and carries the caller's snapshotPending");
-  assert.match(source, /before === undefined && latest\.historyLoaded && !staleRetry/u,
-    "and installs the cursor it fetches rather than preserving the discarded one");
 });
 
 // There is ONE composer. Restoring into it from another tab put the message in the wrong box,
@@ -101,7 +97,7 @@ test("paging recovers on the next scroll-up when no cursor is left", async () =>
   const source = await readFile(new URL("../../webui-client/src/App.tsx", import.meta.url), "utf8");
   assert.match(source, /if \(selected !== null && workerCursor === undefined && hasOlder\[selected\]/u,
     "a missing cursor with more history is a re-read, not a dead end");
-  assert.match(source, /void loadWorkerPage\(selected, workerChat\.subscriptionId, false\);/u);
+  assert.match(source, /void loadWorkerPage\(selected, workerChat\.subscriptionId\);/u);
   assert.match(source, /&& !workerChat\.historyInFlight/u, "never while a read is already in flight");
 });
 

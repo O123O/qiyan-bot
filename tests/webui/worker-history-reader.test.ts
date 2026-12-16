@@ -279,3 +279,21 @@ test("a window with no turn boundary is paged past, not rejected, so the panel s
   assert.deepEqual(cursors, [undefined, "past-the-huge-turn"], "the empty window is walked past within one request");
   assert.deepEqual(page.messages.map((message) => message.body), ["still readable", "and so is the reply"]);
 });
+
+// A page is stamped with the seq its read began at, so the panel can tell a live event that is
+// newer than the page from one the page already contains. A viewer joining a read someone else
+// started cannot know where that read began against ITS stream, so it gets 0: every live row wins.
+test("a page carries the seq its native read began at, and 0 for a viewer joining that read", async () => {
+  const bus = new WebBus(); const first = subscribe(bus, fakeSocket()), second = subscribe(bus, fakeSocket());
+  bus.publishWorker("local", "thread", { kind: "turn-started", turnId: "turn" });
+  bus.publishWorker("local", "thread", { kind: "turn-started", turnId: "turn-2" });
+  let resolve!: (page: ReturnType<typeof nativePage>) => void;
+  const pending = new Promise<ReturnType<typeof nativePage>>((done) => { resolve = done; });
+  const reader = createWorkerHistoryReader({ bus, resolveSession: resolveWorker(), readTurns: async () => pending });
+  const own = reader.read(first.subscriptionId, "worker", 20);
+  bus.publishWorker("local", "thread", { kind: "turn-started", turnId: "turn-3" });
+  const joined = reader.read(second.subscriptionId, "worker", 20);
+  resolve(nativePage());
+  assert.equal((await own).atSeq, 2);
+  assert.equal((await joined).atSeq, 0);
+});

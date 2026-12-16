@@ -135,8 +135,9 @@ test("bounded worker replay reports a gap instead of silently skipping events", 
   bus.add(firstSocket as unknown as WebSocket);
   const first = bus.subscribe(firstSocket as unknown as WebSocket, target("one", "t1"));
   bus.remove(firstSocket as unknown as WebSocket);
+  // Three messages: deltas of one message would be coalesced into one entry and fit.
   for (const delta of ["one", "two", "three"]) {
-    bus.publishWorker("local", "t1", { kind: "agent-message-delta", turnId: "turn", itemId: "item", delta });
+    bus.publishWorker("local", "t1", { kind: "agent-message-delta", turnId: "turn", itemId: delta, delta });
   }
   const replacementSocket = socket();
   bus.add(replacementSocket as unknown as WebSocket);
@@ -148,4 +149,76 @@ test("bounded worker replay reports a gap instead of silently skipping events", 
   assert.equal(resumed.latestSeq, 3);
   bus.replay(resumed.subscriptionId, 0);
   assert.equal(replacementSocket.sent.length, 0);
+});
+
+// A long answer streams thousands of deltas. One entry per delta pushed the rest of the turn out of
+// the buffer, so every reconnect during a long answer became a full reload.
+test("consecutive deltas of one message take one replay slot and replay from any seq inside it", () => {
+  const bus = new WebBus({ maxReplayEvents: 3 });
+  const live = socket();
+  bus.add(live as unknown as WebSocket);
+  const first = bus.subscribe(live as unknown as WebSocket, target("one", "t1"));
+  bus.publishWorker("local", "t1", { kind: "item-started", turnId: "turn", item: { type: "agent-message", id: "item", text: "" } });
+  for (const delta of ["a", "bb", "ccc", "dddd"]) bus.publishWorker("local", "t1", { kind: "agent-message-delta", turnId: "turn", itemId: "item", delta });
+  bus.publishWorker("local", "t1", { kind: "item-completed", turnId: "turn", item: { type: "agent-message", id: "item", text: "abbcccdddd" } });
+  assert.deepEqual(live.sent.map((payload) => JSON.parse(payload).seq), [1, 2, 3, 4, 5, 6], "the live socket gets every delta");
+  bus.remove(live as unknown as WebSocket);
+
+  const resume = (afterSeq: number) => {
+    const replacement = socket();
+    bus.add(replacement as unknown as WebSocket);
+    const resumed = bus.subscribe(replacement as unknown as WebSocket, target("one", "t1"), { subscriptionId: first.subscriptionId, afterSeq });
+    bus.replay(resumed.subscriptionId, afterSeq);
+    bus.remove(replacement as unknown as WebSocket);
+    return { gap: resumed.replayGap, sent: replacement.sent.map((payload) => JSON.parse(payload)).map((event) => [event.firstSeq, event.seq, event.event.kind, event.event.delta]) };
+  };
+  assert.deepEqual(resume(0), { gap: false, sent: [
+    [undefined, 1, "item-started", undefined], [2, 5, "agent-message-delta", "abbcccdddd"], [undefined, 6, "item-completed", undefined],
+  ] });
+  assert.deepEqual(resume(3), { gap: false, sent: [[4, 5, "agent-message-delta", "cccdddd"], [undefined, 6, "item-completed", undefined]] });
+  assert.deepEqual(resume(5), { gap: false, sent: [[undefined, 6, "item-completed", undefined]] });
+});
+
+test("deltas of different messages, or with an event between them, are not coalesced", () => {
+  const bus = new WebBus();
+  const live = socket();
+  bus.add(live as unknown as WebSocket);
+  const first = bus.subscribe(live as unknown as WebSocket, target("one", "t1"));
+  bus.publishWorker("local", "t1", { kind: "agent-message-delta", turnId: "turn", itemId: "a", delta: "1" });
+  bus.publishWorker("local", "t1", { kind: "agent-message-delta", turnId: "turn", itemId: "b", delta: "2" });
+  bus.publishWorker("local", "t1", { kind: "turn-started", turnId: "other" });
+  bus.publishWorker("local", "t1", { kind: "agent-message-delta", turnId: "turn", itemId: "b", delta: "3" });
+  bus.remove(live as unknown as WebSocket);
+  const replacement = socket();
+  bus.add(replacement as unknown as WebSocket);
+  bus.subscribe(replacement as unknown as WebSocket, target("one", "t1"), { subscriptionId: first.subscriptionId, afterSeq: 0 });
+  bus.replay(first.subscriptionId, 0);
+  assert.deepEqual(replacement.sent.map((payload) => JSON.parse(payload).seq), [1, 2, 3, 4]);
+});
+
+// Status lines arrive every few seconds on a long Cursor turn. In the numbered stream they took
+// replay slots, so a long turn's reconnect could not be replayed.
+test("status lines and task counts are sent as state: no seq, no replay slot, re-sent on resubscribe", () => {
+  const bus = new WebBus({ maxReplayEvents: 1 });
+  const live = socket();
+  bus.add(live as unknown as WebSocket);
+  const first = bus.subscribe(live as unknown as WebSocket, target("one", "t1"));
+  bus.publishWorker("local", "t1", { kind: "item-completed", turnId: "turn", item: { type: "agent-message", id: "item", text: "x" } });
+  for (const text of ["reading", "editing", "testing"]) {
+    const event = { kind: "status-updated" as const, turnId: "turn", text, atMs: 1 };
+    bus.recordWorkerStatus("local", "t1", event);
+    bus.publishWorker("local", "t1", event);
+  }
+  assert.deepEqual(live.sent.slice(1).map((payload) => [JSON.parse(payload).type, JSON.parse(payload).seq]), [
+    ["worker/state", undefined], ["worker/state", undefined], ["worker/state", undefined],
+  ]);
+  bus.remove(live as unknown as WebSocket);
+  const replacement = socket();
+  bus.add(replacement as unknown as WebSocket);
+  const resumed = bus.subscribe(replacement as unknown as WebSocket, target("one", "t1"), { subscriptionId: first.subscriptionId, afterSeq: 0 });
+  assert.equal(resumed.replayGap, false);
+  bus.replay(resumed.subscriptionId, 0);
+  assert.deepEqual(replacement.sent.map((payload) => [JSON.parse(payload).type, JSON.parse(payload).event.text ?? null]), [
+    ["worker/event", null], ["worker/state", "testing"],
+  ]);
 });
