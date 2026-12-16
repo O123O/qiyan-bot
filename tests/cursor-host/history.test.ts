@@ -1365,3 +1365,28 @@ test("a failure's reason reaches chat as one bounded line", async () => {
   const long = failureText("x".repeat(2_000));
   assert(long.length < 600 && long.endsWith("…."), long.slice(-10));
 });
+
+// The runtime stamps the nth stored steer with the nth send id it sent, so the stored numbering
+// must be arrival order. Placement moves a steer with no moment to the end of the turn; its NUMBER
+// must not move with it, or two steers trade send ids and each pending bubble pairs with the
+// other's text.
+test("steers keep their arrival numbers when placement reorders them", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished", result: "Done." }],
+    {
+      "run-1": [
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "start" }] } }, 1000),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Working." }] } }, 2000),
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "first steer, no moment" }] } }),
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "second steer" }] } }, 3000),
+        sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Done." }] } }, 4000),
+      ],
+    },
+  ), "agent-1");
+  const steers = history[0]!.items.filter((item) => item.type === "userMessage" && item.id !== "run-1:request")
+    .map((item) => [item.id, item.text]);
+  assert.deepEqual(steers.sort(), [
+    ["run-1:request:1", "first steer, no moment"],
+    ["run-1:request:2", "second steer"],
+  ]);
+});

@@ -956,14 +956,15 @@ export async function readAgentHistory(
     // it arrived, which is where the owner sent it. A reply's moment is its LAST event, so a
     // reply finished before the message stays above it. Without a moment on either side the
     // message cannot be placed, and it goes after everything rather than nowhere.
-    const later = [...(own?.later ?? [])];
-    let laterIndex = 0;
-    const pushLater = (message: { text: string; atMs?: number }): void => {
-      laterIndex += 1;
-      // Its own id, and the same shape as the first: the panel reunites the bubble it showed at
-      // send with this row by text and moment, so nothing else needs to know it is a steer.
+    // Numbered by ARRIVAL, before placement moves any of them: the runtime numbers the steers it
+    // sends in the order it sends them and stamps the nth with the nth send id, so a message placed
+    // out of stream order (one with no moment goes last) must keep its own number.
+    const later = (own?.later ?? []).map((message, index) => ({ ...message, ordinal: index + 1 }));
+    const pushLater = (message: { text: string; atMs?: number; ordinal: number }): void => {
+      // Its own id, and the same shape as the first: the runtime stamps it with the send id of the
+      // steer it was, so the panel pairs it with the bubble it showed at send by id.
       items.push({
-        type: "userMessage", id: `${run.runId}:request:${laterIndex}`, text: message.text, phase: "request",
+        type: "userMessage", id: `${run.runId}:request:${message.ordinal}`, text: message.text, phase: "request",
         content: [{ type: "text", text: message.text }],
         ...(message.atMs === undefined ? {} : { atMs: message.atMs }),
       });

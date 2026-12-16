@@ -690,13 +690,11 @@ async function readAgentHistory(store, agentId, options = {}) {
       });
     }
     const answers = [...own?.answers ?? []];
-    const later = [...own?.later ?? []];
-    let laterIndex = 0;
+    const later = (own?.later ?? []).map((message, index) => ({ ...message, ordinal: index + 1 }));
     const pushLater = (message) => {
-      laterIndex += 1;
       items.push({
         type: "userMessage",
-        id: `${run.runId}:request:${laterIndex}`,
+        id: `${run.runId}:request:${message.ordinal}`,
         text: message.text,
         phase: "request",
         content: [{ type: "text", text: message.text }],

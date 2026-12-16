@@ -664,7 +664,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
           return rekeyTurn(turn, undefined, sendIdsOf(undefined, state.followUpIds.get(turn.id)));
         }
         claimed.add(mapped);
-        return rekeyTurn(turn, mapped, sendIdsOf(state.steerIds.get(mapped), mapped));
+        return rekeyTurn(turn, mapped, sendIdsOf(state.steerIds.get(mapped), state.followUpIds.get(turn.id) ?? mapped));
       }),
       nextCursor: next < ordered.length ? (page.at(-1)?.id ?? null) : null,
     };

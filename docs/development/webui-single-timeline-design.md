@@ -207,6 +207,12 @@ browser across the deploy is ignored.
 - A Pi run started by something that writes no `qiyan.turn` marker (an extension other than mypi,
   or an older mypi) is live under a made-up turn id, and on reload its messages join the turn
   before it: they show twice until the panel reloads.
+- A Cursor run whose starting prompt was not stored and whose first stored owner message is a
+  steer that arrived before any work reads that steer as its prompt: it is stamped with the turn's
+  send id and later steers shift by one.
+- After a restart a Cursor run QiYan started is no longer re-keyed, so its prompt carries no send
+  id; recovery of an uncertain start that looks for it (`reconcileAbsentRecoveredSendStart`, which
+  has no turn-id fallback) can still judge it absent. Pre-existing.
 - A Pi custom message's live time is the message's own `timestamp`; on reload it is the entry's,
   written a moment later. Step 5, which orders by native time, uses one of them on both sides.
 - QiYan's own harness prompts to a Claude worker (e.g. "Your previous turn ended while waiting…")
