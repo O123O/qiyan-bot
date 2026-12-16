@@ -329,7 +329,13 @@ function parseRows(
       const twin = messages[seen];
       if (twin && native) {
         if (at > 0) twin.completedAt = at;
-        if (turn && rawId) twin.id = itemMessageId("worker", turn, rawId);
+        if (turn && rawId) {
+          twin.id = itemMessageId("worker", turn, rawId);
+          // The twin read first named no turn: it belongs to this one, for rollback and status too.
+          twin.turnId = turn;
+          rememberTurn(turn, twin.offset);
+          unassigned = unassigned.filter((index) => index !== seen);
+        }
       }
       return;
     }

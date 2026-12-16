@@ -178,3 +178,11 @@ test("codex: a rollback removes the item-keyed messages of the turns it undoes",
   ]);
   assert.deepEqual(page.messages, []);
 });
+
+test("codex: a turnless reply record read first takes the turn its item names", async () => {
+  const page = await history([
+    { timestamp: iso(600), type: "response_item", payload: { type: "message", id: "msg_z", role: "assistant", content: [{ type: "output_text", text: "late turn" }] } },
+    { timestamp: iso(601), type: "event_msg", payload: { type: "item_completed", turn_id: "turn-9", completed_at_ms: 601, item: { type: "AgentMessage", id: "msg_z", content: [{ type: "Text", text: "late turn" }] } } },
+  ]);
+  assert.deepEqual(page.messages.map((message) => [message.id, message.turnId, message.completedAt]), [["a:turn-9:msg_z", "turn-9", 601]]);
+});
