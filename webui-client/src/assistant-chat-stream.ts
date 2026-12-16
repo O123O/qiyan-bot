@@ -1,3 +1,4 @@
+import { workerItemMessageId } from "./worker-chat-stream";
 export interface AssistantConversationMessage {
   id?: string;
   at?: number;
@@ -65,7 +66,7 @@ export function mergeAssistantConversation<T extends AssistantConversationMessag
   const finalizedTurns = new Set<string>();
   for (const message of durable) {
     const commentary = /^assistant-commentary:([^:]+):(.+)$/u.exec(message.id ?? "");
-    if (commentary) replacedLiveIds.add(`a:${commentary[1]}:${commentary[2]}`);
+    if (commentary) replacedLiveIds.add(workerItemMessageId("worker", commentary[2]!));
     const final = /^assistant:([^:]+)$/u.exec(message.id ?? "");
     if (final) finalizedTurns.add(final[1]!);
   }

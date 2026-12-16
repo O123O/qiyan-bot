@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { mergeAssistantConversation, mergeAssistantHistoryPage } from "../../webui-client/src/assistant-chat-stream.ts";
+import { workerItemMessageId } from "../../webui-client/src/worker-chat-stream.ts";
 
 const message = (id: string, body: string, at: number, extra = {}) => ({ id, body, at, ...extra });
 
 test("a live QiYan message remains visible until its durable replacement arrives", () => {
-  const live = message("a:turn-1:item-1", "checking", 2, {
+  const live = message(workerItemMessageId("worker", "item-1"), "checking", 2, {
     role: "worker", turnId: "turn-1", phase: "commentary", terminalStatus: "completed",
   });
 
@@ -17,7 +18,7 @@ test("a live QiYan message remains visible until its durable replacement arrives
 });
 
 test("a final live message is replaced without a duplicate or disappearance gap", () => {
-  const live = message("a:turn-1:final-1", "done", 2, {
+  const live = message(workerItemMessageId("worker", "final-1"), "done", 2, {
     turnId: "turn-1", phase: "final_answer", terminalStatus: "completed",
   });
   const durable = message("assistant:turn-1", "done", 3);
