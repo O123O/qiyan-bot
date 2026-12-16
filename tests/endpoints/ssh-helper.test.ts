@@ -378,6 +378,33 @@ test("the helper returns a bounded filtered rollout slice", async (t) => {
   assert.equal(slice.rows.some((item) => item.line.includes("hidden")), false);
 });
 
+test("the helper keeps the same rollout lines as the local reader, and reports where whole lines start", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "qiyan-rollout-helper-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const threadId = "019f0000-0000-7000-8000-000000000004";
+  const path = join(root, `rollout-2026-01-01T00-00-00-${threadId}.jsonl`);
+  const lines = [
+    JSON.stringify({ type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "item_completed", turn_id: "turn-1", item: { type: "UserMessage", content: [{ type: "text", text: "owner" }] } } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "item_completed", turn_id: "turn-1", item: { type: "AgentMessage", id: "msg_1", content: [{ type: "Text", text: "twin" }] } } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "item_completed", turn_id: "turn-1", item: { type: "AgentMessage", id: "call_1", delivery: "async", content: [{ type: "Text", text: "async" }] } } }),
+    "",
+  ];
+  await writeFile(path, lines.join("\n"), { mode: 0o600 });
+  const read = async (maxBytes: number) => parseRemoteHelperResponse<{ start: number; lineStart: number; rows: Array<{ line: string }> }>((await runBoundedProcess(
+    process.execPath, [helperPath.pathname, "read-rollout-slice", encodeRemoteArgument(JSON.stringify({ path, threadId, maxBytes }))],
+    { timeoutMs: 5_000, maxOutputBytes: 1024 * 1024 },
+  )).stdout, "read-rollout-slice");
+  const whole = await read(8 * 1024 * 1024);
+  assert.deepEqual(whole.rows.map((row) => row.line), [lines[0], lines[1], lines[3]]);
+  assert.equal(whole.lineStart, 0);
+  // A slice starting mid-line reports the start of the next whole line.
+  const total = Buffer.byteLength(lines.join("\n"));
+  const partial = await read(total - 5);
+  assert.equal(partial.start, 5);
+  assert.equal(partial.lineStart, Buffer.byteLength(lines[0]!) + 1);
+});
+
 test("the helper reports a permitted never-materialized rollout as empty", async () => {
   const root = await mkdtemp(join(tmpdir(), "qiyan-rollout-helper-"));
   const threadId = "019f0000-0000-7000-8000-000000000003";
@@ -390,7 +417,7 @@ test("the helper reports a permitted never-materialized rollout as empty", async
     timeoutMs: 5_000, maxOutputBytes: 1024 * 1024,
   });
   assert.deepEqual(parseRemoteHelperResponse(result.stdout, "read-rollout-slice"), {
-    device: "unmaterialized", inode: threadId, size: 0, start: 0, end: 0, rows: [],
+    device: "unmaterialized", inode: threadId, size: 0, start: 0, end: 0, lineStart: 0, rows: [],
   });
 });
 

@@ -909,7 +909,7 @@ async function readRolloutSlice(value) {
     if (allowMissing === true && error?.code === "ENOENT") return undefined;
     throw error;
   });
-  if (!file) return { device: "unmaterialized", inode: threadId, size: 0, start: 0, end: 0, rows: [] };
+  if (!file) return { device: "unmaterialized", inode: threadId, size: 0, start: 0, end: 0, lineStart: 0, rows: [] };
   try {
     const state = await file.stat({ bigint: true });
     const uid = process.getuid?.();
@@ -930,6 +930,9 @@ async function readRolloutSlice(value) {
     if (after.dev !== state.dev || after.ino !== state.ino || after.size < BigInt(end)) throw new Error("rollout file changed");
     return {
       device: state.dev.toString(10), inode: state.ino.toString(10), size, start, end,
+      // Where the first complete line begins: the walk resumes there, not at `start`, so the line
+      // straddling `start` is read whole by the next slice (see RolloutSlice.lineStart).
+      lineStart: start === 0 ? 0 : (bytes.indexOf(0x0a) < 0 ? end : start + bytes.indexOf(0x0a) + 1),
       rows: filteredRolloutLines(bytes, start, start === 0, end === size),
     };
   } finally { await file.close(); }
@@ -948,7 +951,11 @@ function filteredRolloutLines(bytes, absoluteStart, completeStart, completeEnd) 
       const relevant = (line.includes('"type":"response_item"') && line.includes('"type":"message"') && line.includes('"role":"assistant"'))
         || (line.includes('"type":"event_msg"')
           && (line.includes('"type":"user_message"') || line.includes('"type":"task_started"') || line.includes('"type":"task_complete"')
-            || line.includes('"type":"turn_aborted"') || line.includes('"type":"thread_rolled_back"')));
+            || line.includes('"type":"turn_aborted"') || line.includes('"type":"thread_rolled_back"')
+            // Must match relevantRolloutLine in src/sessions/codex-rollout-history.ts: the owner's
+            // message as current Codex writes it, and replies delivered asynchronously.
+            || (line.includes('"type":"item_completed"') && line.includes('"type":"UserMessage"'))
+            || (line.includes('"type":"item_completed"') && line.includes('"type":"AgentMessage"') && line.includes('"delivery":"async"'))));
       if (relevant) rows.push({ offset: absoluteStart + start, line });
     }
     if (newline < 0) break;

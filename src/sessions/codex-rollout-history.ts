@@ -15,6 +15,11 @@ export interface RolloutSlice {
   size: number;
   start: number;
   end: number;
+  // Where the first COMPLETE line in [start, end) begins: `start` when the slice starts the file,
+  // else the byte after its first newline, else `end` when it holds no newline at all. A walk
+  // backwards must end its next slice HERE, not at `start`: the line straddling `start` is cut
+  // off at both ends otherwise, and dropped by both slices.
+  lineStart: number;
   rows: RolloutLine[];
 }
 
@@ -49,6 +54,7 @@ export function parseRolloutSlice(value: unknown): RolloutSlice {
     || !Number.isSafeInteger(raw.size) || Number(raw.size) < 0
     || !Number.isSafeInteger(raw.start) || Number(raw.start) < 0
     || !Number.isSafeInteger(raw.end) || Number(raw.end) < Number(raw.start)
+    || !Number.isSafeInteger(raw.lineStart) || Number(raw.lineStart) < Number(raw.start) || Number(raw.lineStart) > Number(raw.end)
     || !Array.isArray(raw.rows)) throw new Error("invalid rollout history slice");
   const rows = raw.rows.map((value) => {
     const item = record(value);
@@ -57,7 +63,8 @@ export function parseRolloutSlice(value: unknown): RolloutSlice {
     return { offset: Number(item.offset), line: item.line };
   });
   return {
-    device: raw.device, inode: raw.inode, size: Number(raw.size), start: Number(raw.start), end: Number(raw.end), rows,
+    device: raw.device, inode: raw.inode, size: Number(raw.size), start: Number(raw.start), end: Number(raw.end),
+    lineStart: Number(raw.lineStart), rows,
   };
 }
 
@@ -142,7 +149,17 @@ function relevantRolloutLine(line: string): boolean {
         // STARTED: across 744 real rollouts on this machine, 657 hold only `user_message` and
         // 42 only `UserMessage`, and none holds both. Reading both is per-thread tolerance, not
         // a merge -- there is deliberately no dedup, because no file needs one.
-        || (line.includes('"type":"item_completed"') && line.includes('"type":"UserMessage"'))));
+        || (line.includes('"type":"item_completed"') && line.includes('"type":"UserMessage"'))
+        // A reply delivered asynchronously (`delivery: "async"`) is written ONLY as an
+        // `item_completed` AgentMessage, with no `response_item` twin; see parseRows.
+        || (line.includes('"type":"item_completed"') && line.includes('"type":"AgentMessage"') && line.includes('"delivery":"async"'))));
+}
+
+// Where the first complete line of a slice begins; see RolloutSlice.lineStart.
+function firstLineStart(bytes: Buffer, absoluteStart: number, completeStart: boolean): number {
+  if (completeStart) return absoluteStart;
+  const newline = bytes.indexOf(0x0a);
+  return newline < 0 ? absoluteStart + bytes.length : absoluteStart + newline + 1;
 }
 
 function filteredLines(bytes: Buffer, absoluteStart: number, completeStart: boolean, completeEnd: boolean): RolloutLine[] {
@@ -178,7 +195,7 @@ export async function readLocalRolloutSlice(
     if (allowMissing && error.code === "ENOENT") return undefined;
     throw error;
   });
-  if (!file) return { device: "unmaterialized", inode: threadId, size: 0, start: 0, end: 0, rows: [] };
+  if (!file) return { device: "unmaterialized", inode: threadId, size: 0, start: 0, end: 0, lineStart: 0, rows: [] };
   try {
     const state = await file.stat({ bigint: true });
     const uid = process.getuid?.();
@@ -201,6 +218,7 @@ export async function readLocalRolloutSlice(
     if (after.dev !== state.dev || after.ino !== state.ino || after.size < BigInt(end)) throw new Error("rollout history file changed");
     return {
       device: state.dev.toString(10), inode: state.ino.toString(10), size, start, end,
+      lineStart: firstLineStart(bytes, start, start === 0),
       rows: filteredLines(bytes, start, start === 0, end === size),
     };
   } finally { await file.close(); }
@@ -223,6 +241,15 @@ function itemText(item: Record<string, unknown>): string {
     return part && typeof part.type === "string" && TEXT_PART_TYPES.has(part.type) && typeof part.text === "string"
       ? [part.text]
       : [];
+  }).join("").trim();
+}
+
+// An `AgentMessage` item spells its parts `Text`.
+function agentItemText(item: Record<string, unknown>): string {
+  if (!Array.isArray(item.content)) return "";
+  return item.content.flatMap((raw) => {
+    const part = record(raw);
+    return part?.type === "Text" && typeof part.text === "string" ? [part.text] : [];
   }).join("").trim();
 }
 
@@ -320,8 +347,34 @@ function parseRows(
     // happened to see, and a page that begins mid-turn has no `task_started` at all.
     if (outer?.type === "event_msg" && payload.type === "item_completed") {
       const item = record(payload.item);
-      // Only the owner's. The worker's own replies are read from `response_item` below, and
-      // taking them from here too would show every answer twice.
+      // A reply delivered asynchronously -- a question put to the owner, or an answer sent while
+      // the turn kept working -- is written ONLY here: there is no `response_item` for it. Read
+      // nothing else from here: every other AgentMessage has a `response_item` twin below, and
+      // taking both would show each answer twice. Measured on one long Codex turn: 7 of its 8
+      // final answers were async, and the panel lost each one the moment it reloaded.
+      if (item?.type === "AgentMessage" && item.delivery === "async") {
+        const turn = string(payload.turn_id) ?? currentTurn ?? "";
+        const body = agentItemText(item);
+        if (!body) continue;
+        const index = messages.length;
+        const phase = string(item.phase);
+        messages.push({
+          id: `a:${threadId}:${row.offset}`,
+          turnId: turn,
+          body,
+          completedAt: timestamp(outer.timestamp),
+          terminalStatus: "unknown",
+          turnOrder: row.offset,
+          itemOrder: row.offset,
+          offset: row.offset,
+          ...(phase ? { phase } : {}),
+        });
+        if (turn) rememberTurn(turn, row.offset);
+        else unassigned.push(index);
+        continue;
+      }
+      // Otherwise only the owner's message. The worker's other replies are read from
+      // `response_item` below.
       if (item?.type !== "UserMessage") continue;
       const turn = string(payload.turn_id) ?? currentTurn ?? `rollout:${threadId}:${row.offset}`;
       const clientId = string(item.client_id);
@@ -459,10 +512,13 @@ export async function readCodexRolloutHistoryPage(
     }
     rows.push(...slice.rows);
     scanned += slice.end - slice.start;
-    earliest = slice.start;
+    // Resume at the first complete line, so the line straddling `start` is read whole by the
+    // next slice. A slice with no newline at all (one line longer than a slice) can only move on.
+    const resume = slice.lineStart < slice.end ? slice.lineStart : slice.start;
+    earliest = resume;
     const parsed = parseRows(rows, input.threadId, input.nativeStatus, input.activeTurnId, cursor?.state);
-    if (parsed.messages.length > limit || slice.start === 0 || slice.start === slice.end) break;
-    before = slice.start;
+    if (parsed.messages.length > limit || resume === 0 || slice.start === slice.end) break;
+    before = resume;
   }
 
   if (!identity) return { messages: [], hasOlder: false, openTurnIds: [], terminalTurnIds: [] };

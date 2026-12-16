@@ -38,7 +38,7 @@ test("shows semantic user messages but hides raw app-server control messages", a
     row(500, event("2026-01-01T00:00:04Z", "task_complete", "turn-1")),
   ];
   const page = await readCodexRolloutHistoryPage({
-    readSlice: async () => ({ device: "1", inode: "2", size: 600, start: 0, end: 600, rows }),
+    readSlice: async () => ({ device: "1", inode: "2", size: 600, start: 0, end: 600, lineStart: 0, rows }),
   }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 20 }, new AbortController().signal);
   assert.deepEqual(page.messages.map((item) => [item.role ?? "worker", item.body]), [["you", "real prompt"], ["worker", "answer"]]);
   assert.equal(page.messages[0]!.clientId, "to:web:input");
@@ -46,7 +46,7 @@ test("shows semantic user messages but hides raw app-server control messages", a
 
 test("reads recent Codex messages from bounded rollout slices without native turn history", async () => {
   const slices: RolloutSlice[] = [{
-    device: "1", inode: "2", size: 10_000, start: 5_000, end: 10_000,
+    device: "1", inode: "2", size: 10_000, start: 5_000, end: 10_000, lineStart: 5_000,
     rows: [
       row(5_100, event("2026-01-01T00:00:00Z", "task_started", "turn-1")),
       row(5_200, userMessage("2026-01-01T00:00:01Z", "hello")),
@@ -76,7 +76,7 @@ test("reads recent Codex messages from bounded rollout slices without native tur
 test("uses live native state for an incomplete tail turn", async () => {
   const page = await readCodexRolloutHistoryPage({
     readSlice: async () => ({
-      device: "3", inode: "4", size: 1_000, start: 0, end: 1_000,
+      device: "3", inode: "4", size: 1_000, start: 0, end: 1_000, lineStart: 0,
       rows: [row(100, message("2026-01-01T00:00:01Z", "assistant", "still working", "commentary"))],
     }),
   }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "active", activeTurnId: "active-turn", limit: 20 }, new AbortController().signal);
@@ -113,7 +113,7 @@ test("a never-materialized rollout is empty only when the caller permits it", as
   );
   assert.deepEqual(
     await readLocalRolloutSlice(path, threadId, undefined, 8 * 1024 * 1024, signal, true),
-    { device: "unmaterialized", inode: threadId, size: 0, start: 0, end: 0, rows: [] },
+    { device: "unmaterialized", inode: threadId, size: 0, start: 0, end: 0, lineStart: 0, rows: [] },
   );
 });
 
@@ -126,7 +126,7 @@ test("carries terminal status across message-page boundaries and exposes only th
     row(500, message("2026-01-01T00:00:05Z", "assistant", "new", "commentary", "active")),
   ];
   const readSlice = async (_path: string, _threadId: string, before: number | undefined): Promise<RolloutSlice> => ({
-    device: "1", inode: "2", size: 600, start: 0, end: before ?? 600, rows: rows.filter((item) => item.offset < (before ?? 600)),
+    device: "1", inode: "2", size: 600, start: 0, end: before ?? 600, lineStart: 0, rows: rows.filter((item) => item.offset < (before ?? 600)),
   });
   const input = { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "active", activeTurnId: "active", limit: 1 };
   const first = await readCodexRolloutHistoryPage({ readSlice }, input, new AbortController().signal);
@@ -145,7 +145,7 @@ test("maps aborted and error completions to interrupted and failed terminal turn
     row(400, { timestamp: "2026-01-01T00:00:04Z", type: "event_msg", payload: { type: "task_complete", turn_id: "f", error: { message: "no" } } }),
   ];
   const page = await readCodexRolloutHistoryPage({
-    readSlice: async () => ({ device: "1", inode: "2", size: 500, start: 0, end: 500, rows }),
+    readSlice: async () => ({ device: "1", inode: "2", size: 500, start: 0, end: 500, lineStart: 0, rows }),
   }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 20 }, new AbortController().signal);
   assert.deepEqual(page.messages.map((item) => [item.body, item.terminalStatus]), [["aborted", "interrupted"], ["failed", "failed"]]);
   assert.deepEqual(page.terminalTurnIds, ["a", "f"]);
@@ -159,7 +159,7 @@ test("removes rolled-back turns from paged history", async () => {
     row(400, userMessage("2026-01-01T00:00:04Z", "latest")),
   ];
   const readSlice = async (_path: string, _threadId: string, before: number | undefined): Promise<RolloutSlice> => ({
-    device: "1", inode: "2", size: 500, start: 0, end: before ?? 500, rows: rows.filter((item) => item.offset < (before ?? 500)),
+    device: "1", inode: "2", size: 500, start: 0, end: before ?? 500, lineStart: 0, rows: rows.filter((item) => item.offset < (before ?? 500)),
   });
   const input = { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 1 };
   const first = await readCodexRolloutHistoryPage({ readSlice }, input, new AbortController().signal);
@@ -176,7 +176,7 @@ test("rollback skips standalone assistant turns without consuming the user-turn 
     row(300, { timestamp: "2026-01-01T00:00:03Z", type: "event_msg", payload: { type: "thread_rolled_back", num_turns: 1 } }),
   ];
   const page = await readCodexRolloutHistoryPage({
-    readSlice: async () => ({ device: "1", inode: "2", size: 400, start: 0, end: 400, rows }),
+    readSlice: async () => ({ device: "1", inode: "2", size: 400, start: 0, end: 400, lineStart: 0, rows }),
   }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 20 }, new AbortController().signal);
   assert.deepEqual(page.messages.map((item) => item.body), ["keep"]);
 });
@@ -189,7 +189,7 @@ test("attachment-only user messages remain rollback turn boundaries", async () =
     row(300, { timestamp: "2026-01-01T00:00:03Z", type: "event_msg", payload: { type: "thread_rolled_back", num_turns: 1 } }),
   ];
   const page = await readCodexRolloutHistoryPage({
-    readSlice: async () => ({ device: "1", inode: "2", size: 400, start: 0, end: 400, rows }),
+    readSlice: async () => ({ device: "1", inode: "2", size: 400, start: 0, end: 400, lineStart: 0, rows }),
   }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 20 }, new AbortController().signal);
   assert.deepEqual(page.messages.map((item) => item.body), ["keep"]);
 });
@@ -207,7 +207,7 @@ test("carries attachment-only rollback boundaries across bounded pages", async (
   const readSlice = async (_path: string, _threadId: string, before: number | undefined, maxBytes: number): Promise<RolloutSlice> => {
     const end = before ?? size;
     const start = Math.max(0, end - maxBytes);
-    return { device: "1", inode: "2", size, start, end, rows: rows.filter((item) => item.offset >= start && item.offset < end) };
+    return { device: "1", inode: "2", size, start, end, lineStart: start, rows: rows.filter((item) => item.offset >= start && item.offset < end) };
   };
   const input = { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 1 };
   let page = await readCodexRolloutHistoryPage({ readSlice }, input, new AbortController().signal);
@@ -232,7 +232,7 @@ test("carries unresolved rollback state across bounded empty pages", async () =>
   const readSlice = async (_path: string, _threadId: string, before: number | undefined, maxBytes: number): Promise<RolloutSlice> => {
     const end = before ?? size;
     const start = Math.max(0, end - maxBytes);
-    return { device: "1", inode: "2", size, start, end, rows: rows.filter((item) => item.offset >= start && item.offset < end) };
+    return { device: "1", inode: "2", size, start, end, lineStart: start, rows: rows.filter((item) => item.offset >= start && item.offset < end) };
   };
   const input = { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 1 };
   let page = await readCodexRolloutHistoryPage({ readSlice }, input, new AbortController().signal);
@@ -273,7 +273,7 @@ test("reads the owner's message from the item event current Codex writes", async
     row(400, event("2026-01-01T00:00:03Z", "task_complete", "turn-1")),
   ];
   const page = await readCodexRolloutHistoryPage({
-    readSlice: async () => ({ device: "1", inode: "2", size: 500, start: 0, end: 500, rows }),
+    readSlice: async () => ({ device: "1", inode: "2", size: 500, start: 0, end: 500, lineStart: 0, rows }),
   }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 20 }, new AbortController().signal);
   assert.deepEqual(page.messages.map((item) => [item.role ?? "worker", item.body]), [["you", "real prompt"], ["worker", "answer"]]);
   assert.equal(page.messages[0]!.clientId, "to:web:input");
@@ -293,7 +293,7 @@ test("agent item events are not read as a second copy of the worker's answer", a
     row(400, message("2026-01-01T00:00:03Z", "assistant", "answer", "final_answer")),
   ];
   const page = await readCodexRolloutHistoryPage({
-    readSlice: async () => ({ device: "1", inode: "2", size: 500, start: 0, end: 500, rows }),
+    readSlice: async () => ({ device: "1", inode: "2", size: 500, start: 0, end: 500, lineStart: 0, rows }),
   }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 20 }, new AbortController().signal);
   assert.deepEqual(page.messages.map((item) => [item.role ?? "worker", item.body]), [["you", "ask"], ["worker", "answer"]]);
 });
@@ -317,7 +317,7 @@ test("both spellings of the owner's message are read from one rollout", async ()
     row(800, event("2026-01-01T00:00:07Z", "task_complete", "turn-2")),
   ];
   const page = await readCodexRolloutHistoryPage({
-    readSlice: async () => ({ device: "1", inode: "2", size: 900, start: 0, end: 900, rows }),
+    readSlice: async () => ({ device: "1", inode: "2", size: 900, start: 0, end: 900, lineStart: 0, rows }),
   }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "idle", activeTurnId: null, limit: 20 }, new AbortController().signal);
   assert.deepEqual(page.messages.map((item) => [item.role ?? "worker", item.body]), [
     ["you", "the old way"], ["worker", "first answer"],
@@ -346,4 +346,55 @@ test("local rollout slices carry the item event the owner's message now arrives 
   assert.equal(slice.rows.length, 1);
   assert.ok(slice.rows[0]!.line.includes("UserMessage"));
   assert.ok(!slice.rows[0]!.line.includes("CommandExecution"));
+});
+
+const itemCompleted = (timestamp: string, turnId: string, item: Record<string, unknown>) => ({
+  timestamp, type: "event_msg", payload: { type: "item_completed", thread_id: "thread", turn_id: turnId, item },
+});
+
+test("reads a reply delivered asynchronously, which Codex writes only as a completed item", async () => {
+  const rows = [
+    row(100, event("2026-01-01T00:00:00Z", "task_started", "turn-1")),
+    row(200, itemCompleted("2026-01-01T00:00:01Z", "turn-1", { type: "UserMessage", id: "u1", client_id: "to:web:1", content: [{ type: "text", text: "is mine largest?" }] })),
+    row(300, message("2026-01-01T00:00:02Z", "assistant", "checking", "commentary", "turn-1")),
+    // The ordinary reply's own completed item: its twin is the response_item above, so it must not be read again.
+    row(350, itemCompleted("2026-01-01T00:00:02Z", "turn-1", { type: "AgentMessage", id: "msg_1", phase: "commentary", content: [{ type: "Text", text: "checking" }] })),
+    row(400, itemCompleted("2026-01-01T00:00:03Z", "turn-1", { type: "AgentMessage", id: "call_1", phase: "final_answer", delivery: "async", content: [{ type: "Text", text: "Yes, yours is the largest." }] })),
+  ];
+  const page = await readCodexRolloutHistoryPage({
+    readSlice: async () => ({ device: "1", inode: "2", size: 500, start: 0, end: 500, lineStart: 0, rows }),
+  }, { path: "/x/rollout-thread.jsonl", threadId: "thread", nativeStatus: "active", activeTurnId: "turn-1", limit: 20 }, new AbortController().signal);
+  assert.deepEqual(page.messages.map((item) => [item.role ?? "worker", item.body, item.turnId, item.phase]), [
+    ["you", "is mine largest?", "turn-1", undefined],
+    ["worker", "checking", "turn-1", "commentary"],
+    ["worker", "Yes, yours is the largest.", "turn-1", "final_answer"],
+  ]);
+});
+
+test("a line straddling a slice boundary is read whole by the next slice, not dropped by both", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "qiyan-rollout-boundary-"));
+  const threadId = "019f0000-0000-7000-8000-0000000000b1";
+  const path = join(dir, `rollout-2026-01-01T00-00-00-${threadId}.jsonl`);
+  const slice = 8 * 1024 * 1024;
+  const line = (value: unknown) => `${JSON.stringify(value)}\n`;
+  const tail = line(message("2026-01-01T00:00:09Z", "assistant", "tail", "final_answer", "turn-1"));
+  const straddler = line(userMessage("2026-01-01T00:00:05Z", "straddling the boundary"));
+  // Filler sized so the first 8 MB slice (read back from the end) starts in the middle of `straddler`.
+  const fillerLine = line({ timestamp: "2026-01-01T00:00:01Z", type: "response_item", payload: { type: "reasoning", text: "x".repeat(1000) } });
+  const afterCount = Math.floor((slice - tail.length - Math.floor(straddler.length / 2)) / fillerLine.length);
+  const after = fillerLine.repeat(afterCount);
+  const gap = slice - tail.length - after.length;
+  const pad = line({ timestamp: "2026-01-01T00:00:06Z", type: "response_item", payload: { type: "reasoning", text: "y".repeat(Math.max(0, gap - straddler.length / 2 - 120)) } });
+  const head = line(event("2026-01-01T00:00:00Z", "task_started", "turn-1")) + fillerLine.repeat(50);
+  const body = head + straddler + pad + after + tail;
+  await writeFile(path, body, { mode: 0o600 });
+  const straddleStart = Buffer.byteLength(head);
+  const sliceStart = Buffer.byteLength(body) - slice;
+  assert.ok(sliceStart > straddleStart && sliceStart < straddleStart + Buffer.byteLength(straddler),
+    "fixture must put the slice boundary inside the straddling line");
+
+  const page = await readCodexRolloutHistoryPage({
+    readSlice: (p, t, before, maxBytes, signal) => readLocalRolloutSlice(p, t, before, maxBytes, signal),
+  }, { path, threadId, nativeStatus: "idle", activeTurnId: null, limit: 20 }, new AbortController().signal);
+  assert.deepEqual(page.messages.map((item) => item.body), ["straddling the boundary", "tail"]);
 });
