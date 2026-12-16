@@ -4,6 +4,9 @@ import { AppError, observedOutcome } from "../../src/core/errors.ts";
 import { turnNoLongerSteerable } from "../../src/app-server/pool.ts";
 import { CursorRuntime, type CursorPluginClient } from "../../src/endpoints/cursor-runtime.ts";
 import type { CursorSessionEvent } from "../../src/cursor-host/session.ts";
+import { normalize } from "../../src/webui/worker-stream.ts";
+import { workerConversationRows } from "../../src/webui/worker-conversation.ts";
+import { workerItemMessageId } from "../../webui-client/src/worker-chat-stream.ts";
 
 const DIGEST = `sha256:${"d".repeat(64)}`;
 
@@ -90,8 +93,11 @@ class FakePlugin implements CursorPluginClient {
   emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
 }
 
-async function runtime(options: { goalConfirmMs?: number; goalEndedGraceMs?: number; now?: () => number } = {}): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }> }> {
+async function runtime(options: { goalConfirmMs?: number; goalEndedGraceMs?: number; now?: () => number } = {}): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }>; owner: Array<{ method: string; params: any }> }> {
   const notes: Array<{ method: string; params: any }> = [];
+  // The owner's own messages, published as the runtime sends them, kept apart: the tests below
+  // read `notes` as the worker's side of the stream.
+  const owner: Array<{ method: string; params: any }> = [];
   let plugin!: FakePlugin;
   const endpoint = new CursorRuntime({
     id: "cursor-local",
@@ -103,9 +109,9 @@ async function runtime(options: { goalConfirmMs?: number; goalEndedGraceMs?: num
     ...(options.now ? { now: options.now } : {}),
     createPlugin: (handlers) => { plugin = new FakePlugin(handlers.onEvent); return plugin; },
   });
-  endpoint.onNotification((method, params) => notes.push({ method, params }));
+  endpoint.onNotification((method, params) => ((params as any)?.item?.type === "userMessage" ? owner : notes).push({ method, params }));
   await endpoint.start();
-  return { endpoint, plugin, notes };
+  return { endpoint, plugin, notes, owner };
 }
 
 function sessionIdOf(plugin: FakePlugin): string {
@@ -1532,4 +1538,60 @@ test("a history with replies but no owner message is read again, not cached", as
   await endpoint.request("thread/turns/list", { threadId });
   await endpoint.request("thread/turns/list", { threadId });
   assert.equal(reads(), 3, "a whole one is cached as before");
+});
+
+// The parity contract (docs/development/webui-single-timeline-design.md §1): every message the panel
+// sees live -- the owner's prompt, a steer, the worker's replies -- has the id, role, body and send
+// id the re-keyed stored view gives it. The stored turn is in the shape `readAgentHistory` builds:
+// keyed by run id, owner messages `run:request` and `run:request:n`, replies `run:n`. A steer Cursor
+// queued as a follow-up run is its own stored turn, whose prompt carries the steer's send id.
+test("Cursor live items and re-keyed history give each message the same id, role, body and send id", async () => {
+  const { endpoint, plugin, notes, owner } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "to:web:1", input: [{ text: "review the PR" }] });
+  plugin.emitRaw({ type: "turn/accepted", sessionId: session, at: 0, uuid: "to:web:1", runId: "run-1" });
+  plugin.say(session, "reading the diff");
+  plugin.tool(session, "call-1");
+  await endpoint.request("turn/steer", { threadId, clientUserMessageId: "to:web:2", input: [{ text: "check lint too" }], expectedTurnId: "to:web:1" });
+  plugin.say(session, "lint is clean");
+  plugin.finish(session, "to:web:1", "completed", "run-1");
+  plugin.steerOutcome = { outcome: "queued", followUpTurnId: "run-2" };
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "to:web:3", input: [{ text: "and the docs" }] });
+  plugin.emitRaw({ type: "turn/accepted", sessionId: session, at: 0, uuid: "to:web:3", runId: "run-3" });
+  await endpoint.request("turn/steer", { threadId, clientUserMessageId: "to:web:4", input: [{ text: "skip the changelog" }] });
+  plugin.say(session, "docs updated");
+  plugin.finish(session, "to:web:3", "completed", "run-3");
+
+  const seen = new Set<string>();
+  const live = [...owner, ...notes].flatMap(({ method, params }) => {
+    const event = normalize(method, params);
+    if (event?.kind !== "item-completed") return [];
+    const role = event.item.type === "user-message" ? "you" : "worker";
+    const id = workerItemMessageId(role, event.turnId, event.item.id);
+    if (seen.has(id)) return [];
+    seen.add(id);
+    return [{ id, role, body: event.item.text, ...(event.item.type === "user-message" && event.item.clientId ? { clientId: event.item.clientId } : {}) }];
+  });
+
+  const user = (id: string, text: string) => ({ type: "userMessage", id, text, phase: "request", content: [{ type: "text", text }] });
+  const said = (id: string, text: string) => ({ type: "agentMessage", id, text, phase: "final_answer" });
+  plugin.historyTurns = [
+    { id: "run-1", status: "completed", items: [user("run-1:request", "review the PR"), said("run-1:0", "reading the diff"), user("run-1:request:1", "check lint too"), said("run-1:1", "lint is clean")] },
+    { id: "run-3", status: "completed", items: [user("run-3:request", "and the docs"), said("run-3:0", "docs updated")] },
+    { id: "run-2", status: "completed", items: [user("run-2:request", "skip the changelog")] },
+  ];
+  const page = await endpoint.request<{ data: unknown[] }>("thread/turns/list", { threadId, limit: 10, sortDirection: "asc" });
+  const reloaded = workerConversationRows(page.data).map((row) => ({
+    id: row.id, role: row.role, body: row.body, ...(row.clientId ? { clientId: row.clientId } : {}),
+  }));
+
+  const byId = (rows: Array<{ id: string }>) => [...rows].sort((left, right) => left.id.localeCompare(right.id));
+  // The follow-up's prompt is not live (Cursor starts that run itself), so it is only in history,
+  // carrying the steer's send id that pairs it with the pending bubble.
+  assert.deepEqual(byId(reloaded.filter((row) => row.id !== "u:run-2:run-2:request")), byId(live));
+  assert.deepEqual(reloaded.find((row) => row.id === "u:run-2:run-2:request"),
+    { id: "u:run-2:run-2:request", role: "you", body: "skip the changelog", clientId: "to:web:4" });
 });
