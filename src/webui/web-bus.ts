@@ -27,9 +27,20 @@ export interface WorkerSubscriptionResult extends WorkerSubscription {
 
 interface ReplayEntry {
   seq: number;
+  // The first seq this entry stands for. Consecutive deltas of one message are coalesced into one
+  // entry, so a long answer streaming does not push the rest of a turn out of the buffer.
+  firstSeq: number;
+  // For a coalesced delta: where in its text each seq's delta starts, so a replay can resume inside it.
+  offsets?: number[];
   event: WorkerChatEvent;
   bytes: number;
 }
+
+// Status lines and task counts are state, not history: only the newest means anything. They are
+// sent outside the numbered stream, never take replay slots, and are re-sent on (re)subscribe.
+type WorkerStateEvent = Extract<WorkerChatEvent, { kind: "status-updated" | "tasks-updated" }>;
+const isStateEvent = (event: WorkerChatEvent): event is WorkerStateEvent =>
+  event.kind === "status-updated" || event.kind === "tasks-updated";
 
 interface SubscriptionState {
   subscription: WorkerSubscription;
@@ -96,11 +107,6 @@ export class WebBus {
     let subscriptionId = randomUUID();
     while (this.subscriptionsById.has(subscriptionId)) subscriptionId = randomUUID();
     const subscription: WorkerSubscription = { ...target, subscriptionId };
-    // Detached while it is seeded below. A socket on the state sends each event at once, and that
-    // is BEFORE the caller has replied `worker/subscribed` -- so the panel received events for a
-    // subscription id it had not been told yet and dropped them, and the seeded status line
-    // reached it only when the worker next said something. Seeded into the replay buffer only;
-    // the caller replays it after the reply.
     const state: SubscriptionState = {
       subscription, replay: [], replayBytes: 0, latestSeq: 0, droppedThroughSeq: 0,
     };
@@ -110,22 +116,36 @@ export class WebBus {
     const subscriptions = this.subscriptionsByWorker.get(key) ?? new Set<SubscriptionState>();
     subscriptions.add(state);
     this.subscriptionsByWorker.set(key, subscriptions);
-    // Through the ordinary numbered path rather than out of band, so it lands in this
-    // subscription's replay buffer and cannot arrive out of order with what follows.
-    const tasks = this.workerTasks.get(key);
-    if (tasks) this.publishSubscription(state, tasks);
-    const status = this.workerStatus.get(key);
-    if (status) this.publishSubscription(state, status);
     state.socket = socket;
     return { ...subscription, resumed: false, replayGap: false, latestSeq: state.latestSeq };
   }
 
+  // After the caller's `worker/subscribed` reply, never before it: the panel drops anything for a
+  // subscription id it has not been told. The buffered events past `afterSeq` (none for a new
+  // subscription), then the worker's current status line and task counts.
   replay(subscriptionId: string, afterSeq: number): void {
     const state = this.subscriptionsById.get(subscriptionId);
-    if (!state?.socket || this.replayGap(state, afterSeq)) return;
-    for (const entry of state.replay) {
-      if (entry.seq > afterSeq) this.sendWorkerEntry(state, entry);
+    if (!state?.socket) return;
+    if (!this.replayGap(state, afterSeq)) {
+      for (const entry of state.replay) {
+        if (entry.seq <= afterSeq) continue;
+        if (entry.firstSeq > afterSeq || entry.event.kind !== "agent-message-delta") { this.sendWorkerEntry(state, entry); continue; }
+        // The panel has this coalesced delta's start: send it the rest.
+        const from = entry.offsets?.[afterSeq + 1 - entry.firstSeq] ?? entry.event.delta.length;
+        this.sendWorkerEntry(state, { ...entry, firstSeq: afterSeq + 1, event: { ...entry.event, delta: entry.event.delta.slice(from) } });
+      }
     }
+    const key = workerKey(state.subscription.endpointId, state.subscription.threadId);
+    const tasks = this.workerTasks.get(key);
+    if (tasks?.kind === "tasks-updated") this.sendWorkerState(state, tasks);
+    const status = this.workerStatus.get(key);
+    if (status) this.sendWorkerState(state, status);
+  }
+
+  // The last seq this subscription has been sent, or undefined for none. A history read stamps its
+  // page with this, taken as the read starts: a live event numbered after it is newer than the page.
+  latestSeq(subscriptionId: string): number | undefined {
+    return this.subscriptionsById.get(subscriptionId)?.latestSeq;
   }
 
   unsubscribe(socket: WebSocket): void { this.deleteSocketSubscription(socket); }
@@ -217,22 +237,52 @@ export class WebBus {
   }
 
   private publishSubscription(state: SubscriptionState, event: WorkerChatEvent): void {
+    if (isStateEvent(event)) { this.sendWorkerState(state, event); return; }
     const seq = ++state.latestSeq;
+    const last = state.replay.at(-1);
+    if (event.kind === "agent-message-delta" && last?.event.kind === "agent-message-delta" && last.seq === seq - 1
+      && last.event.turnId === event.turnId && last.event.itemId === event.itemId) {
+      // Coalesced in the buffer, sent as itself: the live socket gets each delta, a replay gets one.
+      const merged: WorkerChatEvent = { ...last.event, delta: last.event.delta + event.delta };
+      const offsets = [...(last.offsets ?? [0]), last.event.delta.length];
+      const bytes = Buffer.byteLength(JSON.stringify(merged), "utf8") + 256 + offsets.length * 8;
+      if (bytes <= MAX_REPLAY_EVENT_BYTES) {
+        state.replayBytes += bytes - last.bytes;
+        state.replay[state.replay.length - 1] = { seq, firstSeq: last.firstSeq, offsets, event: merged, bytes };
+        this.trimReplay(state);
+        if (state.socket) this.sendWorkerEntry(state, { seq, firstSeq: seq, event, bytes });
+        return;
+      }
+    }
     const bytes = Buffer.byteLength(JSON.stringify(event), "utf8") + 256;
-    const entry: ReplayEntry = { seq, event, bytes };
+    const entry: ReplayEntry = { seq, firstSeq: seq, event, bytes };
     if (bytes <= MAX_REPLAY_EVENT_BYTES) {
       state.replay.push(entry);
       state.replayBytes += bytes;
-      while (state.replay.length > this.maxReplayEvents || state.replayBytes > this.maxReplayBytes) {
-        const removed = state.replay.shift();
-        if (!removed) break;
-        state.replayBytes -= removed.bytes;
-        state.droppedThroughSeq = Math.max(state.droppedThroughSeq, removed.seq);
-      }
+      this.trimReplay(state);
     } else {
       state.droppedThroughSeq = seq;
     }
     if (state.socket) this.sendWorkerEntry(state, entry);
+  }
+
+  private trimReplay(state: SubscriptionState): void {
+    while (state.replay.length > this.maxReplayEvents || state.replayBytes > this.maxReplayBytes) {
+      const removed = state.replay.shift();
+      if (!removed) break;
+      state.replayBytes -= removed.bytes;
+      state.droppedThroughSeq = Math.max(state.droppedThroughSeq, removed.seq);
+    }
+  }
+
+  private sendWorkerState(state: SubscriptionState, event: WorkerStateEvent): void {
+    const socket = state.socket;
+    if (!socket) return;
+    const subscription = state.subscription;
+    this.send(socket, {
+      type: "worker/state", nickname: subscription.nickname, requestId: subscription.requestId,
+      subscriptionId: subscription.subscriptionId, event,
+    });
   }
 
   private sendWorkerEntry(state: SubscriptionState, entry: ReplayEntry): void {
@@ -242,7 +292,8 @@ export class WebBus {
     const payload = JSON.stringify({
       type: "worker/event", nickname: subscription.nickname, requestId: subscription.requestId,
       subscriptionId: subscription.subscriptionId, streamId: subscription.subscriptionId,
-      seq: entry.seq, event: entry.event,
+      // A coalesced entry stands for every seq from firstSeq: the panel checks continuity from there.
+      seq: entry.seq, ...(entry.firstSeq === entry.seq ? {} : { firstSeq: entry.firstSeq }), event: entry.event,
     });
     const bytes = Buffer.byteLength(payload);
     if (socket.readyState !== 1 || bytes > MAX_WORKER_SOCKET_BYTES || socket.bufferedAmount + bytes > MAX_WORKER_SOCKET_BYTES) {
@@ -257,7 +308,7 @@ export class WebBus {
   private replayGap(state: SubscriptionState, afterSeq: number): boolean {
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || afterSeq > state.latestSeq) return true;
     if (afterSeq < state.droppedThroughSeq) return true;
-    const first = state.replay[0]?.seq;
+    const first = state.replay[0]?.firstSeq;
     return first !== undefined && first > afterSeq + 1;
   }
 

@@ -72,16 +72,17 @@ test("a panel opened while work is already running is told the current counts", 
   bus.add(ws);
   const sub = bus.subscribe(ws, { nickname: "worker", endpointId: "local", threadId: "thread", mappingId: "m1", requestId: crypto.randomUUID() });
   // Nothing before the server's `worker/subscribed` reply: the panel drops events for a
-  // subscription id it has not been told yet. The server replays the seeded buffer after it.
-  assert.equal(events.length, 0, "seeded, not sent, until the subscription has been acknowledged");
+  // subscription id it has not been told yet. The server sends the current state after it.
+  assert.equal(events.length, 0, "not sent until the subscription has been acknowledged");
   bus.replay(sub.subscriptionId, 0);
 
   assert.equal(events.length, 1, "the subscriber is told on arrival, not on the next change");
   assert.deepEqual((events[0] as any).event,
     { kind: "tasks-updated", background: 2, subagents: 1, descriptions: ["build", "scan", "review"] });
-  // Numbered like any other event, so the client's sequence and replay stay consistent.
-  assert.equal((events[0] as any).seq, 1);
-  assert.equal(sub.latestSeq, 1);
+  // State, outside the numbered stream: it takes no seq and no replay slot.
+  assert.equal((events[0] as any).type, "worker/state");
+  assert.equal((events[0] as any).seq, undefined);
+  assert.equal(sub.latestSeq, 0);
 });
 
 // A snapshot that stops tracking while unwatched would report work that has since finished, which
