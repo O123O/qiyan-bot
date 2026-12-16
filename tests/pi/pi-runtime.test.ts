@@ -902,7 +902,7 @@ test("Pi live items and reloaded history give each message the same id, role, bo
     const event = normalize(method, params);
     if (event?.kind !== "item-completed") return [];
     const role = event.item.type === "agent-message" ? "worker" : event.item.selfStarted ? "event" : "you";
-    const id = workerItemMessageId(role, event.turnId, event.item.id);
+    const id = workerItemMessageId(role, event.item.id);
     if (seen.has(id)) return [];
     seen.add(id);
     return [{

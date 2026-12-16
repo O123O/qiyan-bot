@@ -1570,7 +1570,7 @@ test("Cursor live items and re-keyed history give each message the same id, role
     const event = normalize(method, params);
     if (event?.kind !== "item-completed") return [];
     const role = event.item.type === "user-message" ? "you" : "worker";
-    const id = workerItemMessageId(role, event.turnId, event.item.id);
+    const id = workerItemMessageId(role, event.item.id);
     if (seen.has(id)) return [];
     seen.add(id);
     return [{ id, role, body: event.item.text, ...(event.item.type === "user-message" && event.item.clientId ? { clientId: event.item.clientId } : {}) }];
@@ -1591,7 +1591,7 @@ test("Cursor live items and re-keyed history give each message the same id, role
   const byId = (rows: Array<{ id: string }>) => [...rows].sort((left, right) => left.id.localeCompare(right.id));
   // The follow-up's prompt is not live (Cursor starts that run itself), so it is only in history,
   // carrying the steer's send id that pairs it with the pending bubble.
-  assert.deepEqual(byId(reloaded.filter((row) => row.id !== "u:run-2:run-2:request")), byId(live));
-  assert.deepEqual(reloaded.find((row) => row.id === "u:run-2:run-2:request"),
-    { id: "u:run-2:run-2:request", role: "you", body: "skip the changelog", clientId: "to:web:4" });
+  assert.deepEqual(byId(reloaded.filter((row) => row.id !== "u:run-2:request")), byId(live));
+  assert.deepEqual(reloaded.find((row) => row.id === "u:run-2:request"),
+    { id: "u:run-2:request", role: "you", body: "skip the changelog", clientId: "to:web:4" });
 });

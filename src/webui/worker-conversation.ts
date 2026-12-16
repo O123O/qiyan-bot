@@ -122,16 +122,16 @@ export function workerConversationRows(turns: readonly unknown[]): WorkerConvoRo
         if (!body) return;
         // A prompt the worker's harness raised itself is a notice, not a message from you.
         if (item.selfStarted === true) {
-          rows.push({ id: `e:${turnId}:${itemId}`, turnId, role: "event", body, completedAt: itemAt || startedMs, terminalStatus: status, turnOrder: stableTurnOrder, itemOrder: stableItemOrder });
+          rows.push({ id: `e:${itemId}`, turnId, role: "event", body, completedAt: itemAt || startedMs, terminalStatus: status, turnOrder: stableTurnOrder, itemOrder: stableItemOrder });
           return;
         }
         const clientId = typeof item.clientId === "string" && item.clientId ? item.clientId : undefined;
-        rows.push({ id: `u:${turnId}:${itemId}`, turnId, role: "you", body, completedAt: itemAt || startedMs, terminalStatus: status, turnOrder: stableTurnOrder, itemOrder: stableItemOrder, ...(clientId ? { clientId } : {}) });
+        rows.push({ id: `u:${itemId}`, turnId, role: "you", body, completedAt: itemAt || startedMs, terminalStatus: status, turnOrder: stableTurnOrder, itemOrder: stableItemOrder, ...(clientId ? { clientId } : {}) });
         return;
       }
       if (item.type !== "agentMessage" || typeof item.text !== "string" || !item.text) return;
       const phase = typeof item.phase === "string" && item.phase ? item.phase : undefined;
-      rows.push({ id: `a:${turnId}:${itemId}`, turnId, role: "worker", body: item.text, completedAt: itemAt || completedMs, terminalStatus: status, turnOrder: stableTurnOrder, itemOrder: stableItemOrder, ...(phase ? { phase } : {}) });
+      rows.push({ id: `a:${itemId}`, turnId, role: "worker", body: item.text, completedAt: itemAt || completedMs, terminalStatus: status, turnOrder: stableTurnOrder, itemOrder: stableItemOrder, ...(phase ? { phase } : {}) });
     });
   });
   rows.sort(compareKey);

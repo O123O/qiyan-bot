@@ -88,7 +88,7 @@ test("codex: every completed message has the same id, body and time live and on 
     const event = normalize(method, params);
     assert.ok(event && event.kind === "item-completed", `live ${item.id} must normalize to a completed item`);
     const role = event.item.type === "user-message" ? "you" as const : "worker" as const;
-    return { id: workerItemMessageId(role, event.turnId, event.item.id), body: event.item.text, at: event.atMs };
+    return { id: workerItemMessageId(role, event.item.id), body: event.item.text, at: event.atMs };
   });
 
   const page = await history([
@@ -114,7 +114,7 @@ test("codex: a thread resumed on a newer Codex reads each format once, per turn"
   ]);
   assert.deepEqual(page.messages.map((message) => message.body),
     ["old question", "old answer", "start the run", "Starting it now."]);
-  assert.equal(page.messages[3]!.id, workerItemMessageId("worker", "turn-1", "msg_a1"));
+  assert.equal(page.messages[3]!.id, workerItemMessageId("worker", "msg_a1"));
 });
 
 // Cut from a real rollout (2026-12-15), text redacted and ids renamed, records kept in the order
@@ -127,7 +127,7 @@ const realItems = realTurn.flatMap((line) => line.payload.type === "item_complet
 test("codex (real record order): every item is read once, under the id the panel uses live", async () => {
   const page = await history(realTurn);
   assert.deepEqual(page.messages.map((message) => [message.id, message.body]), realItems.map(({ turnId, item }) => [
-    workerItemMessageId(item.type === "UserMessage" ? "you" : "worker", turnId, item.id), item.content[0]!.text,
+    workerItemMessageId(item.type === "UserMessage" ? "you" : "worker", item.id), item.content[0]!.text,
   ]));
   assert.ok(realItems.some(({ item }) => item.delivery === "async"), "the fixture must hold an async reply");
 });
@@ -168,7 +168,7 @@ test("codex: an item whose text this reader cannot take does not hide its twin",
     { timestamp: iso(600), type: "event_msg", payload: { type: "item_completed", turn_id: "turn-1", completed_at_ms: 600, item: { type: "AgentMessage", id: "msg_y", content: [{ type: "Unknown", data: 1 }] } } },
     { timestamp: iso(601), type: "response_item", payload: { type: "message", id: "msg_y", role: "assistant", internal_chat_message_metadata_passthrough: { turn_id: "turn-1" }, content: [{ type: "output_text", text: "still here" }] } },
   ]);
-  assert.deepEqual(page.messages.map((message) => [message.id, message.body]), [["a:turn-1:msg_y", "still here"]]);
+  assert.deepEqual(page.messages.map((message) => [message.id, message.body]), [["a:msg_y", "still here"]]);
 });
 
 test("codex: a rollback removes the item-keyed messages of the turns it undoes", async () => {
@@ -184,5 +184,5 @@ test("codex: a turnless reply record read first takes the turn its item names", 
     { timestamp: iso(600), type: "response_item", payload: { type: "message", id: "msg_z", role: "assistant", content: [{ type: "output_text", text: "late turn" }] } },
     { timestamp: iso(601), type: "event_msg", payload: { type: "item_completed", turn_id: "turn-9", completed_at_ms: 601, item: { type: "AgentMessage", id: "msg_z", content: [{ type: "Text", text: "late turn" }] } } },
   ]);
-  assert.deepEqual(page.messages.map((message) => [message.id, message.turnId, message.completedAt]), [["a:turn-9:msg_z", "turn-9", 601]]);
+  assert.deepEqual(page.messages.map((message) => [message.id, message.turnId, message.completedAt]), [["a:msg_z", "turn-9", 601]]);
 });

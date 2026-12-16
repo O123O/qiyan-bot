@@ -30,7 +30,7 @@ test("native user item replaces the correlated optimistic bubble", () => {
   let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "codex", ids.requestId), ids.subscriptionId);
   state = addOptimisticWorkerMessage(state, "to:web:input", "hello", 1);
   state = receiveWorkerEvent(state, envelope({ kind: "item-started", turnId: "turn", atMs: 2, item: { type: "user-message", id: "u1", clientId: "to:web:input", text: "hello" } }));
-  assert.deepEqual(state.messages.map((message) => [message.id, message.body, message.optimistic]), [["u:turn:u1", "hello", false]]);
+  assert.deepEqual(state.messages.map((message) => [message.id, message.body, message.optimistic]), [["u:u1", "hello", false]]);
 });
 
 test("native user item replaces history that already replaced its optimistic bubble", () => {
@@ -47,7 +47,7 @@ test("native user item replaces history that already replaced its optimistic bub
     kind: "item-started", turnId: "turn", atMs: 2,
     item: { type: "user-message", id: "u1", clientId: "to:web:input", text: "hello" },
   }));
-  assert.deepEqual(state.messages.map((message) => [message.id, message.body, message.optimistic]), [["u:turn:u1", "hello", false]]);
+  assert.deepEqual(state.messages.map((message) => [message.id, message.body, message.optimistic]), [["u:u1", "hello", false]]);
 });
 
 test("a Claude message stays visible while an active turn delays native acceptance", () => {
@@ -76,7 +76,7 @@ test("a reloaded message rejoins its live twin even when their phases disagree",
 
   state = applyWorkerSnapshot(state, {
     messages: [{
-      id: "a:turn:disk-uuid:0", turnId: "turn", body: "Yes — and it should unify more cleanly.", completedAt: 5,
+      id: "a:disk-uuid:0", turnId: "turn", body: "Yes — and it should unify more cleanly.", completedAt: 5,
       terminalStatus: "completed", phase: "final_answer", turnOrder: 100, itemOrder: 100,
     }],
     hasOlder: false, terminalTurnIds: ["turn"], openTurnIds: [],
@@ -98,7 +98,7 @@ test("a native Claude user event replaces only the pending message with its send
 
   assert.deepEqual(state.messages.map((message) => [message.id, message.clientId, message.optimistic]), [
     ["optimistic:to:web:first", "to:web:first", true],
-    ["u:to:web:second:to:web:second", "to:web:second", false],
+    ["u:to:web:second", "to:web:second", false],
   ]);
 });
 
@@ -132,26 +132,26 @@ test("a Claude snapshot row replaces its own pending message, and a row with the
   state = addOptimisticWorkerMessage(state, "to:web:pending", "repeat", 10);
   state = applyWorkerSnapshot(state, {
     messages: [{
-      id: "u:old:old", turnId: "old", body: "repeat", completedAt: 5, clientId: "old",
+      id: "u:old", turnId: "old", body: "repeat", completedAt: 5, clientId: "old",
       terminalStatus: "completed", role: "you", turnOrder: 1, itemOrder: 1,
     }],
     hasOlder: false, terminalTurnIds: ["old"], openTurnIds: [],
   });
   assert.deepEqual(state.messages.map((message) => [message.id, message.optimistic]), [
-    ["u:old:old", false],
+    ["u:old", false],
     ["optimistic:to:web:pending", true],
   ]);
 
   state = applyWorkerSnapshot(state, {
     messages: [{
-      id: "u:to:web:pending:to:web:pending", turnId: "to:web:pending", body: "repeat", completedAt: 12, clientId: "to:web:pending",
+      id: "u:to:web:pending", turnId: "to:web:pending", body: "repeat", completedAt: 12, clientId: "to:web:pending",
       terminalStatus: "inProgress", role: "you", turnOrder: 2, itemOrder: 1,
     }],
     hasOlder: false, terminalTurnIds: [], openTurnIds: ["to:web:pending"],
   });
   assert.deepEqual(state.messages.map((message) => [message.id, message.clientId, message.optimistic]), [
-    ["u:old:old", "old", false],
-    ["u:to:web:pending:to:web:pending", "to:web:pending", false],
+    ["u:old", "old", false],
+    ["u:to:web:pending", "to:web:pending", false],
   ]);
 });
 
@@ -167,7 +167,7 @@ test("a Claude send folded into a running turn is one row live and after reload"
   }));
   state = applyWorkerSnapshot(state, {
     messages: [{
-      id: "u:to:web:running:attach-1", turnId: "to:web:running", body: "use bits", completedAt: 12, clientId: "to:web:steer",
+      id: "u:attach-1", turnId: "to:web:running", body: "use bits", completedAt: 12, clientId: "to:web:steer",
       terminalStatus: "inProgress", role: "you", turnOrder: 1, itemOrder: 2,
     }],
     hasOlder: false, terminalTurnIds: [], openTurnIds: ["to:web:running"],
@@ -183,12 +183,12 @@ test("a snapshot event row stays an event", () => {
   let state = beginWorkerSubscription("worker", "claude", ids.requestId);
   state = applyWorkerSnapshot(state, {
     messages: [{
-      id: "e:t1:r1", turnId: "t1", body: "Another Claude session sent a message", completedAt: 5,
+      id: "e:r1", turnId: "t1", body: "Another Claude session sent a message", completedAt: 5,
       terminalStatus: "completed", role: "event", turnOrder: 1, itemOrder: 0,
     }],
     hasOlder: false, terminalTurnIds: ["t1"], openTurnIds: [],
   });
-  assert.deepEqual(state.messages.map((message) => [message.id, message.role]), [["e:t1:r1", "event"]]);
+  assert.deepEqual(state.messages.map((message) => [message.id, message.role]), [["e:r1", "event"]]);
 });
 
 // An agent message streamed while the session believed a stale turn was still running carries
@@ -231,7 +231,7 @@ test("agent deltas accumulate into one draft and item completion replaces it aut
   state = receiveWorkerEvent(state, envelope({ kind: "agent-message-delta", turnId: "turn", itemId: "a1", delta: "ing" }));
   assert.deepEqual(state.messages.map((message) => [message.body, message.streaming]), [["working", true]]);
   state = receiveWorkerEvent(state, envelope({ kind: "item-completed", turnId: "turn", atMs: 3, item: { type: "agent-message", id: "a1", text: "complete", phase: "final_answer" } }));
-  assert.deepEqual(state.messages.map((message) => [message.id, message.body, message.streaming, message.phase]), [["a:turn:a1", "complete", false, "final_answer"]]);
+  assert.deepEqual(state.messages.map((message) => [message.id, message.body, message.streaming, message.phase]), [["a:a1", "complete", false, "final_answer"]]);
   state = receiveWorkerEvent(state, envelope({ kind: "agent-message-delta", turnId: "turn", itemId: "a1", delta: "duplicate" }));
   assert.equal(state.messages[0]!.body, "complete");
 });
@@ -239,7 +239,7 @@ test("agent deltas accumulate into one draft and item completion replaces it aut
 test("switching away and back retains the bounded recent timeline", () => {
   let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "codex", ids.requestId), ids.subscriptionId);
   state = applyWorkerSnapshot(state, {
-    messages: [{ id: "a:done:a1", turnId: "done", body: "old", completedAt: 1, terminalStatus: "completed", turnOrder: 0, itemOrder: 0 }],
+    messages: [{ id: "a:a1", turnId: "done", body: "old", completedAt: 1, terminalStatus: "completed", turnOrder: 0, itemOrder: 0 }],
     hasOlder: false, terminalTurnIds: ["done"], openTurnIds: [],
   });
   state = receiveWorkerEvent(state, envelope({ kind: "item-completed", turnId: "running", item: { type: "user-message", id: "u1", text: "question" } }));
@@ -292,7 +292,7 @@ test("the selected panel resubscribes when its mapping identity changes", async 
 
 test("terminal proof preserves a retained live item omitted from the bounded page", () => {
   const retained = [{
-    id: "a:turn:a", turnId: "turn", body: "partial", completedAt: 1,
+    id: "a:a", turnId: "turn", body: "partial", completedAt: 1,
     terminalStatus: "", role: "worker" as const, streaming: true, optimistic: false,
   }];
   let state = beginWorkerSubscription("worker", "codex", ids.requestId, retained);
@@ -302,12 +302,12 @@ test("terminal proof preserves a retained live item omitted from the bounded pag
 
 test("a bounded snapshot authoritatively replaces a retained row with the same native item id", () => {
   const retained = [{
-    id: "a:turn:a", turnId: "turn", body: "live value", completedAt: 1,
+    id: "a:a", turnId: "turn", body: "live value", completedAt: 1,
     terminalStatus: "", role: "worker" as const, streaming: true, optimistic: false,
   }];
   let state = beginWorkerSubscription("worker", "codex", ids.requestId, retained, "mapping");
   state = applyWorkerSnapshot(state, {
-    messages: [{ id: "a:turn:a", turnId: "turn", body: "native value", completedAt: 2, terminalStatus: "completed", turnOrder: 0, itemOrder: 0 }],
+    messages: [{ id: "a:a", turnId: "turn", body: "native value", completedAt: 2, terminalStatus: "completed", turnOrder: 0, itemOrder: 0 }],
     hasOlder: false, terminalTurnIds: ["turn"], openTurnIds: [],
   });
   assert.deepEqual(state.messages.map((message) => [message.body, message.streaming]), [["native value", false]]);
@@ -333,7 +333,7 @@ test("inactive worker drafts use a byte-bounded four-worker LRU", () => {
   const oversized = {
     ...beginWorkerSubscription("huge", "codex", crypto.randomUUID()),
     messages: [{
-      id: "a:huge:a", turnId: "huge", body: "x".repeat(512 * 1024), completedAt: 1,
+      id: "a:a", turnId: "huge", body: "x".repeat(512 * 1024), completedAt: 1,
       terminalStatus: "", role: "worker" as const, streaming: true, optimistic: false,
     }],
   };
@@ -363,20 +363,20 @@ test("snapshot merge identifies a mid-turn join while every completion reconcile
   state = receiveWorkerEvent(state, envelope({ kind: "agent-message-delta", turnId: "joined", itemId: "a5", delta: "suffix" }));
   state = applyWorkerSnapshot(state, {
     messages: [
-      { id: "a:done:a1", turnId: "done", body: "old", completedAt: 1, terminalStatus: "completed", phase: "commentary" },
-      { id: "a:observed:a2", turnId: "observed", body: "completed while loading", completedAt: 2, terminalStatus: "inProgress" },
-      { id: "a:joined:a3", turnId: "joined", body: "earlier", completedAt: 2, terminalStatus: "inProgress" },
+      { id: "a:a1", turnId: "done", body: "old", completedAt: 1, terminalStatus: "completed", phase: "commentary" },
+      { id: "a:a2", turnId: "observed", body: "completed while loading", completedAt: 2, terminalStatus: "inProgress" },
+      { id: "a:a3", turnId: "joined", body: "earlier", completedAt: 2, terminalStatus: "inProgress" },
     ],
     hasOlder: false,
     terminalTurnIds: ["done"],
     openTurnIds: ["observed", "joined"],
   });
   assert.deepEqual(state.messages.map((message) => [message.id, message.body]), [
-    ["a:done:a1", "old"],
-    ["a:observed:a2", "completed while loading"],
-    ["a:joined:a3", "earlier"],
-    ["a:observed:a4", "new"],
-    ["a:joined:a5", "suffix"],
+    ["a:a1", "old"],
+    ["a:a2", "completed while loading"],
+    ["a:a3", "earlier"],
+    ["a:a4", "new"],
+    ["a:a5", "suffix"],
   ]);
   assert.deepEqual(state.recoveryTurnIds, ["joined"]);
 
@@ -391,15 +391,15 @@ test("initial snapshot shows items from a turn that started before the panel sub
   state = beginWorkerHistory(state, true).state;
   state = applyWorkerSnapshot(state, {
     messages: [
-      { id: "u:joined:u1", turnId: "joined", body: "latest question", completedAt: 1, terminalStatus: "inProgress", role: "you", turnOrder: 0, itemOrder: 0 },
-      { id: "a:joined:a1", turnId: "joined", body: "latest update", completedAt: 1, terminalStatus: "inProgress", phase: "commentary", turnOrder: 0, itemOrder: 1 },
+      { id: "u:u1", turnId: "joined", body: "latest question", completedAt: 1, terminalStatus: "inProgress", role: "you", turnOrder: 0, itemOrder: 0 },
+      { id: "a:a1", turnId: "joined", body: "latest update", completedAt: 1, terminalStatus: "inProgress", phase: "commentary", turnOrder: 0, itemOrder: 1 },
     ],
     hasOlder: false, terminalTurnIds: [], openTurnIds: ["joined"],
   });
 
   assert.deepEqual(state.messages.map((message) => [message.id, message.body, message.terminalStatus, message.streaming]), [
-    ["u:joined:u1", "latest question", "", false],
-    ["a:joined:a1", "latest update", "", false],
+    ["u:u1", "latest question", "", false],
+    ["a:a1", "latest update", "", false],
   ]);
   assert.deepEqual(state.recoveryTurnIds, ["joined"]);
   assert.equal(state.recentBoundaryPending, false);
@@ -409,7 +409,7 @@ test("initial open-turn history keeps paging until it reaches the latest termina
   let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "codex", ids.requestId), ids.subscriptionId);
   state = beginWorkerHistory(state, true).state;
   state = applyWorkerSnapshot(state, {
-    messages: [{ id: "a:open:a1", turnId: "open", body: "current update", completedAt: 3, terminalStatus: "inProgress" }],
+    messages: [{ id: "a:a1", turnId: "open", body: "current update", completedAt: 3, terminalStatus: "inProgress" }],
     hasOlder: true, nextCursor: "older-1", terminalTurnIds: [], openTurnIds: ["open"],
   });
   assert.equal(state.recentBoundaryPending, true);
@@ -422,7 +422,7 @@ test("initial open-turn history keeps paging until it reaches the latest termina
 
   state = beginWorkerHistory(state, false).state;
   state = applyWorkerSnapshot(state, {
-    messages: [{ id: "a:done:final", turnId: "done", body: "latest final", completedAt: 2, terminalStatus: "completed", phase: "final_answer" }],
+    messages: [{ id: "a:final", turnId: "done", body: "latest final", completedAt: 2, terminalStatus: "completed", phase: "final_answer" }],
     hasOlder: true, nextCursor: "older-3", terminalTurnIds: ["done"], openTurnIds: [],
   });
   assert.equal(state.recentBoundaryPending, false);
@@ -446,15 +446,15 @@ test("open snapshot reconciles by item identity instead of message text", () => 
   state = receiveWorkerEvent(state, envelope({ kind: "item-completed", turnId: "joined", item: { type: "agent-message", id: "a3", text: "authoritative", phase: "commentary" } }));
   state = applyWorkerSnapshot(state, {
     messages: [
-      { id: "a:joined:a1", turnId: "joined", body: "alpha", completedAt: 1, terminalStatus: "inProgress", phase: "commentary", turnOrder: 0, itemOrder: 0 },
+      { id: "a:a1", turnId: "joined", body: "alpha", completedAt: 1, terminalStatus: "inProgress", phase: "commentary", turnOrder: 0, itemOrder: 0 },
     ],
     hasOlder: false, terminalTurnIds: [], openTurnIds: ["joined"],
   });
 
   assert.deepEqual(state.messages.map((message) => [message.id, message.body]), [
-    ["a:joined:a1", "alpha"],
-    ["a:joined:a2", "ha"],
-    ["a:joined:a3", "authoritative"],
+    ["a:a1", "alpha"],
+    ["a:a2", "ha"],
+    ["a:a3", "authoritative"],
   ]);
 });
 
@@ -463,7 +463,7 @@ test("a stale history response cannot erase a same-item live delta received duri
   state = beginWorkerHistory(state, true).state;
   state = receiveWorkerEvent(state, envelope({ kind: "agent-message-delta", turnId: "turn", itemId: "a1", delta: "ing" }));
   state = applyWorkerSnapshot(state, {
-    messages: [{ id: "a:turn:a1", turnId: "turn", body: "work", completedAt: 1, terminalStatus: "inProgress", turnOrder: 0, itemOrder: 0 }],
+    messages: [{ id: "a:a1", turnId: "turn", body: "work", completedAt: 1, terminalStatus: "inProgress", turnOrder: 0, itemOrder: 0 }],
     hasOlder: false, terminalTurnIds: [], openTurnIds: ["turn"],
   });
 
@@ -476,7 +476,7 @@ test("a terminal snapshot replaces a partial draft after turn completion", () =>
   state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "turn", status: "completed" }));
   state = beginWorkerHistory(state, true).state;
   state = applyWorkerSnapshot(state, {
-    messages: [{ id: "a:turn:a1", turnId: "turn", body: "complete authoritative body", completedAt: 2, terminalStatus: "completed", turnOrder: 0, itemOrder: 0 }],
+    messages: [{ id: "a:a1", turnId: "turn", body: "complete authoritative body", completedAt: 2, terminalStatus: "completed", turnOrder: 0, itemOrder: 0 }],
     hasOlder: false, terminalTurnIds: ["turn"], openTurnIds: [],
   }, "turn");
 
@@ -509,8 +509,8 @@ test("a stale older page cannot downgrade a live terminal turn", () => {
   state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "turn", status: "completed" }));
   state = applyWorkerSnapshot(state, {
     messages: [
-      { id: "a:turn:a1", turnId: "turn", body: "already visible", completedAt: 1, terminalStatus: "inProgress" },
-      { id: "a:turn:a2", turnId: "turn", body: "older row", completedAt: 1, terminalStatus: "inProgress" },
+      { id: "a:a1", turnId: "turn", body: "already visible", completedAt: 1, terminalStatus: "inProgress" },
+      { id: "a:a2", turnId: "turn", body: "older row", completedAt: 1, terminalStatus: "inProgress" },
     ],
     hasOlder: false, terminalTurnIds: [], openTurnIds: ["turn"],
   });
@@ -591,7 +591,7 @@ test("recovery is complete only after the native snapshot proves the turn termin
   assert.deepEqual(state.pendingRecoveryTurnIds, ["turn"]);
 
   state = applyWorkerSnapshot(state, {
-    messages: [{ id: "a:turn:a", turnId: "turn", body: "complete", completedAt: 2, terminalStatus: "completed", turnOrder: 0, itemOrder: 0 }],
+    messages: [{ id: "a:a", turnId: "turn", body: "complete", completedAt: 2, terminalStatus: "completed", turnOrder: 0, itemOrder: 0 }],
     hasOlder: false, terminalTurnIds: ["turn"], openTurnIds: [],
   }, "turn");
   assert.deepEqual(state.recoveredTurnIds, ["turn"]);
@@ -606,7 +606,7 @@ test("terminal recovery overrides a provisional status-less Claude completion", 
   state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "turn" }));
   state = beginWorkerHistory(state, true).state;
   state = applyWorkerSnapshot(state, {
-    messages: [{ id: "a:turn:a", turnId: "turn", body: "failed", completedAt: 2, terminalStatus: "failed", turnOrder: 0, itemOrder: 0 }],
+    messages: [{ id: "a:a", turnId: "turn", body: "failed", completedAt: 2, terminalStatus: "failed", turnOrder: 0, itemOrder: 0 }],
     hasOlder: false, terminalTurnIds: ["turn"], openTurnIds: [],
   }, "turn");
 
@@ -636,13 +636,13 @@ test("buffer replay cannot downgrade terminal items and recovered items keep nat
   state = receiveWorkerEvent(state, envelope({ kind: "item-completed", turnId: "turn", item: { type: "agent-message", id: "a2", text: "later" } }));
   state = applyWorkerSnapshot(state, {
     messages: [
-      { id: "a:turn:a1", turnId: "turn", body: "earlier", completedAt: 2, terminalStatus: "completed", turnOrder: 0, itemOrder: 0 },
-      { id: "a:turn:a2", turnId: "turn", body: "later", completedAt: 2, terminalStatus: "completed", turnOrder: 0, itemOrder: 1 },
+      { id: "a:a1", turnId: "turn", body: "earlier", completedAt: 2, terminalStatus: "completed", turnOrder: 0, itemOrder: 0 },
+      { id: "a:a2", turnId: "turn", body: "later", completedAt: 2, terminalStatus: "completed", turnOrder: 0, itemOrder: 1 },
     ],
     hasOlder: false, terminalTurnIds: ["turn"], openTurnIds: [],
   });
   assert.deepEqual(state.messages.map((message) => [message.id, message.body, message.streaming, message.itemOrder]), [
-    ["a:turn:a1", "earlier", false, 0], ["a:turn:a2", "later", false, 1],
+    ["a:a1", "earlier", false, 0], ["a:a2", "later", false, 1],
   ]);
 });
 
@@ -667,7 +667,7 @@ test("stale and duplicate sequences are ignored while a sequence gap requests re
 test("a stale history cursor is discarded rather than retried forever", () => {
   let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "claude", ids.requestId), ids.subscriptionId);
   state = applyWorkerSnapshot(state, {
-    messages: [{ id: "a:t:1", turnId: "t", body: "hi", completedAt: 1, terminalStatus: "completed" }],
+    messages: [{ id: "a:1", turnId: "t", body: "hi", completedAt: 1, terminalStatus: "completed" }],
     hasOlder: true, nextCursor: "cursor-from-a-window-that-moved", terminalTurnIds: [], openTurnIds: [],
   });
   assert.equal(state.olderCursor, "cursor-from-a-window-that-moved", "paging starts with a cursor");
@@ -687,7 +687,7 @@ test("a stale history cursor is discarded rather than retried forever", () => {
 test("a stale-cursor re-read installs the fresh cursor instead of preserving the dead one", () => {
   let state = acknowledgeWorkerSubscription(beginWorkerSubscription("worker", "claude", ids.requestId), ids.subscriptionId);
   state = applyWorkerSnapshot(state, {
-    messages: [{ id: "a:t1:1", turnId: "t1", body: "first page", completedAt: 1, terminalStatus: "completed" }],
+    messages: [{ id: "a:1", turnId: "t1", body: "first page", completedAt: 1, terminalStatus: "completed" }],
     hasOlder: true, nextCursor: "CURSOR-A", terminalTurnIds: [], openTurnIds: [],
   });
   assert.equal(state.historyLoaded, true, "the first page succeeded, which is what a stale error follows");
@@ -698,7 +698,7 @@ test("a stale-cursor re-read installs the fresh cursor instead of preserving the
 
   // The re-read. preserveOlderCursor MUST be false here -- that is the whole fix.
   state = applyWorkerSnapshot(state, {
-    messages: [{ id: "a:t1:1", turnId: "t1", body: "first page", completedAt: 1, terminalStatus: "completed" }],
+    messages: [{ id: "a:1", turnId: "t1", body: "first page", completedAt: 1, terminalStatus: "completed" }],
     hasOlder: true, nextCursor: "CURSOR-B", terminalTurnIds: [], openTurnIds: [],
   }, undefined, false);
   assert.equal(state.olderCursor, "CURSOR-B", "paging resumes from a window the server will answer");
@@ -741,7 +741,7 @@ test("a stored turn keyed like its live twin merges into one message", () => {
   // own clock rather than nothing.
   state = applyWorkerSnapshot(state, {
     messages: [{
-      id: "a:ctx:call:ctx:call:0", turnId: "ctx:call", body: "the answer", completedAt: 1796338622663,
+      id: "a:ctx:call:0", turnId: "ctx:call", body: "the answer", completedAt: 1796338622663,
       // No `role`: the snapshot type spells only "you", and an absent role IS a worker row.
       terminalStatus: "completed", turnOrder: 0, itemOrder: 0,
     }],
@@ -767,7 +767,7 @@ test("a stored turn keyed by the run id duplicates the answer, at the top", () =
 
   state = applyWorkerSnapshot(state, {
     messages: [{
-      id: "a:run-1:run-1:0", turnId: "run-1", body: "the answer", completedAt: 0,
+      id: "a:run-1:0", turnId: "run-1", body: "the answer", completedAt: 0,
       // No `role`: the snapshot type spells only "you", and an absent role IS a worker row.
       terminalStatus: "completed", turnOrder: 0, itemOrder: 0,
     }],
