@@ -446,6 +446,30 @@ function matchRequests(runs, exchanges, ownRequest, ownLater = () => []) {
     claimed.add(index);
     requests.set(run.runId, exchanges[index]?.request ?? "");
   }
+  const minuteOf = (ms) => ms === void 0 ? void 0 : Math.floor(ms / 6e4);
+  const runMinute = (run) => minuteOf(epochMs(run.startedAt) ?? epochMs(run.createdAt));
+  const fits = (run, exchange) => {
+    const started = runMinute(run);
+    const queued = minuteOf(epochMs(run.createdAt) ?? epochMs(run.startedAt));
+    const stamped2 = minuteOf(exchange.atMs);
+    if (started === void 0 || queued === void 0 || stamped2 === void 0) return false;
+    return stamped2 >= Math.min(queued, started) - 1 && stamped2 <= started;
+  };
+  const unplaced = runs.filter((run) => !requests.has(run.runId) && !midTurn.has(run.runId));
+  const claimants = runs.filter((run) => !requests.has(run.runId));
+  const pairs = [];
+  for (const run of unplaced) {
+    if (String(run.result ?? "").trim().length === 0) continue;
+    const inWindow = exchanges.flatMap((exchange, index) => !claimed.has(index) && fits(run, exchange) ? [index] : []);
+    if (inWindow.some((index) => exchanges[index].request.length === 0)) continue;
+    if (inWindow.length === 0 || new Set(inWindow.map((index) => exchanges[index].request)).size !== 1) continue;
+    if (inWindow.some((index) => claimants.filter((other) => fits(other, exchanges[index])).length !== 1)) continue;
+    pairs.push([run, inWindow]);
+  }
+  for (const [run, indexes] of pairs) {
+    for (const index of indexes) claimed.add(index);
+    requests.set(run.runId, exchanges[indexes[0]].request);
+  }
   const abandoned = exchanges.map((exchange, index) => ({ exchange, index })).filter(({ exchange, index }) => exchange.answer.length === 0 && exchange.request.length > 0 && !claimed.has(index));
   const unanswered = runs.filter((run) => !requests.has(run.runId) && !midTurn.has(run.runId) && String(run.result ?? "").trim().length === 0);
   const settled = unanswered.every((run) => turnStatus(run.status) !== "inProgress");
@@ -455,11 +479,10 @@ function matchRequests(runs, exchanges, ownRequest, ownLater = () => []) {
   const newest = runs.at(-1);
   let last = exchanges.length - 1;
   while (last >= 0 && (exchanges[last]?.request ?? "").length === 0) last -= 1;
-  const minute = (ms) => ms === void 0 ? void 0 : Math.floor(ms / 6e4);
-  const startedMinute = minute(newest === void 0 ? void 0 : epochMs(newest.startedAt) ?? epochMs(newest.createdAt));
+  const startedMinute = newest === void 0 ? void 0 : runMinute(newest);
   const previous = runs.at(-2);
-  const previousMinute = minute(previous === void 0 ? void 0 : epochMs(previous.startedAt) ?? epochMs(previous.createdAt));
-  const stamped = minute(exchanges[last]?.atMs);
+  const previousMinute = previous === void 0 ? void 0 : runMinute(previous);
+  const stamped = minuteOf(exchanges[last]?.atMs);
   if (newest !== void 0 && turnStatus(newest.status) === "inProgress" && unanswered.includes(newest) && unanswered.every((run) => run === newest || turnStatus(run.status) !== "inProgress") && last >= 0 && !claimed.has(last) && startedMinute !== void 0 && stamped !== void 0 && stamped >= startedMinute && previousMinute !== startedMinute) {
     claimed.add(last);
     requests.set(newest.runId, exchanges[last].request);
