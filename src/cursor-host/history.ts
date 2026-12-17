@@ -389,6 +389,56 @@ function matchRequests(
     claimed.add(index);
     requests.set(run.runId, exchanges[index]?.request ?? "");
   }
+  // A run that answered but whose answer is in no exchange, paired by the minute it started.
+  //
+  // Cursor leaves its reply out of the transcript when the stream fails after the turn ended
+  // ("Turn ended before its stream failed; completing without its final checkpoint"): the store
+  // keeps the reply as the run's result, the transcript keeps the owner's message followed only
+  // by thinking summaries. Measured on a real worker, three turns in a row lost their prompt
+  // this way. The owner's entry is stamped with the minute it was written, and the run started
+  // within moments of it, so the stamp is the evidence left.
+  //
+  // A minute can hold two messages or two runs, so the pairing must be the only one possible
+  // from BOTH sides: this run has exactly one unclaimed message stamped in its window (below; a
+  // message at :59 starts a run at :00, hence the minute before), and that message fits no other
+  // run still without a prompt -- running ones included, whose prompt the last pass below
+  // places. Anything less is declined, and the turn keeps showing no message, as before.
+  //
+  // Copies of one text count as one message: Cursor can write the same entry twice (measured: a
+  // prompt stamped twice in one minute, with one run). Either copy captions the turn the same
+  // way, and both are claimed, so the spare cannot caption another turn.
+  const minuteOf = (ms: number | undefined): number | undefined => (ms === undefined ? undefined : Math.floor(ms / 60_000));
+  const runMinute = (run: RunDocument): number | undefined => minuteOf(epochMs(run.startedAt) ?? epochMs(run.createdAt));
+  // From the minute before the run was QUEUED to the minute it started. A follow-up that waited
+  // behind another turn started long after the owner sent it; its window then spans every message
+  // sent while it waited, and more than one is declined rather than the latest one guessed.
+  const fits = (run: RunDocument, exchange: CursorTranscriptExchange): boolean => {
+    const started = runMinute(run);
+    const queued = minuteOf(epochMs(run.createdAt) ?? epochMs(run.startedAt));
+    const stamped = minuteOf(exchange.atMs);
+    if (started === undefined || queued === undefined || stamped === undefined) return false;
+    return stamped >= Math.min(queued, started) - 1 && stamped <= started;
+  };
+  // Every run still without a prompt competes for a message, including one placed by its mid-turn
+  // messages whose starting prompt stayed unknown: that prompt is unclaimed and may be the one here.
+  const unplaced = runs.filter((run) => !requests.has(run.runId) && !midTurn.has(run.runId));
+  const claimants = runs.filter((run) => !requests.has(run.runId));
+  const pairs: Array<[RunDocument, number[]]> = [];
+  for (const run of unplaced) {
+    if (String(run.result ?? "").trim().length === 0) continue;
+    const inWindow = exchanges.flatMap((exchange, index) => (!claimed.has(index) && fits(run, exchange) ? [index] : []));
+    // A stamped entry this reader could not unwrap (an attachment-only prompt, say) may be the
+    // run's own prompt, which would leave the readable one beside it belonging to another turn.
+    if (inWindow.some((index) => exchanges[index]!.request.length === 0)) continue;
+    if (inWindow.length === 0 || new Set(inWindow.map((index) => exchanges[index]!.request)).size !== 1) continue;
+    if (inWindow.some((index) => claimants.filter((other) => fits(other, exchanges[index]!)).length !== 1)) continue;
+    pairs.push([run, inWindow]);
+  }
+  // Applied after the scan, so no pairing depends on the order the runs were visited in.
+  for (const [run, indexes] of pairs) {
+    for (const index of indexes) claimed.add(index);
+    requests.set(run.runId, exchanges[indexes[0]!]!.request);
+  }
   // Both sides of the guard below must describe the SAME population, or the count stops being
   // evidence of anything.
   //
@@ -459,11 +509,10 @@ function matchRequests(
   const newest = runs.at(-1);
   let last = exchanges.length - 1;
   while (last >= 0 && (exchanges[last]?.request ?? "").length === 0) last -= 1;
-  const minute = (ms: number | undefined): number | undefined => (ms === undefined ? undefined : Math.floor(ms / 60_000));
-  const startedMinute = minute(newest === undefined ? undefined : epochMs(newest.startedAt) ?? epochMs(newest.createdAt));
+  const startedMinute = newest === undefined ? undefined : runMinute(newest);
   const previous = runs.at(-2);
-  const previousMinute = minute(previous === undefined ? undefined : epochMs(previous.startedAt) ?? epochMs(previous.createdAt));
-  const stamped = minute(exchanges[last]?.atMs);
+  const previousMinute = previous === undefined ? undefined : runMinute(previous);
+  const stamped = minuteOf(exchanges[last]?.atMs);
   if (newest !== undefined && turnStatus(newest.status) === "inProgress"
     && unanswered.includes(newest)
     && unanswered.every((run) => run === newest || turnStatus(run.status) !== "inProgress")

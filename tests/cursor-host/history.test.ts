@@ -803,6 +803,120 @@ test("a running turn started in the same minute as the one before it claims noth
   assert.deepEqual(history[1]!.items, []);
 });
 
+// Measured on a real worker: a stream that fails after the turn ended leaves the reply in the
+// store and out of the transcript, whose exchange then ends on a thinking summary. Three turns
+// in a row lost their prompt this way.
+test("a turn whose reply never reached the transcript is paired with the message stamped when it started", async () => {
+  const transcript = parseCursorTranscript(jsonl([
+    asked("an earlier question", 10), said("assistant", "an earlier answer"),
+    asked("address my comments", 20), said("assistant", "**Refining Slide Eight**"),
+    asked("is kl4 KL div?", 30), said("assistant", "**Clarifying kl4 Definition**"),
+    asked("write a handoff doc", 59), said("assistant", "**Revising Handoff Details**"),
+  ]));
+  const history = await readAgentHistory(store([
+    { runId: "run-0", turnNumber: 1, status: "finished", result: "an earlier answer", startedAt: at(10, 30) },
+    { runId: "run-1", turnNumber: 2, status: "finished", result: "Addressed your comment on slide 7.", startedAt: at(20, 4) },
+    { runId: "run-2", turnNumber: 3, status: "finished", result: "Yes, kl4 is forward KL.", startedAt: at(30, 59) },
+    // Sent at :59, started in the next minute.
+    { runId: "run-3", turnNumber: 4, status: "finished", result: "Wrote HANDOFF.md.", startedAt: at(60, 2) },
+  ] as never, {}), "agent-1", { transcript });
+  assert.deepEqual(history.map((turn) => turn.items.find((item) => item.type === "userMessage")?.text), [
+    "an earlier question", "address my comments", "is kl4 KL div?", "write a handoff doc",
+  ]);
+});
+
+test("a minute holding two messages, or two runs, pairs nothing by time", async () => {
+  // Two messages in the run's minute: either could be its prompt.
+  const twoMessages = parseCursorTranscript(jsonl([
+    asked("first", 20), said("assistant", "**thinking**"),
+    asked("second", 20), said("assistant", "**thinking**"),
+  ]));
+  const one = await readAgentHistory(store([
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "an answer in no exchange", startedAt: at(20, 30) },
+  ] as never, {}), "agent-1", { transcript: twoMessages });
+  assert.deepEqual(one[0]!.items.filter((item) => item.type === "userMessage"), []);
+
+  // One message that fits two runs: it belongs to at most one of them, and nothing says which.
+  const oneMessage = parseCursorTranscript(jsonl([asked("only one", 20), said("assistant", "**thinking**")]));
+  const two = await readAgentHistory(store([
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "answer one", startedAt: at(20, 5) },
+    { runId: "run-2", turnNumber: 2, status: "finished", result: "answer two", startedAt: at(21, 1) },
+  ] as never, {}), "agent-1", { transcript: oneMessage });
+  assert.deepEqual(two.map((turn) => turn.items.filter((item) => item.type === "userMessage").length), [0, 0]);
+
+  // A running run counts as a claimant too: its prompt is placed by the pass for the live turn.
+  const live = await readAgentHistory(store([
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "answer one", startedAt: at(20, 5) },
+    { runId: "run-live", turnNumber: 2, status: "running", result: "", startedAt: at(20, 40) },
+  ] as never, {}), "agent-1", { transcript: oneMessage });
+  assert.deepEqual(live[0]!.items.filter((item) => item.type === "userMessage"), []);
+});
+
+// Measured: Cursor wrote one prompt twice, stamped in the same minute, for a single run.
+test("two copies of one message in the run's minute still caption it, and both are used up", async () => {
+  const transcript = parseCursorTranscript(jsonl([
+    asked("make a google slides deck", 42), asked("make a google slides deck", 42), said("assistant", "**Planning**"),
+  ]));
+  const history = await readAgentHistory(store([
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "Built a 10-slide deck.", startedAt: at(42, 4) },
+    // A later turn that went unanswered must not be handed the spare copy.
+    { runId: "run-2", turnNumber: 2, status: "cancelled", result: "", startedAt: at(50) },
+  ] as never, {}), "agent-1", { transcript });
+  assert.deepEqual(history.map((turn) => turn.items.filter((item) => item.type === "userMessage").map((item) => item.text)),
+    [["make a google slides deck"], []]);
+});
+
+test("an unreadable prompt in the run's window stops the pairing", async () => {
+  // The image-only prompt may be this run's own; the readable message beside it then belongs to
+  // an earlier turn whose answer matched a mid-turn message instead.
+  const transcript = parseCursorTranscript(jsonl([
+    asked("an earlier prompt", 20), said("assistant", "**thinking**"),
+    said("user", "<timestamp>Thursday, Dec 10, 2026, 1:21 AM (UTC)</timestamp>\n<user_query></user_query>"),
+    said("assistant", "**looking at the image**"),
+  ]));
+  const history = await readAgentHistory(store([
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "a reply the transcript never got", startedAt: at(21, 5) },
+  ] as never, {}), "agent-1", { transcript });
+  assert.deepEqual(history[0]!.items.filter((item) => item.type === "userMessage"), []);
+});
+
+test("a follow-up that waited in the queue is not given the last message sent while it waited", async () => {
+  const transcript = parseCursorTranscript(jsonl([
+    asked("queued first", 15), asked("queued second", 29), said("assistant", "**thinking**"),
+  ]));
+  const history = await readAgentHistory(store([
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "a lost reply", createdAt: at(15, 2), startedAt: at(30, 1) },
+    { runId: "run-2", turnNumber: 2, status: "cancelled", result: "", createdAt: at(29, 3), startedAt: at(45) },
+  ] as never, {}), "agent-1", { transcript });
+  // Both messages fall in run-1's window, from queued to started, so time cannot tell which.
+  assert.deepEqual(history[0]!.items.filter((item) => item.type === "userMessage"), []);
+});
+
+test("pairing by time falls back to when the run was queued, and needs a clock", async () => {
+  const transcript = parseCursorTranscript(jsonl([asked("no start time", 20), said("assistant", "**thinking**")]));
+  const queuedOnly = await readAgentHistory(store([
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "a lost reply", createdAt: at(20, 9) },
+  ] as never, {}), "agent-1", { transcript });
+  assert.deepEqual(queuedOnly[0]!.items.filter((item) => item.type === "userMessage").map((item) => item.text), ["no start time"]);
+  const noClock = await readAgentHistory(store([
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "a lost reply" },
+  ] as never, {}), "agent-1", { transcript });
+  assert.deepEqual(noClock[0]!.items.filter((item) => item.type === "userMessage"), []);
+});
+
+test("a message already paired by its answer is not paired again by time", async () => {
+  const transcript = parseCursorTranscript(jsonl([
+    asked("matched by answer", 20), said("assistant", "the matching answer"),
+    asked("lost its reply", 20), said("assistant", "**thinking**"),
+  ]));
+  const history = await readAgentHistory(store([
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "the matching answer", startedAt: at(20, 1) },
+    { runId: "run-2", turnNumber: 2, status: "finished", result: "a reply the transcript never got", startedAt: at(20, 40) },
+  ] as never, {}), "agent-1", { transcript });
+  assert.deepEqual(history.map((turn) => turn.items.find((item) => item.type === "userMessage")?.text),
+    ["matched by answer", "lost its reply"]);
+});
+
 test("a running turn that is not the only one without an answer takes nothing", async () => {
   const transcript = parseCursorTranscript(jsonl([
     said("user", "<user_query>first</user_query>"),
