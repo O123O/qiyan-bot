@@ -79,6 +79,9 @@ export class RuntimeRestartRecovery {
 export class RestartResumeTracker {
   // Workers this process saw start working. A row outside this set was left by an earlier process.
   private readonly tracked = new Set<string>();
+  // Rows of an earlier process already decided here, whatever the outcome.
+  private readonly settled = new Set<string>();
+  private suspended = false;
 
   constructor(private readonly deps: {
     store: Pick<WorkingSessionStore, "mark" | "take">;
@@ -90,7 +93,7 @@ export class RestartResumeTracker {
   // Writes only when a worker starts or stops working, not on every event of a turn. A session
   // that becomes unknown or unavailable keeps its row: that is the moment the row exists for.
   observe(view: NativeSessionSnapshot): void {
-    if (!this.deps.isLocal(view.endpointId) || view.availability !== "ready") return;
+    if (this.suspended || !this.deps.isLocal(view.endpointId) || view.availability !== "ready") return;
     const key = identityKey(view);
     if (view.status === "active") {
       if (this.tracked.has(key)) return;
@@ -101,14 +104,22 @@ export class RestartResumeTracker {
     if ((view.status === "idle" || view.status === "error") && this.tracked.delete(key)) this.deps.store.take(view);
   }
 
-  // Called once a managed worker is restored. An idle worker an earlier process left marked was
-  // cut off by the restart and gets one resume message; a settled worker in any other state only
-  // has its row cleared, so the message cannot arrive long after the restart it is about.
-  restored(worker: ManagedWorker, live: { availability: "ready" | "unavailable"; status: NativeSessionStatus } | undefined): void {
+  // Shutdown. Closing a local runtime settles its running turns as interrupted, which would
+  // otherwise clear the very marks the next process needs.
+  suspend(): void { this.suspended = true; }
+
+  // Called when a managed worker is restored; true when it was sent the resume message. Decided
+  // once per process, on the first restore: an idle worker an earlier process left marked was cut
+  // off by the restart and is resumed, and in any other state its row is only cleared, so the
+  // message cannot arrive long after the restart it is about.
+  restored(worker: ManagedWorker, live: { availability: "ready" | "unavailable"; status: NativeSessionStatus } | undefined): boolean {
     const identity = { endpointId: worker.session.endpoint, threadId: worker.session.thread_id, mappingId: worker.session.mapping_id };
-    if (!this.deps.isLocal(identity.endpointId) || this.tracked.has(identityKey(identity))) return;
-    if (live?.availability !== "ready" || live.status === "unknown") return;
-    if (this.deps.store.take(identity) && live.status === "idle") this.deps.enqueueResume(worker);
+    const key = identityKey(identity);
+    if (this.suspended || !this.deps.isLocal(identity.endpointId) || this.tracked.has(key) || this.settled.has(key)) return false;
+    this.settled.add(key);
+    if (!this.deps.store.take(identity) || live?.availability !== "ready" || live.status !== "idle") return false;
+    this.deps.enqueueResume(worker);
+    return true;
   }
 }
 

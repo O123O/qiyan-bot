@@ -197,30 +197,47 @@ test("remote workers are never written or resumed: their runtime outlives a QiYa
   assert.deepEqual(value.resumed, []);
 });
 
-test("after a restart, a worker restored busy or failed only loses its mark, and an unknown one keeps it", () => {
-  for (const status of ["active", "systemError"]) {
+test("after a restart, a worker restored busy, failed or unknown only loses its mark, and is never resumed later", () => {
+  for (const status of ["active", "error", "unknown"] as const) {
     const value = restartHarness();
     const before = value.startProcess();
     before.native.register(identityOf(localSession), 1);
     runTurn(before.native, localSession, "turn-1", false);
     const after = value.startProcess();
-    const identity = identityOf(localSession);
-    after.native.register(identity, 1);
-    after.tracker.restored({ nickname: "worker", session: localSession }, { availability: "ready", status: status === "active" ? "active" : "error" });
-    assert.deepEqual(value.resumed, [], status);
+    after.tracker.restored({ nickname: "worker", session: localSession }, { availability: "ready", status });
     assert.equal(value.rows(), 0, status);
+    // A later recovery pass in the same process finds it idle: still no message.
+    restore(after, localSession, "idle");
+    assert.deepEqual(value.resumed, [], status);
   }
+});
 
+test("shutdown keeps the marks that closing a local runtime would clear", () => {
+  const value = restartHarness();
+  const before = value.startProcess();
+  before.native.register(identityOf(localSession), 1);
+  runTurn(before.native, localSession, "turn-1", false);
+  // As closeConnections() does: the closing runtime settles its running turn as interrupted.
+  before.tracker.suspend();
+  before.native.observe("local", 1, "turn/completed", { threadId: localSession.thread_id, turn: { id: "turn-1", status: "interrupted" } });
+  assert.equal(value.rows(), 1);
+
+  const after = value.startProcess();
+  restore(after, localSession, "idle");
+  assert.deepEqual(value.resumed, ["worker"]);
+});
+
+test("restored reports whether it sent the resume, so the goal path does not send another", () => {
   const value = restartHarness();
   const before = value.startProcess();
   before.native.register(identityOf(localSession), 1);
   runTurn(before.native, localSession, "turn-1", false);
   const after = value.startProcess();
-  after.native.register(identityOf(localSession), 1);
-  after.tracker.restored({ nickname: "worker", session: localSession }, after.native.view(identityOf(localSession)));
-  assert.equal(value.rows(), 1);
-  restore(after, localSession, "idle");
-  assert.deepEqual(value.resumed, ["worker"]);
+  const identity = identityOf(localSession);
+  after.native.register(identity, 1);
+  after.native.applyRefresh(after.native.captureRefresh(identity, 1), { status: "idle" });
+  assert.equal(after.tracker.restored({ nickname: "worker", session: localSession }, after.native.view(identity)), true);
+  assert.equal(after.tracker.restored({ nickname: "worker", session: localSession }, after.native.view(identity)), false);
 });
 
 test("a worker whose mapping changed across the restart is not resumed", () => {
