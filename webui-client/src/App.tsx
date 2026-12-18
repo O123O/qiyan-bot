@@ -336,6 +336,8 @@ export function App() {
   const [filesystemRoot, setFilesystemRoot] = useState("~");
   const [filesystemPath, setFilesystemPath] = useState("~");
   const [filesWidth, setFilesWidth] = useState<number>(() => Number(localStorage.getItem("qiyan-files-w")) || 300);
+  // The message box's height in px, or 0 for its default two rows. Remembered per browser.
+  const [composerHeight, setComposerHeight] = useState<number>(() => Number(localStorage.getItem("qiyan-composer-h")) || 0);
   // Collapsed until asked for. Listing a directory is a round trip to the worker's host -- over ssh
   // for a remote one -- and it was paid on every tab switch, for a panel most switches never look
   // at. Remembered per browser so opening it once does not mean re-opening it every visit.
@@ -1026,6 +1028,41 @@ export function App() {
       else push(key, { role: "assistant", body: `[upload failed: ${b.error ?? r.status}]`, at: Date.now() });
     } catch { push(key, { role: "assistant", body: "[upload error]", at: Date.now() }); } finally { setUploading(false); }
   };
+  // Pasted or dropped files go through the same upload, one after another so the paths land in
+  // order. A pasted screenshot arrives as "image.png" every time; a timestamped name says what it is.
+  const uploadFiles = async (files: readonly File[]) => {
+    for (const f of files) {
+      if (f.name && f.name !== "image.png") { await uploadFile(f); continue; }
+      const stamp = new Date().toISOString().replace(/\.\d+Z$/u, "").replace(/[-:]/gu, "").replace("T", "-");
+      const ext = f.type.startsWith("image/") ? f.type.slice(6).replace("jpeg", "jpg").replace(/\W.*$/u, "") || "png" : "bin";
+      await uploadFile(new File([f], `pasted-${stamp}.${ext}`, { type: f.type }));
+    }
+  };
+  // Only a paste that carries files is taken over; pasting text stays the browser's.
+  const onComposerPaste = (e: React.ClipboardEvent) => {
+    const files = [...e.clipboardData.files];
+    if (files.length === 0) return;
+    e.preventDefault();
+    void uploadFiles(files);
+  };
+  const [dropping, setDropping] = useState(false);
+  const dragHasFiles = (e: React.DragEvent) => [...e.dataTransfer.types].includes("Files");
+  const onComposerDragOver = (e: React.DragEvent) => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    setDropping(true);
+  };
+  const onComposerDragLeave = (e: React.DragEvent) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+  };
+  const onComposerDrop = (e: React.DragEvent) => {
+    setDropping(false);
+    const files = [...e.dataTransfer.files];
+    if (files.length === 0) return;
+    e.preventDefault();
+    void uploadFiles(files);
+  };
 
   const onKey = (e: React.KeyboardEvent) => {
     if (suggestionCount > 0) {
@@ -1117,6 +1154,23 @@ export function App() {
       </div>;
     });
   };
+
+  // Drag the message box's top edge to make it taller or shorter (persisted); a double-click
+  // returns it to two rows. It grows upward, because the box sits at the bottom of the page.
+  const startComposerResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = composerInputRef.current?.getBoundingClientRect().height ?? 56;
+    let h = startH;
+    const onMove = (ev: MouseEvent) => {
+      h = Math.round(Math.max(44, Math.min(window.innerHeight * 0.7, startH + startY - ev.clientY)));
+      setComposerHeight(h);
+    };
+    const onUp = () => { window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); localStorage.setItem("qiyan-composer-h", String(h)); };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+  const resetComposerHeight = () => { setComposerHeight(0); localStorage.removeItem("qiyan-composer-h"); };
 
   // Drag the divider to resize the file panel (persisted).
   const startResize = (e: React.MouseEvent) => {
@@ -1384,7 +1438,8 @@ export function App() {
             <div className="goal-meta"><span className="goal-label">Goal</span><span className="goal-status" data-status={goal.status}>{formatGoalStatus(goal.status)}</span></div>
             <div className="goal-objective">{goal.objective}</div>
           </div>}
-          <div className="composer">
+          <div className={`composer${dropping ? " dropping" : ""}`} onDragOver={onComposerDragOver} onDragLeave={onComposerDragLeave} onDrop={onComposerDrop}>
+            <div className="composer-resizer" onMouseDown={startComposerResize} onDoubleClick={resetComposerHeight} title="Drag to resize; double-click to reset" />
             {slashSuggestions.length > 0 && <div className="suggest command-suggest" role="listbox" aria-label="Command suggestions">
               {slashSuggestions.map((suggestion, i) => <div key={suggestion.id} role="option" aria-selected={i === sugIdx % suggestionCount} className={`srow command-row ${i === sugIdx % suggestionCount ? "on" : ""}`} onMouseDown={(e) => { e.preventDefault(); pickCommandSuggestion(suggestion); }}>
                 <span className="command-label">{suggestion.label}</span><span className="command-description">{suggestion.description}</span>
@@ -1392,8 +1447,9 @@ export function App() {
             </div>}
             {slashSuggestions.length === 0 && mentionSuggestions.length > 0 && <div className="suggest" role="listbox" aria-label="Worker suggestions">{mentionSuggestions.map((n, i) => <div key={n} role="option" aria-selected={i === sugIdx % suggestionCount} className={`srow ${i === sugIdx % suggestionCount ? "on" : ""}`} onMouseDown={(e) => { e.preventDefault(); pickMentionSuggestion(n); }}>@{n}</div>)}</div>}
             <input ref={fileInput} type="file" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void uploadFile(f); e.target.value = ""; }} />
-            <button className="ghost" title="Send a file (its path is appended)" disabled={uploading} onClick={() => fileInput.current?.click()}>{uploading ? "…" : "📎"}</button>
-            <textarea ref={composerInputRef} value={text} onChange={(e) => onText(e.target.value)} onKeyDown={onKey} rows={2}
+            <button className="ghost" title="Send a file (its path is appended); you can also paste or drop files into the box" disabled={uploading} onClick={() => fileInput.current?.click()}>{uploading ? "…" : "📎"}</button>
+            <textarea ref={composerInputRef} value={text} onChange={(e) => onText(e.target.value)} onKeyDown={onKey} onPaste={onComposerPaste} rows={2}
+              style={composerHeight > 0 ? { height: composerHeight } : undefined}
               placeholder={selected === null ? "Message QiYan… (type / for commands; @worker to direct-message)" : `Message ${selected}… (type / for commands)`} />
             {/* Only for a worker, and only while it is doing something. Interrupting aborts the
                 RUNNING work -- typically a long tool call -- while anything already queued
