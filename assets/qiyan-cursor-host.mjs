@@ -772,6 +772,7 @@ async function readAgentHistory(store, agentId, options = {}) {
 import { readFile } from "node:fs/promises";
 
 // src/cursor-host/session.ts
+var STEER_TIMEOUT_MS = 3e4;
 var CURSOR_SETTING_SOURCES = ["all"];
 var CursorSession = class {
   constructor(sdk, options) {
@@ -870,7 +871,14 @@ var CursorSession = class {
         `this cursor run cannot be steered: ${this.options.sessionId}`
       );
     }
-    const outcome = await run.steer(text2);
+    let timer;
+    const timedOut = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new AppError(
+        "OPERATION_UNCERTAIN",
+        "Cursor did not confirm the message; its turn may have stalled. If the message does not appear, stop the turn and send it again."
+      )), this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS);
+    });
+    const outcome = await Promise.race([run.steer(text2), timedOut]).finally(() => clearTimeout(timer));
     if (outcome === "complete_delivered") return { outcome: "delivered" };
     if (outcome === "revert_to_followup") return { outcome: "resend" };
     if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") {
@@ -1109,7 +1117,8 @@ var LocalCursorHost = class _LocalCursorHost {
       apiKey: this.options.apiKey,
       ...this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {},
       ...request.agentId === void 0 ? {} : { agentId: request.agentId },
-      ...this.options.now ? { now: this.options.now } : {}
+      ...this.options.now ? { now: this.options.now } : {},
+      ...this.options.steerTimeoutMs === void 0 ? {} : { steerTimeoutMs: this.options.steerTimeoutMs }
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
@@ -1641,13 +1650,33 @@ async function serveCursorHost(options, io) {
     io.write(encodeFrame({ event: { ...event } }));
   });
   let buffer = "";
+  const lanes = new SessionLanes();
   for await (const chunk of io.input) {
     buffer += chunk;
     const { frames, rest } = decodeFrames(buffer);
     buffer = rest;
-    for (const frame of frames) await dispatch(host, frame, io.write);
+    for (const frame of frames) lanes.run(frame, () => dispatch(host, frame, io.write));
   }
 }
+var ORDERED_PER_SESSION = /* @__PURE__ */ new Set(["open", "close", "send", "steer", "compact"]);
+var SessionLanes = class {
+  tails = /* @__PURE__ */ new Map();
+  run(frame, task) {
+    const method = frame.request?.method;
+    const first = frame.request?.params?.[0];
+    const session = method === "open" ? first?.sessionId : first;
+    if (method === void 0 || !ORDERED_PER_SESSION.has(method) || typeof session !== "string") {
+      void task();
+      return;
+    }
+    const next = (this.tails.get(session) ?? Promise.resolve()).then(task, task);
+    const tail = next.catch(() => void 0);
+    this.tails.set(session, tail);
+    void tail.then(() => {
+      if (this.tails.get(session) === tail) this.tails.delete(session);
+    });
+  }
+};
 async function dispatch(host, frame, write) {
   const request = frame.request;
   if (!request) return;
@@ -1722,6 +1751,7 @@ if (process.argv[1] !== void 0 && import.meta.url === pathToFileURL2(process.arg
   });
 }
 export {
+  SessionLanes,
   parseCursorHostArgs,
   serveCursorHost
 };

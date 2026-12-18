@@ -102,7 +102,12 @@ export interface CursorSessionOptions {
   readonly mcpServers?: Record<string, unknown>;
   readonly agentId?: string;
   readonly now?: () => number;
+  // How long a steer may wait for Cursor's answer; see `steer`.
+  readonly steerTimeoutMs?: number;
 }
+
+// Below QiYan's 60s plugin request timeout, so the caller hears why rather than a bare timeout.
+const STEER_TIMEOUT_MS = 30_000;
 
 // Every ambient Cursor settings layer the SDK knows: project, user, team, mdm, plugins. The SDK
 // fails closed when this is omitted, so a worker would run with none of the machine's Cursor
@@ -221,7 +226,17 @@ export class CursorSession {
       throw new AppError("UNSUPPORTED_CAPABILITY",
         `this cursor run cannot be steered: ${this.options.sessionId}`);
     }
-    const outcome = await run.steer(text);
+    // Bounded. A turn whose stream has died never answers a steer -- measured: one sat silent
+    // from 04:14 and its steer never returned -- and an unbounded wait here held the session's
+    // request lane, so every later send to it failed as a timeout. Uncertain, not failed: the
+    // server may still have taken the text.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new AppError("OPERATION_UNCERTAIN",
+        "Cursor did not confirm the message; its turn may have stalled. If the message does not appear, "
+        + "stop the turn and send it again.")), this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS);
+    });
+    const outcome = await Promise.race([run.steer(text), timedOut]).finally(() => clearTimeout(timer));
     if (outcome === "complete_delivered") return { outcome: "delivered" };
     if (outcome === "revert_to_followup") return { outcome: "resend" };
     // The object form. Checking it as a string would take the wrong branch silently.

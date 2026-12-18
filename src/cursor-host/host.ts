@@ -141,6 +141,7 @@ export interface CursorHostOptions {
   // reservation it could not release, say. The plugin's stderr is surfaced as a
   // `cursor_plugin_stderr` operational event, which is where `bin.ts` points this.
   readonly report?: (line: string) => void;
+  readonly steerTimeoutMs?: number;
 }
 
 // The host for Cursor sessions, mirroring LocalClaudeHost. It is the thing a plugin process
@@ -190,6 +191,7 @@ export class LocalCursorHost {
       ...(this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {}),
       ...(request.agentId === undefined ? {} : { agentId: request.agentId }),
       ...(this.options.now ? { now: this.options.now } : {}),
+      ...(this.options.steerTimeoutMs === undefined ? {} : { steerTimeoutMs: this.options.steerTimeoutMs }),
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {

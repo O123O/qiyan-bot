@@ -219,6 +219,20 @@ test("an unrecognised steer outcome is refused rather than guessed at", async ()
   });
 });
 
+test("a steer Cursor never answers fails as uncertain instead of waiting forever", async () => {
+  const fake = sdk();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", steerTimeoutMs: 20 });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  fake.agents[0]!.runs[0]!.steer = () => new Promise(() => {});
+
+  await assert.rejects(() => cursor.steer("s1", "anything"), (error: AppError) => {
+    assert.equal(error.code, "OPERATION_UNCERTAIN");
+    assert.match(error.message, /stop the turn and send it again/u);
+    return true;
+  });
+});
+
 test("steering a session with no turn in flight is refused, not silently dropped", async () => {
   const { host: cursor } = host();
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });

@@ -88,11 +88,40 @@ export async function serveCursorHost(
   host.subscribe((event) => { io.write(encodeFrame({ event: { ...event } })); });
 
   let buffer = "";
+  const lanes = new SessionLanes();
   for await (const chunk of io.input) {
     buffer += chunk;
     const { frames, rest } = decodeFrames(buffer);
     buffer = rest;
-    for (const frame of frames) await dispatch(host, frame, io.write);
+    // Not awaited. This loop once awaited each request before reading the next, so every Cursor
+    // worker shared one queue: one call the SDK never answered -- a steer into a turn whose
+    // stream had died -- left every worker's history, sends and even interrupts waiting behind
+    // it until each timed out, and a long history read made every other panel wait its turn.
+    for (const frame of frames) lanes.run(frame, () => dispatch(host, frame, io.write));
+  }
+}
+
+// What changes one session's state keeps the order it was sent in, per session; that is the
+// order the caller relies on (a turn is opened before it is sent to, and steered after). Reads,
+// interrupt and everything not tied to one session run at once: an interrupt queued behind the
+// very steer it exists to get past would never arrive.
+const ORDERED_PER_SESSION = new Set(["open", "close", "send", "steer", "compact"]);
+
+export class SessionLanes {
+  private readonly tails = new Map<string, Promise<void>>();
+
+  run(frame: PluginFrame, task: () => Promise<void>): void {
+    const method = frame.request?.method;
+    const first = frame.request?.params?.[0];
+    const session = method === "open" ? (first as { sessionId?: unknown } | undefined)?.sessionId : first;
+    if (method === undefined || !ORDERED_PER_SESSION.has(method) || typeof session !== "string") {
+      void task();
+      return;
+    }
+    const next = (this.tails.get(session) ?? Promise.resolve()).then(task, task);
+    const tail = next.catch(() => undefined);
+    this.tails.set(session, tail);
+    void tail.then(() => { if (this.tails.get(session) === tail) this.tails.delete(session); });
   }
 }
 
