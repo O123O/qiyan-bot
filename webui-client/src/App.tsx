@@ -1050,11 +1050,14 @@ export function App() {
       await uploadFile(new File([f], `pasted-${stamp}.${PASTED_IMAGE_EXT[f.type] ?? "bin"}`, { type: f.type }));
     }
   };
-  // Only a paste of files alone is taken over. Office apps put a picture of the copied cells or
-  // text beside the text itself; that paste is text, and stays the browser's.
+  // Office apps put a picture of the copied cells or text beside the text itself, as plain and
+  // rich text; that paste is text, and stays the browser's. A file copied in Finder or Explorer
+  // carries only its name as plain text, and a browser's "Copy image" only HTML: both upload.
   const onComposerPaste = (e: React.ClipboardEvent) => {
     const files = [...e.clipboardData.files];
-    if (files.length === 0 || [...e.clipboardData.types].includes("text/plain")) return;
+    const types = [...e.clipboardData.types];
+    const richText = types.includes("text/plain") && (types.includes("text/html") || types.includes("text/rtf"));
+    if (files.length === 0 || richText) return;
     e.preventDefault();
     void uploadFiles(files, true);
   };
