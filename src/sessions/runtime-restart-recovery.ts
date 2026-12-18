@@ -1,6 +1,7 @@
 import type { EndpointLossKind } from "../endpoints/types.ts";
 import type { RegistrySession } from "../registry/session-registry.ts";
-import type { NativeSessionStatus } from "./native-session-state.ts";
+import type { WorkingSessionKey, WorkingSessionStore } from "../storage/working-session-store.ts";
+import type { NativeSessionSnapshot, NativeSessionStatus } from "./native-session-state.ts";
 
 export const RUNTIME_RESTART_RESUME_MESSAGE =
   "[system] The worker runtime restarted. Resume your previous work if it is not finished; otherwise, no response is needed.";
@@ -66,3 +67,61 @@ export class RuntimeRestartRecovery {
     }
   }
 }
+
+// The same resume, across a restart of QiYan itself. `RuntimeRestartRecovery` above learns of a
+// lost runtime from an event, and a QiYan restart produces none: its pending set was in memory,
+// so a worker cut off mid-turn by a restart sat idle until someone noticed.
+//
+// Only LOCAL workers. Their runtime is QiYan's child and always dies with it, so a local worker
+// that was working before the restart and is idle after it was interrupted. A remote runtime
+// survives the restart: its turn kept running, or finished on its own, and either way needs no
+// message — the reason a connection loss is not resumed above either.
+export class RestartResumeTracker {
+  // Workers this process saw start working. A row outside this set was left by an earlier process.
+  private readonly tracked = new Set<string>();
+  // Rows of an earlier process already decided here, whatever the outcome.
+  private readonly settled = new Set<string>();
+  private suspended = false;
+
+  constructor(private readonly deps: {
+    store: Pick<WorkingSessionStore, "mark" | "take">;
+    isLocal(endpointId: string): boolean;
+    enqueueResume(worker: ManagedWorker): void;
+    now?(): number;
+  }) {}
+
+  // Writes only when a worker starts or stops working, not on every event of a turn. A session
+  // that becomes unknown or unavailable keeps its row: that is the moment the row exists for.
+  observe(view: NativeSessionSnapshot): void {
+    if (this.suspended || !this.deps.isLocal(view.endpointId) || view.availability !== "ready") return;
+    const key = identityKey(view);
+    if (view.status === "active") {
+      if (this.tracked.has(key)) return;
+      this.tracked.add(key);
+      this.deps.store.mark(view, this.deps.now?.() ?? Date.now());
+      return;
+    }
+    if ((view.status === "idle" || view.status === "error") && this.tracked.delete(key)) this.deps.store.take(view);
+  }
+
+  // Shutdown. Closing a local runtime settles its running turns as interrupted, which would
+  // otherwise clear the very marks the next process needs.
+  suspend(): void { this.suspended = true; }
+
+  // Called when a managed worker is restored; true when it was sent the resume message. Decided
+  // once per process, on the first restore: an idle worker an earlier process left marked was cut
+  // off by the restart and is resumed, and in any other state its row is only cleared, so the
+  // message cannot arrive long after the restart it is about.
+  restored(worker: ManagedWorker, live: { availability: "ready" | "unavailable"; status: NativeSessionStatus } | undefined): boolean {
+    const identity = { endpointId: worker.session.endpoint, threadId: worker.session.thread_id, mappingId: worker.session.mapping_id };
+    const key = identityKey(identity);
+    if (this.suspended || !this.deps.isLocal(identity.endpointId) || this.tracked.has(key) || this.settled.has(key)) return false;
+    this.settled.add(key);
+    if (!this.deps.store.take(identity) || live?.availability !== "ready" || live.status !== "idle") return false;
+    this.deps.enqueueResume(worker);
+    return true;
+  }
+}
+
+const identityKey = (identity: WorkingSessionKey): string =>
+  `${identity.endpointId}\0${identity.threadId}\0${identity.mappingId}`;

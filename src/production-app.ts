@@ -91,7 +91,8 @@ import { preparedProjectWorkspaceFromCheckpoint, ProjectWorkspacePolicy, type Pr
 import { backgroundStopReport, SessionService } from "./sessions/service.ts";
 import { NativeSessionState } from "./sessions/native-session-state.ts";
 import { repairActiveTurnIdentity } from "./sessions/native-session-probe.ts";
-import { RuntimeRestartRecovery, RUNTIME_RESTART_RESUME_MESSAGE } from "./sessions/runtime-restart-recovery.ts";
+import { RestartResumeTracker, RuntimeRestartRecovery, RUNTIME_RESTART_RESUME_MESSAGE } from "./sessions/runtime-restart-recovery.ts";
+import { WorkingSessionStore } from "./storage/working-session-store.ts";
 import { TransientTurnRetry, TRANSIENT_TURN_RETRY_MESSAGE, TRANSIENT_TURN_RETRY_MS, transientTurnErrorCode, turnRetryDecision } from "./sessions/transient-turn-retry.ts";
 import { parseRolloutSlice, readCodexRolloutHistoryPage, readLocalRolloutSlice } from "./sessions/codex-rollout-history.ts";
 import { ThreadGate } from "./sessions/thread-gate.ts";
@@ -3154,6 +3155,7 @@ export async function buildProductionApp(
   let operationReconciler: OperationReconciliationLoop | undefined;
   let managedRecoveryOwner: ManagedSessionRecoveryOwner | undefined;
   let runtimeRestartRecovery!: RuntimeRestartRecovery;
+  let restartResume!: RestartResumeTracker;
   let transientTurnRetry!: TransientTurnRetry;
   let recoveryOwnersStop: Promise<void> | undefined;
   const report = options.onOperationalEvent ?? (() => undefined);
@@ -4479,6 +4481,20 @@ export async function buildProductionApp(
             mappingId: session.mapping_id,
           }, RUNTIME_RESTART_RESUME_MESSAGE),
         });
+        restartResume = new RestartResumeTracker({
+          store: new WorkingSessionStore(db),
+          isLocal: (endpointId) => isLocalEndpointId(endpointId, localClaudeEndpointId, localCursorEndpointId, localPiEndpointId),
+          enqueueResume: ({ nickname, session }) => scheduling!.enqueueRuntimeRecovery({
+            nickname,
+            endpointId: session.endpoint,
+            threadId: session.thread_id,
+            mappingId: session.mapping_id,
+          }, RUNTIME_RESTART_RESUME_MESSAGE),
+        });
+        nativeSessions.onChange((view) => {
+          try { restartResume.observe(view); }
+          catch { recordBackgroundFailure("restart resume tracking"); }
+        });
         observations = new SessionObservationProcessor(dashboardStore, registry, sessionControls, {
           now: () => Date.now(),
           // A provider with no goal surface is not asked; its refusal would be reported as an
@@ -4614,6 +4630,8 @@ export async function buildProductionApp(
       stop: async () => {
         stopping = true;
         endpointsCommitted = false;
+        // Closing settles each local turn as interrupted; those marks are what the next start resumes.
+        restartResume?.suspend();
         for (const timer of reconnectTimers.values()) clearTimeout(timer);
         reconnectTimers.clear();
         await Promise.all([assistantEndpoint.closeConnection(), endpointManager.closeConnections()]);
@@ -7125,7 +7143,9 @@ export async function buildProductionApp(
   //
   // The goal itself is the durable evidence — it is read from the session's own transcript — so
   // one message restarts the loop, and the Stop hook carries it from there.
-  async function resumeGoalDrivenClaudeWorker(nickname: string, session: RegistrySession): Promise<void> {
+  // `alreadyResumed`: the restart resume has sent this worker the same message; only the panel's
+  // goal is refreshed, so a slow goal read cannot queue a second one after the first has fired.
+  async function resumeGoalDrivenClaudeWorker(nickname: string, session: RegistrySession, alreadyResumed = false): Promise<void> {
     if (providerRegistry.describe(session.endpoint)?.capabilities.goalNeedsRestartResume !== true) return;
     const live = nativeSessions.view({
       endpointId: session.endpoint, threadId: session.thread_id, mappingId: session.mapping_id,
@@ -7139,7 +7159,7 @@ export async function buildProductionApp(
     // status check taken while the goal was out of view erased it from the panel for good,
     // even after the read itself was fixed. Every live read is a chance to correct that.
     observeGoal(nickname, goal);
-    if (goal?.goal?.status !== "active") return;
+    if (alreadyResumed || goal?.goal?.status !== "active") return;
     if (hasUnresolvedGoalCancel(operations.listRecoverable(), nickname, (goal.goal as { goalId?: unknown }).goalId)) return;
     scheduling?.enqueueRuntimeRecovery({
       nickname,
@@ -7224,8 +7244,15 @@ export async function buildProductionApp(
         });
         if (options.isCurrent && !options.isCurrent()) throw new AppError("ENDPOINT_UNAVAILABLE", "managed recovery owner stopped");
         restoredKeys.push(key);
+        // Outside the recovery's own failure handling: a ledger error must not park the worker.
+        let resumed = false;
+        try {
+          resumed = restartResume.restored({ nickname, session }, nativeSessions.view({
+            endpointId: session.endpoint, threadId: session.thread_id, mappingId: session.mapping_id,
+          }));
+        } catch { recordBackgroundFailure("restart resume"); }
         runBackground(
-          () => resumeGoalDrivenClaudeWorker(nickname, session),
+          () => resumeGoalDrivenClaudeWorker(nickname, session, resumed),
           () => recordBackgroundFailure("claude goal resume"),
         );
       } catch (error) {

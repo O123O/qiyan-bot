@@ -944,4 +944,14 @@ export const migrations: readonly Migration[] = [
     if (tableColumns(db, "session_controls").has("options")) return;
     db.exec("ALTER TABLE session_controls ADD COLUMN options TEXT");
   },
+  // Local workers that are mid-turn. A local runtime dies with QiYan, and what QiYan knew about a
+  // running turn was only in memory, so a restart lost the fact that the worker needed waking.
+  // Written when a worker starts working and removed when it settles: two small writes a turn.
+  `CREATE TABLE IF NOT EXISTS working_sessions (
+      endpoint_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      mapping_id TEXT NOT NULL,
+      marked_at INTEGER NOT NULL,
+      PRIMARY KEY (endpoint_id, thread_id, mapping_id)
+    );`,
 ];
