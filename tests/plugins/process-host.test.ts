@@ -28,6 +28,7 @@ process.stdin.on("data", (chunk) => {
     if (method === "boom") { send({ id: frame.id, error: { code: "UNSUPPORTED_CAPABILITY", message: "not here" } }); }
     if (method === "emit") { send({ event: { type: "turn/accepted", uuid: "turn-1" } }); send({ id: frame.id, result: null }); }
     if (method === "vanish") { process.exit(7); }
+    if (method === "slow") { setTimeout(() => send({ id: frame.id, result: "late" }), 80); }
   }
 });
 `;
@@ -155,4 +156,20 @@ setInterval(() => undefined, 1000);
   await plugin.stop();
   assert.ok(Date.now() - started < 5_000, "a plugin does not get an unbounded say in whether it stops");
   assert.equal(plugin.running, false);
+});
+
+// A steer into a Cursor turn is answered when the turn can take it, which can be minutes away; the
+// plugin bounds that wait itself, so the request asks for no limit of its own.
+test("a request may ask for no time limit, and the default limit still applies to the rest", async () => {
+  const plugin = new PluginProcess({ id: "fixture", command: process.execPath, args: [await fixture(ATTESTING_PLUGIN)], requestTimeoutMs: 20 });
+  await plugin.start();
+  try {
+    await assert.rejects(() => plugin.request("slow"), (error: AppError) => {
+      assert.equal(error.code, "OPERATION_UNCERTAIN");
+      return true;
+    });
+    assert.equal(await plugin.request("slow", [], { timeoutMs: null }), "late");
+  } finally {
+    await plugin.stop();
+  }
 });

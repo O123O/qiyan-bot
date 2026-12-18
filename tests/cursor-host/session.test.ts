@@ -219,18 +219,40 @@ test("an unrecognised steer outcome is refused rather than guessed at", async ()
   });
 });
 
-test("a steer Cursor never answers fails as uncertain instead of waiting forever", async () => {
+// Cursor answers a steer only when the turn can take the text: measured, six minutes later, when
+// the subagent the turn was running finished. A fixed limit reported a queued message as failed.
+test("a steer waits for Cursor's answer for as long as its turn runs", async () => {
   const fake = sdk();
-  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", steerTimeoutMs: 20 });
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", steerGraceMs: 10 });
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
-  fake.agents[0]!.runs[0]!.steer = () => new Promise(() => {});
+  let answer!: () => void;
+  fake.agents[0]!.runs[0]!.steer = () => new Promise((resolve) => { answer = () => resolve("complete_delivered"); });
 
-  await assert.rejects(() => cursor.steer("s1", "anything"), (error: AppError) => {
+  let settled = false;
+  const steering = cursor.steer("s1", "anything").finally(() => { settled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(settled, false, "the steer gave up while its turn was still running");
+  answer();
+  assert.deepEqual(await steering, { outcome: "delivered" });
+});
+
+test("a steer Cursor never answers ends as uncertain once its turn ends", async () => {
+  const fake = sdk();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", steerGraceMs: 10 });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const run = fake.agents[0]!.runs[0]!;
+  run.steer = () => new Promise(() => {});
+
+  const steering = cursor.steer("s1", "anything");
+  await cursor.interrupt("s1");
+  await assert.rejects(() => steering, (error: AppError) => {
     assert.equal(error.code, "OPERATION_UNCERTAIN");
-    assert.match(error.message, /stop the turn and send it again/u);
+    assert.match(error.message, /turn ended before Cursor confirmed/u);
     return true;
   });
+  assert.equal(run.cancelled, true);
 });
 
 // Requests no longer wait for one another, so a stop can arrive while Cursor is still handing
@@ -253,6 +275,29 @@ test("a stop that arrives while a send is still starting cancels that turn once 
   await stopping;
 
   assert.equal(agent.runs[0]!.cancelled, true);
+});
+
+// A steer is not queued behind the send that starts a turn, and QiYan counts the turn as running
+// from the moment it asks for it -- a goal clear can arrive while Cursor is still handing back the run.
+test("a steer that arrives while a send is still starting waits for the turn instead of finding none", async () => {
+  const { host: cursor, fake } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  const agent = fake.agents[0]!;
+  const send = agent.send.bind(agent);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  agent.send = async (...args) => { await gate; return await send(...args); };
+
+  const sending = cursor.send("s1", "turn-1", "hello");
+  await new Promise((resolve) => setImmediate(resolve));
+  const first = cursor.steer("s1", "first");
+  const second = cursor.steer("s1", "second");
+  release();
+  await sending;
+
+  assert.deepEqual(await first, { outcome: "delivered" });
+  assert.deepEqual(await second, { outcome: "delivered" });
+  assert.deepEqual(agent.runs[0]!.steers, ["first", "second"], "in the order they were sent");
 });
 
 test("reopening an agent waits until its previous session has finished closing", async () => {
@@ -1171,7 +1216,7 @@ test("a stop during the model lookup cancels the turn once it starts", async () 
 
 test("a stop that gives up waiting on a send Cursor never answers still cancels it when it starts", async () => {
   const fake = sdk();
-  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", steerTimeoutMs: 10 });
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", startWaitMs: 10 });
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   const agent = fake.agents[0]!;
   const send = agent.send.bind(agent);

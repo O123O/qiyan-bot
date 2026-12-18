@@ -34,7 +34,12 @@ const DEFAULT_STOP_GRACE_MS = 5_000;
 interface Pending {
   resolve(value: unknown): void;
   reject(error: unknown): void;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
+
+export interface PluginRequestOptions {
+  // Overrides the process's `requestTimeoutMs` for this one request; `null` sets no limit.
+  readonly timeoutMs?: number | null;
 }
 
 export class PluginProcess {
@@ -83,18 +88,21 @@ export class PluginProcess {
     return await this.awaitManifest();
   }
 
-  async request<T>(method: string, params: readonly unknown[] = []): Promise<T> {
+  // `timeoutMs: null` is for a request the plugin itself bounds, and whose answer is worth waiting
+  // for however long it takes; the plugin exiting still ends it.
+  async request<T>(method: string, params: readonly unknown[] = [], options: PluginRequestOptions = {}): Promise<T> {
     const child = this.child;
     if (!child || this.exitReason !== undefined) {
       throw new AppError("ENDPOINT_UNAVAILABLE", `plugin ${this.options.id} is not running (${this.exitReason ?? "never started"})`);
     }
     const id = this.nextId++;
     return await new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const limit = options.timeoutMs === undefined ? this.options.requestTimeoutMs ?? DEFAULT_REQUEST_MS : options.timeoutMs;
+      const timer = limit === null ? undefined : setTimeout(() => {
         this.pending.delete(id);
         reject(new AppError("OPERATION_UNCERTAIN", `plugin ${this.options.id} did not answer ${method} in time`));
-      }, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_MS);
-      timer.unref?.();
+      }, limit);
+      timer?.unref?.();
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
       child.stdin?.write(encodeFrame({ id, request: { method, params } }), (error) => {
         if (!error) return;

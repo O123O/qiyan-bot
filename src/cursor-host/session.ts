@@ -103,12 +103,15 @@ export interface CursorSessionOptions {
   readonly mcpServers?: Record<string, unknown>;
   readonly agentId?: string;
   readonly now?: () => number;
-  // How long a steer may wait for Cursor's answer; see `steer`.
-  readonly steerTimeoutMs?: number;
+  // How long a stop or a close waits for a send that is still starting; see `startedOrGaveUp`.
+  readonly startWaitMs?: number;
+  // How long a steer still waits for Cursor's answer once its turn has ended; see `steer`.
+  readonly steerGraceMs?: number;
 }
 
-// Below QiYan's 60s plugin request timeout, so the caller hears why rather than a bare timeout.
-const STEER_TIMEOUT_MS = 30_000;
+const START_WAIT_MS = 30_000;
+const TURN_ENDED = Symbol("turn ended");
+const STEER_GRACE_MS = 5_000;
 
 // Every ambient Cursor settings layer the SDK knows: project, user, team, mdm, plugins. The SDK
 // fails closed when this is omitted, so a worker would run with none of the machine's Cursor
@@ -238,6 +241,11 @@ export class CursorSession {
   // (`@cursor/sdk/dist/esm/run.d.ts:9-28`). Carrying it up is what lets a caller attribute the
   // owner's text to the turn that will actually contain it instead of to the one in flight.
   async steer(text: string): Promise<CursorSteerResult> {
+    // A steer is not queued behind the send that starts a turn (see `bin.ts`), and QiYan counts a
+    // turn as running from the moment it asks for it -- so one can arrive while Cursor is still
+    // handing back the run. It waits for that rather than finding no turn. Steers that arrive
+    // together wait on the same promise and resume in the order they came.
+    if (!this.run && this.starting) await this.starting.done.catch(() => undefined);
     const run = this.run;
     if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
     // `Run.steer` is OPTIONAL on the SDK's own interface (`run.d.ts:71`), with `supports()` to
@@ -246,17 +254,25 @@ export class CursorSession {
       throw new AppError("UNSUPPORTED_CAPABILITY",
         `this cursor run cannot be steered: ${this.options.sessionId}`);
     }
-    // Bounded. A turn whose stream has died never answers a steer -- measured: one sat silent
-    // from 04:14 and its steer never returned -- and an unbounded wait here held the session's
-    // request lane, so every later send to it failed as a timeout. Uncertain, not failed: the
-    // server may still have taken the text.
+    // Waits as long as the turn runs. Cursor answers a steer only once the turn reaches a point
+    // where it can take the text -- measured: a steer sent during a six-minute `task` subagent was
+    // answered when the subagent finished -- so any fixed limit here turned a message Cursor had
+    // queued into a reported failure, and the owner's resend arrived as a duplicate. A turn whose
+    // stream has died never answers, and never ends on its own either; a stop ends it, and with
+    // it this wait. Ending the turn is the bound, not a clock.
+    //
+    // After the turn ends the answer gets a short grace to arrive; past that it is uncertain,
+    // not failed: the server may still have taken the text.
+    const answer = run.steer(text);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new AppError("OPERATION_UNCERTAIN",
-        "Cursor did not confirm the message; its turn may have stalled. If the message does not appear, "
-        + "stop the turn and send it again.")), this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS);
-    });
-    const outcome = await Promise.race([run.steer(text), timedOut]).finally(() => clearTimeout(timer));
+    const turnEnded = (this.settling ?? Promise.resolve()).catch(() => undefined).then(() => new Promise<typeof TURN_ENDED>((resolve) => {
+      timer = setTimeout(() => resolve(TURN_ENDED), this.options.steerGraceMs ?? STEER_GRACE_MS);
+    }));
+    const outcome = await Promise.race([answer, turnEnded]).finally(() => clearTimeout(timer));
+    if (outcome === TURN_ENDED) {
+      throw new AppError("OPERATION_UNCERTAIN",
+        "the turn ended before Cursor confirmed the message; if it does not appear, send it again");
+    }
     if (outcome === "complete_delivered") return { outcome: "delivered" };
     if (outcome === "revert_to_followup") return { outcome: "resend" };
     // The object form. Checking it as a string would take the wrong branch silently.
@@ -280,7 +296,7 @@ export class CursorSession {
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
       starting.done.catch(() => undefined),
-      new Promise<void>((resolve) => { timer = setTimeout(resolve, this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS); }),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, this.options.startWaitMs ?? START_WAIT_MS); }),
     ]).finally(() => clearTimeout(timer));
   }
 

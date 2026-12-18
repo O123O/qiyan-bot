@@ -772,7 +772,9 @@ async function readAgentHistory(store, agentId, options = {}) {
 import { readFile } from "node:fs/promises";
 
 // src/cursor-host/session.ts
-var STEER_TIMEOUT_MS = 3e4;
+var START_WAIT_MS = 3e4;
+var TURN_ENDED = /* @__PURE__ */ Symbol("turn ended");
+var STEER_GRACE_MS = 5e3;
 var CURSOR_SETTING_SOURCES = ["all"];
 var CursorSession = class {
   constructor(sdk, options) {
@@ -890,6 +892,7 @@ var CursorSession = class {
   // (`@cursor/sdk/dist/esm/run.d.ts:9-28`). Carrying it up is what lets a caller attribute the
   // owner's text to the turn that will actually contain it instead of to the one in flight.
   async steer(text2) {
+    if (!this.run && this.starting) await this.starting.done.catch(() => void 0);
     const run = this.run;
     if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
     if (typeof run.steer !== "function") {
@@ -898,14 +901,18 @@ var CursorSession = class {
         `this cursor run cannot be steered: ${this.options.sessionId}`
       );
     }
+    const answer = run.steer(text2);
     let timer;
-    const timedOut = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new AppError(
+    const turnEnded = (this.settling ?? Promise.resolve()).catch(() => void 0).then(() => new Promise((resolve) => {
+      timer = setTimeout(() => resolve(TURN_ENDED), this.options.steerGraceMs ?? STEER_GRACE_MS);
+    }));
+    const outcome = await Promise.race([answer, turnEnded]).finally(() => clearTimeout(timer));
+    if (outcome === TURN_ENDED) {
+      throw new AppError(
         "OPERATION_UNCERTAIN",
-        "Cursor did not confirm the message; its turn may have stalled. If the message does not appear, stop the turn and send it again."
-      )), this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS);
-    });
-    const outcome = await Promise.race([run.steer(text2), timedOut]).finally(() => clearTimeout(timer));
+        "the turn ended before Cursor confirmed the message; if it does not appear, send it again"
+      );
+    }
     if (outcome === "complete_delivered") return { outcome: "delivered" };
     if (outcome === "revert_to_followup") return { outcome: "resend" };
     if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") {
@@ -930,7 +937,7 @@ var CursorSession = class {
     await Promise.race([
       starting.done.catch(() => void 0),
       new Promise((resolve) => {
-        timer = setTimeout(resolve, this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS);
+        timer = setTimeout(resolve, this.options.startWaitMs ?? START_WAIT_MS);
       })
     ]).finally(() => clearTimeout(timer));
   }
@@ -1165,7 +1172,8 @@ var LocalCursorHost = class _LocalCursorHost {
       ...this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {},
       ...request.agentId === void 0 ? {} : { agentId: request.agentId },
       ...this.options.now ? { now: this.options.now } : {},
-      ...this.options.steerTimeoutMs === void 0 ? {} : { steerTimeoutMs: this.options.steerTimeoutMs }
+      ...this.options.startWaitMs === void 0 ? {} : { startWaitMs: this.options.startWaitMs },
+      ...this.options.steerGraceMs === void 0 ? {} : { steerGraceMs: this.options.steerGraceMs }
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
@@ -1714,7 +1722,7 @@ async function serveCursorHost(options, io) {
     for (const frame of frames) lanes.run(frame, () => dispatch(host, frame, io.write));
   }
 }
-var ORDERED_PER_SESSION = /* @__PURE__ */ new Set(["open", "close", "send", "steer", "compact"]);
+var ORDERED_PER_SESSION = /* @__PURE__ */ new Set(["open", "close", "send", "compact"]);
 var SessionLanes = class {
   tails = /* @__PURE__ */ new Map();
   run(frame, task) {
