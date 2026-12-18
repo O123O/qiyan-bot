@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { RuntimeRestartRecovery } from "../../src/sessions/runtime-restart-recovery.ts";
+import { NativeSessionState } from "../../src/sessions/native-session-state.ts";
+import { RestartResumeTracker, RuntimeRestartRecovery } from "../../src/sessions/runtime-restart-recovery.ts";
+import { createTestDatabase } from "../../src/storage/database.ts";
+import { WorkingSessionStore } from "../../src/storage/working-session-store.ts";
 
 const session = {
   endpoint: "prenyx",
@@ -114,4 +117,134 @@ test("an idle worker resumes when its provider does not own goal restart", () =>
   value.recovery.endpointReady("prenyx");
   assert.deepEqual(value.resumed, ["worker"]);
   assert.deepEqual(value.resumedGoals, []);
+});
+
+// Two "processes" share one database, as a QiYan restart does. Each has its own native state and
+// tracker; the views come from the real NativeSessionState the app feeds the tracker from.
+function restartHarness(isLocal = (endpointId: string) => endpointId === "local") {
+  const db = createTestDatabase();
+  const store = new WorkingSessionStore(db);
+  const writes: string[] = [];
+  const counted = {
+    mark: (...args: Parameters<WorkingSessionStore["mark"]>) => { writes.push("mark"); store.mark(...args); },
+    take: (...args: Parameters<WorkingSessionStore["take"]>) => { writes.push("take"); return store.take(...args); },
+  };
+  const resumed: string[] = [];
+  const startProcess = () => {
+    const native = new NativeSessionState();
+    const tracker = new RestartResumeTracker({ store: counted, isLocal, enqueueResume: ({ nickname }) => { resumed.push(nickname); } });
+    native.onChange((view) => tracker.observe(view));
+    return { native, tracker };
+  };
+  const rows = () => db.prepare("SELECT endpoint_id, thread_id, mapping_id FROM working_sessions").all().length;
+  return { startProcess, resumed, writes, rows };
+}
+
+const localSession = { ...session, endpoint: "local" };
+const identityOf = (value: typeof localSession) => ({ endpointId: value.endpoint, threadId: value.thread_id, mappingId: value.mapping_id });
+
+function runTurn(native: NativeSessionState, value: typeof localSession, turnId: string, complete: boolean) {
+  native.observe(value.endpoint, 1, "turn/started", { threadId: value.thread_id, turn: { id: turnId } });
+  for (let item = 0; item < 5; item += 1) {
+    native.observe(value.endpoint, 1, "item/completed", { threadId: value.thread_id, turnId, item: { id: `i${item}` } });
+  }
+  if (complete) native.observe(value.endpoint, 1, "turn/completed", { threadId: value.thread_id, turn: { id: turnId } });
+}
+
+function restore(process: ReturnType<ReturnType<typeof restartHarness>["startProcess"]>, value: typeof localSession, status: string) {
+  const identity = identityOf(value);
+  process.native.register(identity, 1);
+  process.native.applyRefresh(process.native.captureRefresh(identity, 1), { status });
+  process.tracker.restored({ nickname: "worker", session: value }, process.native.view(identity));
+}
+
+test("a local worker cut off mid-turn by a QiYan restart is resumed once, after it is restored idle", () => {
+  const value = restartHarness();
+  const before = value.startProcess();
+  before.native.register(identityOf(localSession), 1);
+  runTurn(before.native, localSession, "turn-1", false);
+
+  const after = value.startProcess();
+  restore(after, localSession, "idle");
+  after.tracker.restored({ nickname: "worker", session: localSession }, after.native.view(identityOf(localSession)));
+
+  assert.deepEqual(value.resumed, ["worker"]);
+  assert.equal(value.rows(), 0);
+});
+
+test("a turn costs one write when it starts and one when it ends, and a finished turn is not resumed", () => {
+  const value = restartHarness();
+  const before = value.startProcess();
+  before.native.register(identityOf(localSession), 1);
+  runTurn(before.native, localSession, "turn-1", true);
+  runTurn(before.native, localSession, "turn-2", true);
+  assert.deepEqual(value.writes, ["mark", "take", "mark", "take"]);
+
+  const after = value.startProcess();
+  restore(after, localSession, "idle");
+  assert.deepEqual(value.resumed, []);
+});
+
+test("remote workers are never written or resumed: their runtime outlives a QiYan restart", () => {
+  const value = restartHarness();
+  const before = value.startProcess();
+  before.native.register(identityOf(session), 1);
+  runTurn(before.native, session, "turn-1", false);
+
+  const after = value.startProcess();
+  restore(after, session, "idle");
+  assert.deepEqual(value.writes, []);
+  assert.deepEqual(value.resumed, []);
+});
+
+test("after a restart, a worker restored busy or failed only loses its mark, and an unknown one keeps it", () => {
+  for (const status of ["active", "systemError"]) {
+    const value = restartHarness();
+    const before = value.startProcess();
+    before.native.register(identityOf(localSession), 1);
+    runTurn(before.native, localSession, "turn-1", false);
+    const after = value.startProcess();
+    const identity = identityOf(localSession);
+    after.native.register(identity, 1);
+    after.tracker.restored({ nickname: "worker", session: localSession }, { availability: "ready", status: status === "active" ? "active" : "error" });
+    assert.deepEqual(value.resumed, [], status);
+    assert.equal(value.rows(), 0, status);
+  }
+
+  const value = restartHarness();
+  const before = value.startProcess();
+  before.native.register(identityOf(localSession), 1);
+  runTurn(before.native, localSession, "turn-1", false);
+  const after = value.startProcess();
+  after.native.register(identityOf(localSession), 1);
+  after.tracker.restored({ nickname: "worker", session: localSession }, after.native.view(identityOf(localSession)));
+  assert.equal(value.rows(), 1);
+  restore(after, localSession, "idle");
+  assert.deepEqual(value.resumed, ["worker"]);
+});
+
+test("a worker whose mapping changed across the restart is not resumed", () => {
+  const value = restartHarness();
+  const before = value.startProcess();
+  before.native.register(identityOf(localSession), 1);
+  runTurn(before.native, localSession, "turn-1", false);
+
+  const after = value.startProcess();
+  restore(after, { ...localSession, mapping_id: "mapping-2" }, "idle");
+  assert.deepEqual(value.resumed, []);
+});
+
+test("a runtime loss while QiYan stays up is left to the in-process recovery, not resumed twice", () => {
+  const value = restartHarness();
+  const live = value.startProcess();
+  const identity = identityOf(localSession);
+  live.native.register(identity, 1);
+  runTurn(live.native, localSession, "turn-1", false);
+  live.native.invalidateEndpoint("local", 1);
+  live.native.register(identity, 2);
+  live.native.applyRefresh(live.native.captureRefresh(identity, 2), { status: "idle" });
+  live.tracker.restored({ nickname: "worker", session: localSession }, live.native.view(identity));
+
+  assert.deepEqual(value.resumed, []);
+  assert.equal(value.rows(), 0);
 });

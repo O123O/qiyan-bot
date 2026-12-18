@@ -56,6 +56,7 @@ export const RECOVERY_TABLES = [
   "weixin_outbound_steps",
   "weixin_route_tokens",
   "weixin_sync_state",
+  "working_sessions",
 ] as const;
 
 export type RecoveryTable = typeof RECOVERY_TABLES[number];

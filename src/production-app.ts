@@ -91,7 +91,8 @@ import { preparedProjectWorkspaceFromCheckpoint, ProjectWorkspacePolicy, type Pr
 import { backgroundStopReport, SessionService } from "./sessions/service.ts";
 import { NativeSessionState } from "./sessions/native-session-state.ts";
 import { repairActiveTurnIdentity } from "./sessions/native-session-probe.ts";
-import { RuntimeRestartRecovery, RUNTIME_RESTART_RESUME_MESSAGE } from "./sessions/runtime-restart-recovery.ts";
+import { RestartResumeTracker, RuntimeRestartRecovery, RUNTIME_RESTART_RESUME_MESSAGE } from "./sessions/runtime-restart-recovery.ts";
+import { WorkingSessionStore } from "./storage/working-session-store.ts";
 import { TransientTurnRetry, TRANSIENT_TURN_RETRY_MESSAGE, TRANSIENT_TURN_RETRY_MS, transientTurnErrorCode, turnRetryDecision } from "./sessions/transient-turn-retry.ts";
 import { parseRolloutSlice, readCodexRolloutHistoryPage, readLocalRolloutSlice } from "./sessions/codex-rollout-history.ts";
 import { ThreadGate } from "./sessions/thread-gate.ts";
@@ -3154,6 +3155,7 @@ export async function buildProductionApp(
   let operationReconciler: OperationReconciliationLoop | undefined;
   let managedRecoveryOwner: ManagedSessionRecoveryOwner | undefined;
   let runtimeRestartRecovery!: RuntimeRestartRecovery;
+  let restartResume!: RestartResumeTracker;
   let transientTurnRetry!: TransientTurnRetry;
   let recoveryOwnersStop: Promise<void> | undefined;
   const report = options.onOperationalEvent ?? (() => undefined);
@@ -4478,6 +4480,20 @@ export async function buildProductionApp(
             threadId: session.thread_id,
             mappingId: session.mapping_id,
           }, RUNTIME_RESTART_RESUME_MESSAGE),
+        });
+        restartResume = new RestartResumeTracker({
+          store: new WorkingSessionStore(db),
+          isLocal: (endpointId) => isLocalEndpointId(endpointId, localClaudeEndpointId, localCursorEndpointId, localPiEndpointId),
+          enqueueResume: ({ nickname, session }) => scheduling!.enqueueRuntimeRecovery({
+            nickname,
+            endpointId: session.endpoint,
+            threadId: session.thread_id,
+            mappingId: session.mapping_id,
+          }, RUNTIME_RESTART_RESUME_MESSAGE),
+        });
+        nativeSessions.onChange((view) => {
+          try { restartResume.observe(view); }
+          catch { recordBackgroundFailure("restart resume tracking"); }
         });
         observations = new SessionObservationProcessor(dashboardStore, registry, sessionControls, {
           now: () => Date.now(),
@@ -7224,6 +7240,12 @@ export async function buildProductionApp(
         });
         if (options.isCurrent && !options.isCurrent()) throw new AppError("ENDPOINT_UNAVAILABLE", "managed recovery owner stopped");
         restoredKeys.push(key);
+        // Outside the recovery's own failure handling: a ledger error must not park the worker.
+        try {
+          restartResume.restored({ nickname, session }, nativeSessions.view({
+            endpointId: session.endpoint, threadId: session.thread_id, mappingId: session.mapping_id,
+          }));
+        } catch { recordBackgroundFailure("restart resume"); }
         runBackground(
           () => resumeGoalDrivenClaudeWorker(nickname, session),
           () => recordBackgroundFailure("claude goal resume"),
