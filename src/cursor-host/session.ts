@@ -89,9 +89,10 @@ export interface CursorSteerResult {
 
 export interface CursorSendOptions {
   readonly images?: ReadonlyArray<Record<string, unknown>>;
-  // The model to use for this turn, already resolved: the id plus whatever parameters carry the
-  // reasoning effort on THAT model. Built by the host, which holds the catalogue.
-  readonly model?: CursorModelSelection;
+  // The model to use for this turn: the id plus whatever parameters carry the reasoning effort on
+  // THAT model. Built by the host, which holds the catalogue; still being looked up when given as
+  // a promise, which is the first part of a turn's start a stop can arrive in.
+  readonly model?: CursorModelSelection | Promise<CursorModelSelection | undefined>;
 }
 
 export interface CursorSessionOptions {
@@ -102,7 +103,12 @@ export interface CursorSessionOptions {
   readonly mcpServers?: Record<string, unknown>;
   readonly agentId?: string;
   readonly now?: () => number;
+  // How long a steer may wait for Cursor's answer; see `steer`.
+  readonly steerTimeoutMs?: number;
 }
+
+// Below QiYan's 60s plugin request timeout, so the caller hears why rather than a bare timeout.
+const STEER_TIMEOUT_MS = 30_000;
 
 // Every ambient Cursor settings layer the SDK knows: project, user, team, mdm, plugins. The SDK
 // fails closed when this is omitted, so a worker would run with none of the machine's Cursor
@@ -117,6 +123,13 @@ export class CursorSession {
   private run: CursorRun | undefined;
   private activeUuid: string | undefined;
   private closed = false;
+  // A send between being accepted and Cursor handing back its run. Requests no longer wait for
+  // one another, so a stop or a close can arrive in exactly this window, when there is no run to
+  // cancel yet; they wait for this, and the turn counts as in flight while it lasts.
+  private starting: { uuid: string; done: Promise<unknown> } | undefined;
+  // A stop or close that arrived while a send was starting: the run is cancelled the moment it
+  // exists, even if the wait for it gave up first.
+  private cancelOnStart = false;
   private readonly accepted = new Set<string>();
   // The live task set, keyed so a repeat report replaces rather than appends. The SDK's task
   // message carries no id of its own, so the key is its text — which is what distinguishes one
@@ -191,10 +204,22 @@ export class CursorSession {
     const images = options.images ?? [];
     const message: string | { text: string; images?: ReadonlyArray<Record<string, unknown>> } =
       images.length > 0 ? { text, images } : text;
-    const run = options.model === undefined
-      ? await agent.send(message)
-      : await agent.send(message, { model: options.model });
+    const started = (async () => {
+      let model: CursorModelSelection | undefined;
+      // A lookup that fails sent nothing, so the same message may be tried again.
+      try { model = await options.model; } catch (error) { this.accepted.delete(uuid); throw error; }
+      return model === undefined ? await agent.send(message) : await agent.send(message, { model });
+    })();
+    this.starting = { uuid, done: started };
+    let run: CursorRun;
+    let cancel: boolean;
+    try { run = await started; } finally {
+      this.starting = undefined;
+      cancel = this.cancelOnStart;
+      this.cancelOnStart = false;
+    }
     this.run = run;
+    if (cancel) void run.cancel().catch(() => undefined);
     this.activeUuid = uuid;
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...(run.id ? { runId: run.id } : {}) });
     this.settling = this.consume(run, uuid);
@@ -221,7 +246,17 @@ export class CursorSession {
       throw new AppError("UNSUPPORTED_CAPABILITY",
         `this cursor run cannot be steered: ${this.options.sessionId}`);
     }
-    const outcome = await run.steer(text);
+    // Bounded. A turn whose stream has died never answers a steer -- measured: one sat silent
+    // from 04:14 and its steer never returned -- and an unbounded wait here held the session's
+    // request lane, so every later send to it failed as a timeout. Uncertain, not failed: the
+    // server may still have taken the text.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new AppError("OPERATION_UNCERTAIN",
+        "Cursor did not confirm the message; its turn may have stalled. If the message does not appear, "
+        + "stop the turn and send it again.")), this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS);
+    });
+    const outcome = await Promise.race([run.steer(text), timedOut]).finally(() => clearTimeout(timer));
     if (outcome === "complete_delivered") return { outcome: "delivered" };
     if (outcome === "revert_to_followup") return { outcome: "resend" };
     // The object form. Checking it as a string would take the wrong branch silently.
@@ -236,7 +271,21 @@ export class CursorSession {
       `cursor returned an unrecognised steer outcome: ${JSON.stringify(outcome)}`);
   }
 
+  // Waits, bounded, for a send that is still starting, and marks its run to be cancelled when it
+  // arrives. A send Cursor never answers must not make a stop or a close wait forever.
+  private async startedOrGaveUp(): Promise<void> {
+    const starting = this.starting;
+    if (!starting) return;
+    this.cancelOnStart = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      starting.done.catch(() => undefined),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS); }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
   async interrupt(): Promise<void> {
+    await this.startedOrGaveUp();
     const run = this.run;
     if (!run) return;
     await run.cancel();
@@ -246,8 +295,8 @@ export class CursorSession {
   status(): CursorSessionStatus {
     return {
       sessionId: this.options.sessionId,
-      activity: this.run ? "working" : "idle",
-      inFlightTurns: this.activeUuid ? [this.activeUuid] : [],
+      activity: this.run || this.starting ? "working" : "idle",
+      inFlightTurns: this.activeUuid ? [this.activeUuid] : this.starting ? [this.starting.uuid] : [],
       unattributedTurn: false,
       // Reported as "subagent" because that is what a Cursor task is — a `Task` child with its
       // own session. QiYan's two kinds exist because the Web UI reports them separately.
@@ -271,6 +320,7 @@ export class CursorSession {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    await this.startedOrGaveUp();
     // Cancel before waiting: an uncancelled run settles on its own schedule, and a close that
     // waited for it would be unbounded. The turn settles as interrupted either way, which is
     // what a caller waiting on it has to be told.

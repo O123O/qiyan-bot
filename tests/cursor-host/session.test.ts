@@ -219,6 +219,68 @@ test("an unrecognised steer outcome is refused rather than guessed at", async ()
   });
 });
 
+test("a steer Cursor never answers fails as uncertain instead of waiting forever", async () => {
+  const fake = sdk();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", steerTimeoutMs: 20 });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  fake.agents[0]!.runs[0]!.steer = () => new Promise(() => {});
+
+  await assert.rejects(() => cursor.steer("s1", "anything"), (error: AppError) => {
+    assert.equal(error.code, "OPERATION_UNCERTAIN");
+    assert.match(error.message, /stop the turn and send it again/u);
+    return true;
+  });
+});
+
+// Requests no longer wait for one another, so a stop can arrive while Cursor is still handing
+// back the run a send started. It used to find no run and report success while the turn ran on.
+test("a stop that arrives while a send is still starting cancels that turn once it starts", async () => {
+  const { host: cursor, fake } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  const agent = fake.agents[0]!;
+  const send = agent.send.bind(agent);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  agent.send = async (...args) => { await gate; return await send(...args); };
+
+  const sending = cursor.send("s1", "turn-1", "hello");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual((await cursor.status("s1")).inFlightTurns, ["turn-1"], "a starting turn counts as in flight");
+  const stopping = cursor.interrupt("s1");
+  release();
+  await sending;
+  await stopping;
+
+  assert.equal(agent.runs[0]!.cancelled, true);
+});
+
+test("reopening an agent waits until its previous session has finished closing", async () => {
+  const { host: cursor, fake } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const run = fake.agents[0]!.runs[0]!;
+  let cancelDone!: () => void;
+  run.cancel = async () => {
+    await new Promise<void>((resolve) => { cancelDone = resolve; });
+    run.cancelled = true;
+    run.settle({ status: "cancelled" });
+  };
+
+  const closing = cursor.close("s1");
+  let reopened = false;
+  const reopening = cursor.open({ sessionId: "s2", cwd: "/w", model: "composer-2.5", agentId: "agent-1" })
+    .then(() => { reopened = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reopened, false, "the old run is still being cancelled");
+  assert.deepEqual(fake.resumed, []);
+
+  cancelDone();
+  await closing;
+  await reopening;
+  assert.deepEqual(fake.resumed, ["agent-1"]);
+});
+
 test("steering a session with no turn in flight is refused, not silently dropped", async () => {
   const { host: cursor } = host();
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
@@ -1082,4 +1144,61 @@ test("a tool call with no name is still the boundary its id makes it", async () 
   const tools = events.filter((event) => event.type === "content/tool");
   assert.deepEqual(tools.map((event) => [(event as any).callId, (event as any).name, (event as any).status]),
     [["call-2", undefined, "running"]]);
+});
+
+// The first part of a turn's start is the model lookup, which can go to Cursor for its catalogue.
+// A stop in that window found neither a starting send nor a run, reported success, and the turn
+// then ran on.
+test("a stop during the model lookup cancels the turn once it starts", async () => {
+  const fake = catalogued();
+  const models = (fake.sdk as unknown as { Cursor: { models: { list: () => Promise<unknown> } } }).Cursor.models;
+  const list = models.list.bind(models);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  models.list = async () => { await gate; return await list(); };
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+
+  const sending = cursor.send("s1", "turn-1", "hello");
+  await new Promise((resolve) => setImmediate(resolve));
+  const stopping = cursor.interrupt("s1");
+  release();
+  await sending;
+  await stopping;
+
+  assert.equal(fake.agents[0]!.runs[0]!.cancelled, true);
+});
+
+test("a stop that gives up waiting on a send Cursor never answers still cancels it when it starts", async () => {
+  const fake = sdk();
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", steerTimeoutMs: 10 });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  const agent = fake.agents[0]!;
+  const send = agent.send.bind(agent);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  agent.send = async (...args) => { await gate; return await send(...args); };
+
+  const sending = cursor.send("s1", "turn-1", "hello");
+  await cursor.interrupt("s1");
+  assert.equal(agent.runs.length, 0, "the stop returned before the send started");
+  release();
+  await sending;
+
+  assert.equal(agent.runs[0]!.cancelled, true);
+});
+
+test("a send whose model lookup fails can be sent again under the same id", async () => {
+  const fake = catalogued();
+  const models = (fake.sdk as unknown as { Cursor: { models: { list: () => Promise<unknown> } } }).Cursor.models;
+  const list = models.list.bind(models);
+  let failing = true;
+  models.list = async () => { if (failing) throw new Error("network down"); return await list(); };
+  const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1" });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+
+  await assert.rejects(() => cursor.send("s1", "turn-1", "hello"), /network down/u);
+  failing = false;
+  assert.equal(await cursor.send("s1", "turn-1", "hello"), true);
+  assert.deepEqual(fake.agents[0]!.sent, ["hello"]);
 });

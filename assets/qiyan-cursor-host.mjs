@@ -772,6 +772,7 @@ async function readAgentHistory(store, agentId, options = {}) {
 import { readFile } from "node:fs/promises";
 
 // src/cursor-host/session.ts
+var STEER_TIMEOUT_MS = 3e4;
 var CURSOR_SETTING_SOURCES = ["all"];
 var CursorSession = class {
   constructor(sdk, options) {
@@ -784,6 +785,13 @@ var CursorSession = class {
   run;
   activeUuid;
   closed = false;
+  // A send between being accepted and Cursor handing back its run. Requests no longer wait for
+  // one another, so a stop or a close can arrive in exactly this window, when there is no run to
+  // cancel yet; they wait for this, and the turn counts as in flight while it lasts.
+  starting;
+  // A stop or close that arrived while a send was starting: the run is cancelled the moment it
+  // exists, even if the wait for it gave up first.
+  cancelOnStart = false;
   accepted = /* @__PURE__ */ new Set();
   // The live task set, keyed so a repeat report replaces rather than appends. The SDK's task
   // message carries no id of its own, so the key is its text — which is what distinguishes one
@@ -843,8 +851,28 @@ var CursorSession = class {
     this.accepted.add(uuid);
     const images = options.images ?? [];
     const message = images.length > 0 ? { text: text2, images } : text2;
-    const run = options.model === void 0 ? await agent.send(message) : await agent.send(message, { model: options.model });
+    const started = (async () => {
+      let model;
+      try {
+        model = await options.model;
+      } catch (error) {
+        this.accepted.delete(uuid);
+        throw error;
+      }
+      return model === void 0 ? await agent.send(message) : await agent.send(message, { model });
+    })();
+    this.starting = { uuid, done: started };
+    let run;
+    let cancel;
+    try {
+      run = await started;
+    } finally {
+      this.starting = void 0;
+      cancel = this.cancelOnStart;
+      this.cancelOnStart = false;
+    }
     this.run = run;
+    if (cancel) void run.cancel().catch(() => void 0);
     this.activeUuid = uuid;
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...run.id ? { runId: run.id } : {} });
     this.settling = this.consume(run, uuid);
@@ -870,7 +898,14 @@ var CursorSession = class {
         `this cursor run cannot be steered: ${this.options.sessionId}`
       );
     }
-    const outcome = await run.steer(text2);
+    let timer;
+    const timedOut = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new AppError(
+        "OPERATION_UNCERTAIN",
+        "Cursor did not confirm the message; its turn may have stalled. If the message does not appear, stop the turn and send it again."
+      )), this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS);
+    });
+    const outcome = await Promise.race([run.steer(text2), timedOut]).finally(() => clearTimeout(timer));
     if (outcome === "complete_delivered") return { outcome: "delivered" };
     if (outcome === "revert_to_followup") return { outcome: "resend" };
     if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") {
@@ -885,7 +920,22 @@ var CursorSession = class {
       `cursor returned an unrecognised steer outcome: ${JSON.stringify(outcome)}`
     );
   }
+  // Waits, bounded, for a send that is still starting, and marks its run to be cancelled when it
+  // arrives. A send Cursor never answers must not make a stop or a close wait forever.
+  async startedOrGaveUp() {
+    const starting = this.starting;
+    if (!starting) return;
+    this.cancelOnStart = true;
+    let timer;
+    await Promise.race([
+      starting.done.catch(() => void 0),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS);
+      })
+    ]).finally(() => clearTimeout(timer));
+  }
   async interrupt() {
+    await this.startedOrGaveUp();
     const run = this.run;
     if (!run) return;
     await run.cancel();
@@ -894,8 +944,8 @@ var CursorSession = class {
   status() {
     return {
       sessionId: this.options.sessionId,
-      activity: this.run ? "working" : "idle",
-      inFlightTurns: this.activeUuid ? [this.activeUuid] : [],
+      activity: this.run || this.starting ? "working" : "idle",
+      inFlightTurns: this.activeUuid ? [this.activeUuid] : this.starting ? [this.starting.uuid] : [],
       unattributedTurn: false,
       // Reported as "subagent" because that is what a Cursor task is — a `Task` child with its
       // own session. QiYan's two kinds exist because the Web UI reports them separately.
@@ -915,6 +965,7 @@ var CursorSession = class {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    await this.startedOrGaveUp();
     if (this.run) await this.run.cancel().catch(() => void 0);
     await this.settling?.catch(() => void 0);
     this.emit({ type: "session/closed", sessionId: this.options.sessionId, at: this.now });
@@ -1099,9 +1150,13 @@ var LocalCursorHost = class _LocalCursorHost {
   // a turn on an agent this process is holding is the contention this predicate already concedes
   // it cannot resolve from the store alone.
   handleDropped = /* @__PURE__ */ new Map();
+  // Agents whose session is still closing, so a reopen can wait for it; see `open`.
+  closing = /* @__PURE__ */ new Map();
   async open(request) {
     const existing = this.sessions.get(request.sessionId);
     if (existing) return existing.status();
+    if (request.agentId !== void 0) await this.closing.get(request.agentId);
+    if (this.sessions.has(request.sessionId)) return this.sessions.get(request.sessionId).status();
     const session = new CursorSession(this.sdk, {
       sessionId: request.sessionId,
       cwd: request.cwd,
@@ -1109,7 +1164,8 @@ var LocalCursorHost = class _LocalCursorHost {
       apiKey: this.options.apiKey,
       ...this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {},
       ...request.agentId === void 0 ? {} : { agentId: request.agentId },
-      ...this.options.now ? { now: this.options.now } : {}
+      ...this.options.now ? { now: this.options.now } : {},
+      ...this.options.steerTimeoutMs === void 0 ? {} : { steerTimeoutMs: this.options.steerTimeoutMs }
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
@@ -1172,7 +1228,15 @@ var LocalCursorHost = class _LocalCursorHost {
     this.sessions.delete(sessionId);
     const dropped = session.agentId;
     if (dropped !== void 0) this.handleDropped.set(dropped, this.options.now?.() ?? Date.now());
-    await session.close();
+    const closing = session.close();
+    if (dropped !== void 0) {
+      const done = closing.catch(() => void 0);
+      this.closing.set(dropped, done);
+      void done.then(() => {
+        if (this.closing.get(dropped) === done) this.closing.delete(dropped);
+      });
+    }
+    await closing;
     this.unsubscribes.get(sessionId)?.();
     this.unsubscribes.delete(sessionId);
   }
@@ -1456,10 +1520,11 @@ var LocalCursorHost = class _LocalCursorHost {
   }
   async send(sessionId, uuid, text2, options) {
     const session = this.require(sessionId);
-    const model = await this.selection(options?.model, options?.effort, session.model, options?.contextLen);
+    const model = this.selection(options?.model, options?.effort, session.model, options?.contextLen);
+    model.catch(() => void 0);
     return await session.send(uuid, text2, {
       ...options?.images ? { images: options.images } : {},
-      ...model === void 0 ? {} : { model }
+      model
     });
   }
   async steer(sessionId, text2) {
@@ -1641,13 +1706,33 @@ async function serveCursorHost(options, io) {
     io.write(encodeFrame({ event: { ...event } }));
   });
   let buffer = "";
+  const lanes = new SessionLanes();
   for await (const chunk of io.input) {
     buffer += chunk;
     const { frames, rest } = decodeFrames(buffer);
     buffer = rest;
-    for (const frame of frames) await dispatch(host, frame, io.write);
+    for (const frame of frames) lanes.run(frame, () => dispatch(host, frame, io.write));
   }
 }
+var ORDERED_PER_SESSION = /* @__PURE__ */ new Set(["open", "close", "send", "steer", "compact"]);
+var SessionLanes = class {
+  tails = /* @__PURE__ */ new Map();
+  run(frame, task) {
+    const method = frame.request?.method;
+    const first = frame.request?.params?.[0];
+    const session = method === "open" ? first?.sessionId : first;
+    if (method === void 0 || !ORDERED_PER_SESSION.has(method) || typeof session !== "string") {
+      void task();
+      return;
+    }
+    const next = (this.tails.get(session) ?? Promise.resolve()).then(task, task);
+    const tail = next.catch(() => void 0);
+    this.tails.set(session, tail);
+    void tail.then(() => {
+      if (this.tails.get(session) === tail) this.tails.delete(session);
+    });
+  }
+};
 async function dispatch(host, frame, write) {
   const request = frame.request;
   if (!request) return;
@@ -1722,6 +1807,7 @@ if (process.argv[1] !== void 0 && import.meta.url === pathToFileURL2(process.arg
   });
 }
 export {
+  SessionLanes,
   parseCursorHostArgs,
   serveCursorHost
 };

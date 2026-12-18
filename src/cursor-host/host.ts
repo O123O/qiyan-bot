@@ -141,6 +141,7 @@ export interface CursorHostOptions {
   // reservation it could not release, say. The plugin's stderr is surfaced as a
   // `cursor_plugin_stderr` operational event, which is where `bin.ts` points this.
   readonly report?: (line: string) => void;
+  readonly steerTimeoutMs?: number;
 }
 
 // The host for Cursor sessions, mirroring LocalClaudeHost. It is the thing a plugin process
@@ -174,6 +175,8 @@ export class LocalCursorHost {
   // a turn on an agent this process is holding is the contention this predicate already concedes
   // it cannot resolve from the store alone.
   private readonly handleDropped = new Map<string, number>();
+  // Agents whose session is still closing, so a reopen can wait for it; see `open`.
+  private readonly closing = new Map<string, Promise<void>>();
 
   constructor(private readonly sdk: CursorSdk, private readonly options: CursorHostOptions) {
     this.startedAt = options.now?.() ?? Date.now();
@@ -182,6 +185,11 @@ export class LocalCursorHost {
   async open(request: OpenCursorSessionRequest): Promise<CursorSessionStatus> {
     const existing = this.sessions.get(request.sessionId);
     if (existing) return existing.status();
+    // Reopening an agent waits for its previous session to finish closing, which cancels and
+    // drains that session's run. Requests no longer wait for one another, and resuming the agent
+    // while its old run is still live is refused by Cursor as busy.
+    if (request.agentId !== undefined) await this.closing.get(request.agentId);
+    if (this.sessions.has(request.sessionId)) return this.sessions.get(request.sessionId)!.status();
     const session = new CursorSession(this.sdk, {
       sessionId: request.sessionId,
       cwd: request.cwd,
@@ -190,6 +198,7 @@ export class LocalCursorHost {
       ...(this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {}),
       ...(request.agentId === undefined ? {} : { agentId: request.agentId }),
       ...(this.options.now ? { now: this.options.now } : {}),
+      ...(this.options.steerTimeoutMs === undefined ? {} : { steerTimeoutMs: this.options.steerTimeoutMs }),
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
@@ -272,7 +281,13 @@ export class LocalCursorHost {
     if (dropped !== undefined) this.handleDropped.set(dropped, this.options.now?.() ?? Date.now());
     // Closed and drained BEFORE the subscription is dropped: closing settles the in-flight turn
     // as interrupted, and that terminal event is the only one a waiting caller will ever get.
-    await session.close();
+    const closing = session.close();
+    if (dropped !== undefined) {
+      const done = closing.catch(() => undefined);
+      this.closing.set(dropped, done);
+      void done.then(() => { if (this.closing.get(dropped) === done) this.closing.delete(dropped); });
+    }
+    await closing;
     this.unsubscribes.get(sessionId)?.();
     this.unsubscribes.delete(sessionId);
   }
@@ -611,10 +626,14 @@ export class LocalCursorHost {
 
   async send(sessionId: string, uuid: string, text: string, options?: CursorSendRequest): Promise<boolean> {
     const session = this.require(sessionId);
-    const model = await this.selection(options?.model, options?.effort, session.model, options?.contextLen);
+    // Handed over unresolved: the lookup can go to Cursor for its catalogue, and a stop during it
+    // must find the turn already starting.
+    const model = this.selection(options?.model, options?.effort, session.model, options?.contextLen);
+    // Observed here too: a send refused before it reads the lookup must not leave its failure unhandled.
+    model.catch(() => undefined);
     return await session.send(uuid, text, {
       ...(options?.images ? { images: options.images } : {}),
-      ...(model === undefined ? {} : { model }),
+      model,
     });
   }
 
