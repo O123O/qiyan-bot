@@ -626,10 +626,14 @@ export class LocalCursorHost {
 
   async send(sessionId: string, uuid: string, text: string, options?: CursorSendRequest): Promise<boolean> {
     const session = this.require(sessionId);
-    const model = await this.selection(options?.model, options?.effort, session.model, options?.contextLen);
+    // Handed over unresolved: the lookup can go to Cursor for its catalogue, and a stop during it
+    // must find the turn already starting.
+    const model = this.selection(options?.model, options?.effort, session.model, options?.contextLen);
+    // Observed here too: a send refused before it reads the lookup must not leave its failure unhandled.
+    model.catch(() => undefined);
     return await session.send(uuid, text, {
       ...(options?.images ? { images: options.images } : {}),
-      ...(model === undefined ? {} : { model }),
+      model,
     });
   }
 

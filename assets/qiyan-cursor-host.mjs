@@ -789,6 +789,9 @@ var CursorSession = class {
   // one another, so a stop or a close can arrive in exactly this window, when there is no run to
   // cancel yet; they wait for this, and the turn counts as in flight while it lasts.
   starting;
+  // A stop or close that arrived while a send was starting: the run is cancelled the moment it
+  // exists, even if the wait for it gave up first.
+  cancelOnStart = false;
   accepted = /* @__PURE__ */ new Set();
   // The live task set, keyed so a repeat report replaces rather than appends. The SDK's task
   // message carries no id of its own, so the key is its text — which is what distinguishes one
@@ -848,15 +851,28 @@ var CursorSession = class {
     this.accepted.add(uuid);
     const images = options.images ?? [];
     const message = images.length > 0 ? { text: text2, images } : text2;
-    const started = options.model === void 0 ? agent.send(message) : agent.send(message, { model: options.model });
+    const started = (async () => {
+      let model;
+      try {
+        model = await options.model;
+      } catch (error) {
+        this.accepted.delete(uuid);
+        throw error;
+      }
+      return model === void 0 ? await agent.send(message) : await agent.send(message, { model });
+    })();
     this.starting = { uuid, done: started };
     let run;
+    let cancel;
     try {
       run = await started;
     } finally {
       this.starting = void 0;
+      cancel = this.cancelOnStart;
+      this.cancelOnStart = false;
     }
     this.run = run;
+    if (cancel) void run.cancel().catch(() => void 0);
     this.activeUuid = uuid;
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...run.id ? { runId: run.id } : {} });
     this.settling = this.consume(run, uuid);
@@ -904,8 +920,22 @@ var CursorSession = class {
       `cursor returned an unrecognised steer outcome: ${JSON.stringify(outcome)}`
     );
   }
+  // Waits, bounded, for a send that is still starting, and marks its run to be cancelled when it
+  // arrives. A send Cursor never answers must not make a stop or a close wait forever.
+  async startedOrGaveUp() {
+    const starting = this.starting;
+    if (!starting) return;
+    this.cancelOnStart = true;
+    let timer;
+    await Promise.race([
+      starting.done.catch(() => void 0),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS);
+      })
+    ]).finally(() => clearTimeout(timer));
+  }
   async interrupt() {
-    await this.starting?.done.catch(() => void 0);
+    await this.startedOrGaveUp();
     const run = this.run;
     if (!run) return;
     await run.cancel();
@@ -935,7 +965,7 @@ var CursorSession = class {
   async close() {
     if (this.closed) return;
     this.closed = true;
-    await this.starting?.done.catch(() => void 0);
+    await this.startedOrGaveUp();
     if (this.run) await this.run.cancel().catch(() => void 0);
     await this.settling?.catch(() => void 0);
     this.emit({ type: "session/closed", sessionId: this.options.sessionId, at: this.now });
@@ -1490,10 +1520,11 @@ var LocalCursorHost = class _LocalCursorHost {
   }
   async send(sessionId, uuid, text2, options) {
     const session = this.require(sessionId);
-    const model = await this.selection(options?.model, options?.effort, session.model, options?.contextLen);
+    const model = this.selection(options?.model, options?.effort, session.model, options?.contextLen);
+    model.catch(() => void 0);
     return await session.send(uuid, text2, {
       ...options?.images ? { images: options.images } : {},
-      ...model === void 0 ? {} : { model }
+      model
     });
   }
   async steer(sessionId, text2) {

@@ -89,9 +89,10 @@ export interface CursorSteerResult {
 
 export interface CursorSendOptions {
   readonly images?: ReadonlyArray<Record<string, unknown>>;
-  // The model to use for this turn, already resolved: the id plus whatever parameters carry the
-  // reasoning effort on THAT model. Built by the host, which holds the catalogue.
-  readonly model?: CursorModelSelection;
+  // The model to use for this turn: the id plus whatever parameters carry the reasoning effort on
+  // THAT model. Built by the host, which holds the catalogue; still being looked up when given as
+  // a promise, which is the first part of a turn's start a stop can arrive in.
+  readonly model?: CursorModelSelection | Promise<CursorModelSelection | undefined>;
 }
 
 export interface CursorSessionOptions {
@@ -126,6 +127,9 @@ export class CursorSession {
   // one another, so a stop or a close can arrive in exactly this window, when there is no run to
   // cancel yet; they wait for this, and the turn counts as in flight while it lasts.
   private starting: { uuid: string; done: Promise<unknown> } | undefined;
+  // A stop or close that arrived while a send was starting: the run is cancelled the moment it
+  // exists, even if the wait for it gave up first.
+  private cancelOnStart = false;
   private readonly accepted = new Set<string>();
   // The live task set, keyed so a repeat report replaces rather than appends. The SDK's task
   // message carries no id of its own, so the key is its text — which is what distinguishes one
@@ -200,13 +204,22 @@ export class CursorSession {
     const images = options.images ?? [];
     const message: string | { text: string; images?: ReadonlyArray<Record<string, unknown>> } =
       images.length > 0 ? { text, images } : text;
-    const started = options.model === undefined
-      ? agent.send(message)
-      : agent.send(message, { model: options.model });
+    const started = (async () => {
+      let model: CursorModelSelection | undefined;
+      // A lookup that fails sent nothing, so the same message may be tried again.
+      try { model = await options.model; } catch (error) { this.accepted.delete(uuid); throw error; }
+      return model === undefined ? await agent.send(message) : await agent.send(message, { model });
+    })();
     this.starting = { uuid, done: started };
     let run: CursorRun;
-    try { run = await started; } finally { this.starting = undefined; }
+    let cancel: boolean;
+    try { run = await started; } finally {
+      this.starting = undefined;
+      cancel = this.cancelOnStart;
+      this.cancelOnStart = false;
+    }
     this.run = run;
+    if (cancel) void run.cancel().catch(() => undefined);
     this.activeUuid = uuid;
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...(run.id ? { runId: run.id } : {}) });
     this.settling = this.consume(run, uuid);
@@ -258,8 +271,21 @@ export class CursorSession {
       `cursor returned an unrecognised steer outcome: ${JSON.stringify(outcome)}`);
   }
 
+  // Waits, bounded, for a send that is still starting, and marks its run to be cancelled when it
+  // arrives. A send Cursor never answers must not make a stop or a close wait forever.
+  private async startedOrGaveUp(): Promise<void> {
+    const starting = this.starting;
+    if (!starting) return;
+    this.cancelOnStart = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      starting.done.catch(() => undefined),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, this.options.steerTimeoutMs ?? STEER_TIMEOUT_MS); }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
   async interrupt(): Promise<void> {
-    await this.starting?.done.catch(() => undefined);
+    await this.startedOrGaveUp();
     const run = this.run;
     if (!run) return;
     await run.cancel();
@@ -294,7 +320,7 @@ export class CursorSession {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    await this.starting?.done.catch(() => undefined);
+    await this.startedOrGaveUp();
     // Cancel before waiting: an uncancelled run settles on its own schedule, and a close that
     // waited for it would be unbounded. The turn settles as interrupted either way, which is
     // what a caller waiting on it has to be told.
