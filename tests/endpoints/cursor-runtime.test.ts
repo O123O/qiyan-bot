@@ -15,6 +15,10 @@ class FakePlugin implements CursorPluginClient {
   running = false;
   models: Array<{ id: string; displayName?: string }> = [{ id: "composer-2.5" }];
   steerOutcome: { outcome: "delivered" | "queued" | "resend"; followUpTurnId?: string } = { outcome: "delivered" };
+  // When set, a steer is answered only once this settles: Cursor answers when the turn can take
+  // the text, which is minutes later when the turn is inside a subagent.
+  steerGate: Promise<void> | undefined;
+  readonly requestOptions: Array<{ method: string; options: unknown }> = [];
   acceptSend = true;
   sendError: Error | undefined;
   // What the SDK's local store holds. `undefined` stands for a host built without one, which
@@ -38,8 +42,9 @@ class FakePlugin implements CursorPluginClient {
   async start(): Promise<{ contentDigest: string }> { this.running = true; return { contentDigest: DIGEST }; }
   async stop(): Promise<void> { this.running = false; }
 
-  async request<T>(method: string, params: readonly unknown[] = []): Promise<T> {
+  async request<T>(method: string, params: readonly unknown[] = [], options?: unknown): Promise<T> {
     this.calls.push({ method, params });
+    if (options !== undefined) this.requestOptions.push({ method, options });
     switch (method) {
       case "open": return undefined as T;
       case "agentId": { this.agents += 1; return `agent-${this.agents}` as unknown as T; }
@@ -65,6 +70,7 @@ class FakePlugin implements CursorPluginClient {
       case "models": return this.models as unknown as T;
       case "agents": return this.agentPage as unknown as T;
       case "steer": {
+        if (this.steerGate) await this.steerGate;
         if (typeof params[1] === "string" && params[1].startsWith("/goal")) this.onGoalCommand?.(params[1]);
         return this.steerOutcome as unknown as T;
       }
@@ -93,7 +99,7 @@ class FakePlugin implements CursorPluginClient {
   emitRaw(event: unknown): void { this.emit(event as CursorSessionEvent); }
 }
 
-async function runtime(options: { goalConfirmMs?: number; goalEndedGraceMs?: number; now?: () => number } = {}): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }>; owner: Array<{ method: string; params: any }> }> {
+async function runtime(options: { goalConfirmMs?: number; goalEndedGraceMs?: number; steerConfirmMs?: number; now?: () => number } = {}): Promise<{ endpoint: CursorRuntime; plugin: FakePlugin; notes: Array<{ method: string; params: any }>; owner: Array<{ method: string; params: any }> }> {
   const notes: Array<{ method: string; params: any }> = [];
   // The owner's own messages, published as the runtime sends them, kept apart: the tests below
   // read `notes` as the worker's side of the stream.
@@ -107,6 +113,7 @@ async function runtime(options: { goalConfirmMs?: number; goalEndedGraceMs?: num
     goalSettleLookMs: 5,
     goalEndedGraceMs: options.goalEndedGraceMs ?? 5,
     ...(options.now ? { now: options.now } : {}),
+    ...(options.steerConfirmMs === undefined ? {} : { steerConfirmMs: options.steerConfirmMs }),
     createPlugin: (handlers) => { plugin = new FakePlugin(handlers.onEvent); return plugin; },
   });
   endpoint.onNotification((method, params) => ((params as any)?.item?.type === "userMessage" ? owner : notes).push({ method, params }));
@@ -648,6 +655,84 @@ test("a steer the run refused is reported as not steerable, not as delivered", a
   }), (error: AppError) => {
     assert.equal(error.code, "OPERATION_CONFLICT");
     assert.equal(turnNoLongerSteerable(error), true, "so the dispatcher sends it as its own turn");
+    return true;
+  });
+});
+
+// Measured: a steer sent while a Cursor turn ran a `task` subagent was answered six minutes later.
+// The caller holds the worker's lock while a steer waits, and a stop needs that lock, so a slow
+// answer is reported as taken and settled when it comes -- not failed, which put a message Cursor
+// had queued back in the owner's box, and the resend arrived twice.
+test("a steer Cursor is slow to answer is reported as taken, and its answer is recorded when it comes", async () => {
+  const { endpoint, plugin, owner } = await runtime({ steerConfirmMs: 10 });
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
+  let answer!: () => void;
+  plugin.steerGate = new Promise((resolve) => { answer = resolve; });
+
+  assert.deepEqual(
+    await endpoint.request("turn/steer", { threadId: started.thread.id, clientUserMessageId: "to:web:2", input: [{ text: "also check tests" }] }),
+    { turnId: "t1" },
+  );
+  assert.deepEqual(plugin.requestOptions, [{ method: "steer", options: { timeoutMs: null } }], "the plugin request itself has no limit");
+  const steered = () => owner.filter(({ params }) => params.item.clientId === "to:web:2");
+  assert.equal(steered().length, 0, "not shown as delivered before Cursor says so");
+
+  answer();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(steered().length, 1);
+  assert.equal(steered()[0]!.params.turnId, "t1");
+});
+
+test("a steer Cursor answers late without taking it tells the owner to send it again", async () => {
+  const { endpoint, plugin, notes, owner } = await runtime({ steerConfirmMs: 10 });
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
+  let answer!: () => void;
+  plugin.steerGate = new Promise((resolve) => { answer = resolve; });
+  plugin.steerOutcome = { outcome: "resend" };
+
+  await endpoint.request("turn/steer", { threadId: started.thread.id, clientUserMessageId: "to:web:2", input: [{ text: "late thought" }] });
+  answer();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(owner.filter(({ params }) => params.item.clientId === "to:web:2").length, 0);
+  const notice = notes.find(({ method, params }) => method === "item/completed" && params.item.type === "agentMessage");
+  assert.ok(notice, "the owner is told");
+  assert.equal(notice.params.turnId, "t1");
+  assert.match(notice.params.item.text, /"late thought" was not delivered.*send it again/u);
+});
+
+// No answer at all -- the plugin went away, or the turn ended first. Cursor may have taken the text,
+// so the owner is told to look before resending, which would otherwise deliver it twice.
+test("a steer that is never confirmed tells the owner to check before sending it again", async () => {
+  const { endpoint, plugin, notes } = await runtime({ steerConfirmMs: 10 });
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", { threadId: started.thread.id, clientUserMessageId: "t1", input: [{ text: "a" }] });
+  let fail!: (error: Error) => void;
+  plugin.steerGate = new Promise((_, reject) => { fail = reject; });
+
+  await endpoint.request("turn/steer", { threadId: started.thread.id, clientUserMessageId: "to:web:2", input: [{ text: "check the logs" }] });
+  fail(new AppError("ENDPOINT_UNAVAILABLE", "plugin cursor exited (signal_SIGTERM)"));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const notice = notes.find(({ method, params }) => method === "item/completed" && params.item.type === "agentMessage");
+  assert.ok(notice);
+  assert.match(notice.params.item.text, /"check the logs" was not confirmed.*If it does not appear/u);
+  assert.doesNotMatch(notice.params.item.text, /not delivered/u);
+});
+
+// A goal command's caller checks its effect on the turn it was steered into. One Cursor answers
+// late may run as a follow-up instead, which would read as no effect and invite a resend.
+test("a goal command Cursor is slow to confirm is reported uncertain, not taken", async () => {
+  const { endpoint, plugin } = await runtime({ steerConfirmMs: 10 });
+  const { thread } = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  await endpoint.request("turn/start", { threadId: thread.id, clientUserMessageId: "t1", input: [{ text: "work" }] });
+  plugin.goalAnswer = { goal: GOAL_A, known: true };
+  plugin.steerGate = new Promise(() => {});
+
+  await assert.rejects(() => endpoint.request("thread/goal/clear", { threadId: thread.id }), (error: AppError) => {
+    assert.equal(error.code, "OPERATION_UNCERTAIN");
     return true;
   });
 });

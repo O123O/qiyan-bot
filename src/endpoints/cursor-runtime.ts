@@ -25,7 +25,7 @@ import type { EndpointLossKind, ManagedAppServerEndpoint } from "./types.ts";
 export interface CursorPluginClient {
   start(): Promise<{ contentDigest: string }>;
   stop(): Promise<void>;
-  request<T>(method: string, params?: readonly unknown[]): Promise<T>;
+  request<T>(method: string, params?: readonly unknown[], options?: { readonly timeoutMs?: number | null }): Promise<T>;
   readonly running: boolean;
 }
 
@@ -93,6 +93,8 @@ interface ThreadState {
   // follow-up run, that run's id to the steer's send id. Same lifetime and bound as `runTurnIds`.
   steerIds: Map<string, string[]>;
   followUpIds: Map<string, string>;
+  // Numbers the notices for steers Cursor answered too late and did not take; see `lateSteerFailed`.
+  lateSteerNotices: number;
   // Bumped whenever anything that could change this thread's transcript happens. The cache
   // below is keyed on it, so a stale page is impossible by construction rather than by TTL.
   generation: number;
@@ -130,6 +132,7 @@ export interface CursorRuntimeOptions {
   readonly goalConfirmPollMs?: number;
   readonly goalSettleLookMs?: number;
   readonly goalEndedGraceMs?: number;
+  readonly steerConfirmMs?: number;
 }
 
 // A goal command is an ordinary prompt the MODEL acts on, so its effect lands when the model gets
@@ -138,6 +141,12 @@ export interface CursorRuntimeOptions {
 // blocks its caller -- and, since the tool runs under the worker's mutation lease, how long other
 // changes to that worker wait behind it; an effect that has not landed by then is reported as not
 // landed yet (`pending` / `clearing`), never as done.
+// How long a steer waits for Cursor's answer before it is reported as taken and still on its way.
+// See `turnSteer`.
+const STEER_CONFIRM_MS = 15_000;
+
+type SteerAnswer = { outcome: "delivered" | "queued" | "resend"; followUpTurnId?: string };
+
 const GOAL_CONFIRM_MS = 30_000;
 const GOAL_CONFIRM_POLL_MS = 1_000;
 // How long after a goal command on an IDLE worker its own follow-up look waits. See
@@ -349,7 +358,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       throw new AppError("ENDPOINT_UNAVAILABLE", "cursor agent was created without an id to resume it by");
     }
     this.threads.set(agentId, {
-      cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), steerIds: new Map(), followUpIds: new Map(), generation: 0,
+      cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), steerIds: new Map(), followUpIds: new Map(), lateSteerNotices: 0, generation: 0,
       ...(threadSource === undefined ? {} : { threadSource }),
     });
     return this.threadView(agentId, cwd);
@@ -362,7 +371,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (existing) return this.threadView(threadId, existing.cwd);
     const sessionId = randomUUID();
     await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
-    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), steerIds: new Map(), followUpIds: new Map(), generation: 0 });
+    this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), steerIds: new Map(), followUpIds: new Map(), lateSteerNotices: 0, generation: 0 });
     // A goal this agent already has -- set by its model before QiYan last restarted -- reaches the
     // panel now, rather than at the end of whatever turn runs next.
     this.watchGoal(threadId, true);
@@ -453,7 +462,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // "queued" is NOT folded into "delivered". Ownership transferred either way, so nothing is
   // resent — but a queued steer runs as a SEPARATE follow-up, and reporting it as the running
   // turn's id would durably attribute the owner's text to a turn that never contained it.
-  private async turnSteer(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  // `confirmOnly`: a slow answer is an uncertain failure rather than a taken message. For a goal
+  // command, whose caller checks the command's effect on the turn it was steered into: one that
+  // Cursor later queued as a follow-up would read as having had no effect, and be sent again.
+  private async turnSteer(params: Record<string, unknown>, confirmOnly = false): Promise<Record<string, unknown>> {
     const threadId = requireString(params.threadId, "threadId");
     const state = this.requireThread(threadId);
     const text = inputToSend(params.input).text;
@@ -467,8 +479,39 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     }
     const clientId = typeof params.clientUserMessageId === "string" && params.clientUserMessageId.length > 0
       ? params.clientUserMessageId : undefined;
-    const result = await this.pluginRequest<{ outcome: "delivered" | "queued" | "resend"; followUpTurnId?: string }>(
-      "steer", [state.sessionId, text]);
+    // Cursor answers a steer only when the turn can take the text: measured, a steer sent while
+    // a `task` subagent ran was answered six minutes later, when the subagent finished. The caller
+    // holds the worker's lock while it waits here, and a stop needs that lock -- so this waits a
+    // short while for a quick answer and otherwise reports the message as taken and still on its
+    // way, settling Cursor's answer whenever it comes (`settleLateSteer`). A fixed limit that
+    // reported failure instead put a message Cursor had queued back in the owner's box, and the
+    // resend arrived twice. The request itself has no limit; the plugin ends it when the turn ends.
+    const request = this.pluginRequest<SteerAnswer>("steer", [state.sessionId, text], { timeoutMs: null });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const answered = await Promise.race([
+      request.then((answer) => ({ answer }), (error: unknown) => ({ error })),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), this.options.steerConfirmMs ?? STEER_CONFIRM_MS);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (answered === undefined) {
+      // Contained: a throw in either handler would otherwise be an unhandled rejection, which
+      // ends the process.
+      void request.then(
+        (answer) => { this.settleLateSteer(threadId, running, clientId, text, answer); },
+        (error: unknown) => { this.lateSteerUnconfirmed(threadId, text, error instanceof Error ? error.message : String(error)); },
+      ).catch(() => undefined);
+      if (confirmOnly) {
+        throw new AppError("OPERATION_UNCERTAIN",
+          "Cursor has not yet confirmed the command; the turn may take it when its current step finishes");
+      }
+      // Known limit: a late "queued" answer means the text runs as a follow-up, after this turn,
+      // while the caller has already attributed it to `running`. The follow-up's id is still
+      // recorded (`settleLateSteer`), so the owner's message is stamped on the turn that ran it.
+      return { turnId: running };
+    }
+    if ("error" in answered) throw answered.error;
+    const result = answered.answer;
     if (result.outcome === "resend") {
       throw new AppError("OPERATION_CONFLICT",
         `turn ${running} did not take the steer; send it as a new turn instead`);
@@ -492,13 +535,54 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       if (clientId !== undefined) remember(state.followUpIds, result.followUpTurnId, clientId);
       return { turnId: result.followUpTurnId, queued: true };
     }
-    // Numbered by arrival, as the stored run numbers the messages sent into it. One with no send id
-    // still takes its place, or every later steer would be stamped with its neighbour's id.
-    const steers = state.steerIds.get(running) ?? [];
-    steers.push(clientId ?? "");
-    remember(state.steerIds, running, steers);
-    if (clientId !== undefined) this.publishOwnerMessage(threadId, running, `${running}:request:${steers.length}`, clientId, text);
+    this.recordDeliveredSteer(state, threadId, running, clientId, text);
     return { turnId: running };
+  }
+
+  // Numbered by arrival, as the stored run numbers the messages sent into it. One with no send id
+  // still takes its place, or every later steer would be stamped with its neighbour's id.
+  private recordDeliveredSteer(state: ThreadState, threadId: string, turnId: string, clientId: string | undefined, text: string): void {
+    const steers = state.steerIds.get(turnId) ?? [];
+    steers.push(clientId ?? "");
+    remember(state.steerIds, turnId, steers);
+    if (clientId !== undefined) this.publishOwnerMessage(threadId, turnId, `${turnId}:request:${steers.length}`, clientId, text);
+  }
+
+  // Cursor's answer to a steer already reported as taken. Delivered and queued are recorded as
+  // they would have been on time; a queued one with no named follow-up still runs, so there is
+  // nothing to tell. One Cursor did not take is the owner's to send again, and the only place
+  // left to say so is the worker's own panel.
+  private settleLateSteer(threadId: string, turnId: string, clientId: string | undefined, text: string, answer: SteerAnswer): void {
+    const state = this.threads.get(threadId);
+    if (!state) return;
+    if (answer.outcome === "delivered") { this.recordDeliveredSteer(state, threadId, turnId, clientId, text); return; }
+    if (answer.outcome === "queued") {
+      if (clientId !== undefined && answer.followUpTurnId !== undefined) remember(state.followUpIds, answer.followUpTurnId, clientId);
+      return;
+    }
+    this.lateSteerNotice(threadId, text, "was not delivered: Cursor did not take it into the turn. Please send it again.");
+  }
+
+  // No answer at all -- the turn ended first, or the plugin went away. Cursor may still have taken
+  // the text, so the owner is told to look before sending it again, not simply to resend.
+  private lateSteerUnconfirmed(threadId: string, text: string, reason: string): void {
+    this.lateSteerNotice(threadId, text, `was not confirmed by Cursor (${reason}). If it does not appear in the conversation, send it again.`);
+  }
+
+  // Live only: the notice is not part of the stored conversation, so it does not survive a reload.
+  private lateSteerNotice(threadId: string, text: string, what: string): void {
+    const state = this.threads.get(threadId);
+    const turnId = state?.running[0] ?? state?.lastTurnId;
+    if (!state || turnId === undefined) return;
+    state.lateSteerNotices += 1;
+    const quoted = text.length > 80 ? `${text.slice(0, 80)}…` : text;
+    this.emitter.emit("notification", "item/completed", {
+      threadId, turnId,
+      item: {
+        type: "agentMessage", id: `${turnId}:steer-notice:${state.lateSteerNotices}`, phase: "commentary",
+        text: `[Your message "${quoted}" ${what}]`,
+      },
+    });
   }
 
   private async turnInterrupt(params: Record<string, unknown>): Promise<Record<string, never>> {
@@ -967,7 +1051,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const state = this.requireThread(threadId);
     const input = [{ type: "text", text: command }];
     if (state.running.length > 0) {
-      const steered = await this.turnSteer({ threadId, input });
+      const steered = await this.turnSteer({ threadId, input }, true);
       return steered.queued === true ? {} : { turnId: steered.turnId as string, state };
     }
     const turnId = randomUUID();
@@ -1244,10 +1328,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   get lossReason(): string | undefined { return this.lastLossReason; }
   private lastLossReason: string | undefined;
 
-  private async pluginRequest<T>(method: string, params: readonly unknown[] = []): Promise<T> {
+  private async pluginRequest<T>(method: string, params: readonly unknown[] = [], options?: { readonly timeoutMs?: number | null }): Promise<T> {
     const plugin = this.plugin;
     if (!plugin?.running) throw new AppError("ENDPOINT_UNAVAILABLE", `cursor plugin is not running: ${this.id}`);
-    return await plugin.request<T>(method, params);
+    return options === undefined ? await plugin.request<T>(method, params) : await plugin.request<T>(method, params, options);
   }
 
   private requireThread(threadId: string): ThreadState {

@@ -102,10 +102,16 @@ export async function serveCursorHost(
 }
 
 // What changes one session's state keeps the order it was sent in, per session; that is the
-// order the caller relies on (a turn is opened before it is sent to, and steered after). Reads,
-// interrupt and everything not tied to one session run at once: an interrupt queued behind the
-// very steer it exists to get past would never arrive.
-const ORDERED_PER_SESSION = new Set(["open", "close", "send", "steer", "compact"]);
+// order the caller relies on (a turn is opened before it is sent to). Reads, interrupt and
+// everything not tied to one session run at once: an interrupt queued behind the very steer it
+// exists to get past would never arrive.
+//
+// A steer is not ordered here either. It waits for Cursor's answer as long as its turn runs,
+// which can be many minutes, and a close queued behind it would wait as long -- while the close
+// is what would end the turn. Steers still reach Cursor in the order they were sent: once the
+// run exists nothing before `run.steer` awaits, so each is handed to the SDK as its frame is
+// read; one that arrives while the send is still starting the run waits for it in the session.
+const ORDERED_PER_SESSION = new Set(["open", "close", "send", "compact"]);
 
 export class SessionLanes {
   private readonly tails = new Map<string, Promise<void>>();
