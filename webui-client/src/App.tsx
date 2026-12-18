@@ -113,6 +113,12 @@ const MAX_LIVE_LOG = 400;
 // A composer draft is the one thing in this panel the user cannot get back if it is lost: it
 // exists nowhere else. Kept per tab, and only cleared once the server has accepted it.
 const draftKey = (tab: string) => `qiyan-draft:${tab}`;
+// A pasted image has no name of its own; its type says which extension to give it.
+const PASTED_IMAGE_EXT: Record<string, string> = {
+  "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/bmp": "bmp",
+  "image/svg+xml": "svg", "image/avif": "avif", "image/heic": "heic", "image/tiff": "tiff",
+  "image/x-icon": "ico", "image/vnd.microsoft.icon": "ico",
+};
 const readDraft = (tab: string): string => { try { return localStorage.getItem(draftKey(tab)) ?? ""; } catch { return ""; } };
 const writeDraft = (tab: string, value: string): void => {
   try { if (value) localStorage.setItem(draftKey(tab), value); else localStorage.removeItem(draftKey(tab)); } catch { /* private mode, quota */ }
@@ -1016,34 +1022,41 @@ export function App() {
   };
 
   const fileInput = useRef<HTMLInputElement>(null);
-  const [uploading, setUploading] = useState(false);
+  // A count, not a flag: a paste during an upload runs alongside it, and the first to finish must
+  // not mark the other done.
+  const [uploads, setUploads] = useState(0);
+  const uploading = uploads > 0;
   // Send a file: the backend stores it and returns its path, which we append to the composer so the
   // assistant/worker reads it by path (no download needed — the path is clickable to preview).
+  // The path goes to the tab the upload started in. If another tab is showing by the time it
+  // lands, only that tab's saved draft changes; the box on screen belongs to the other tab.
   const uploadFile = async (f: File) => {
-    setUploading(true);
+    const appendPath = (text: string, path: string) => (text ? text.replace(/\s*$/u, " ") : "") + path + " ";
+    setUploads((n) => n + 1);
     try {
       const r = await fetch(`/api/upload?name=${encodeURIComponent(f.name)}${TOKEN_Q}`, { method: "POST", credentials: "same-origin", headers: { "content-type": "application/octet-stream" }, body: f });
       const b = await r.json();
-      if (r.ok && b.path) setText((t) => { const next = (t ? t.replace(/\s*$/u, " ") : "") + b.path + " "; writeDraft(key, next); return next; });
-      else push(key, { role: "assistant", body: `[upload failed: ${b.error ?? r.status}]`, at: Date.now() });
-    } catch { push(key, { role: "assistant", body: "[upload error]", at: Date.now() }); } finally { setUploading(false); }
+      if (!r.ok || !b.path) push(key, { role: "assistant", body: `[upload failed: ${b.error ?? r.status}]`, at: Date.now() });
+      else if (composerTabRef.current !== key) writeDraft(key, appendPath(readDraft(key), b.path));
+      else setText((t) => { const next = appendPath(t, b.path); writeDraft(key, next); return next; });
+    } catch { push(key, { role: "assistant", body: "[upload error]", at: Date.now() }); } finally { setUploads((n) => n - 1); }
   };
   // Pasted or dropped files go through the same upload, one after another so the paths land in
   // order. A pasted screenshot arrives as "image.png" every time; a timestamped name says what it is.
-  const uploadFiles = async (files: readonly File[]) => {
+  const uploadFiles = async (files: readonly File[], pasted: boolean) => {
     for (const f of files) {
-      if (f.name && f.name !== "image.png") { await uploadFile(f); continue; }
+      if (!pasted || (f.name && f.name !== "image.png")) { await uploadFile(f); continue; }
       const stamp = new Date().toISOString().replace(/\.\d+Z$/u, "").replace(/[-:]/gu, "").replace("T", "-");
-      const ext = f.type.startsWith("image/") ? f.type.slice(6).replace("jpeg", "jpg").replace(/\W.*$/u, "") || "png" : "bin";
-      await uploadFile(new File([f], `pasted-${stamp}.${ext}`, { type: f.type }));
+      await uploadFile(new File([f], `pasted-${stamp}.${PASTED_IMAGE_EXT[f.type] ?? "bin"}`, { type: f.type }));
     }
   };
-  // Only a paste that carries files is taken over; pasting text stays the browser's.
+  // Only a paste of files alone is taken over. Office apps put a picture of the copied cells or
+  // text beside the text itself; that paste is text, and stays the browser's.
   const onComposerPaste = (e: React.ClipboardEvent) => {
     const files = [...e.clipboardData.files];
-    if (files.length === 0) return;
+    if (files.length === 0 || [...e.clipboardData.types].includes("text/plain")) return;
     e.preventDefault();
-    void uploadFiles(files);
+    void uploadFiles(files, true);
   };
   const [dropping, setDropping] = useState(false);
   const dragHasFiles = (e: React.DragEvent) => [...e.dataTransfer.types].includes("Files");
@@ -1061,8 +1074,16 @@ export function App() {
     const files = [...e.dataTransfer.files];
     if (files.length === 0) return;
     e.preventDefault();
-    void uploadFiles(files);
+    void uploadFiles(files, false);
   };
+  // Dropping files is now something the page invites, so a near miss beside the box must not
+  // make the browser open the file in place of the app.
+  useEffect(() => {
+    const guard = (e: DragEvent) => { if (e.dataTransfer && [...e.dataTransfer.types].includes("Files")) e.preventDefault(); };
+    window.addEventListener("dragover", guard);
+    window.addEventListener("drop", guard);
+    return () => { window.removeEventListener("dragover", guard); window.removeEventListener("drop", guard); };
+  }, []);
 
   const onKey = (e: React.KeyboardEvent) => {
     if (suggestionCount > 0) {
@@ -1161,12 +1182,13 @@ export function App() {
     e.preventDefault();
     const startY = e.clientY;
     const startH = composerInputRef.current?.getBoundingClientRect().height ?? 56;
-    let h = startH;
+    let h = 0;
     const onMove = (ev: MouseEvent) => {
       h = Math.round(Math.max(44, Math.min(window.innerHeight * 0.7, startH + startY - ev.clientY)));
       setComposerHeight(h);
     };
-    const onUp = () => { window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); localStorage.setItem("qiyan-composer-h", String(h)); };
+    // A click that never moved leaves the box as it was, default height included.
+    const onUp = () => { window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); if (h > 0) localStorage.setItem("qiyan-composer-h", String(h)); };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
   };
@@ -1449,7 +1471,7 @@ export function App() {
             <input ref={fileInput} type="file" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void uploadFile(f); e.target.value = ""; }} />
             <button className="ghost" title="Send a file (its path is appended); you can also paste or drop files into the box" disabled={uploading} onClick={() => fileInput.current?.click()}>{uploading ? "…" : "📎"}</button>
             <textarea ref={composerInputRef} value={text} onChange={(e) => onText(e.target.value)} onKeyDown={onKey} onPaste={onComposerPaste} rows={2}
-              style={composerHeight > 0 ? { height: composerHeight } : undefined}
+              style={composerHeight > 0 ? { height: Math.max(44, Math.min(composerHeight, window.innerHeight * 0.7)) } : undefined}
               placeholder={selected === null ? "Message QiYan… (type / for commands; @worker to direct-message)" : `Message ${selected}… (type / for commands)`} />
             {/* Only for a worker, and only while it is doing something. Interrupting aborts the
                 RUNNING work -- typically a long tool call -- while anything already queued
