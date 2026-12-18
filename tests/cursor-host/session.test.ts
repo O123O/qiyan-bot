@@ -233,6 +233,54 @@ test("a steer Cursor never answers fails as uncertain instead of waiting forever
   });
 });
 
+// Requests no longer wait for one another, so a stop can arrive while Cursor is still handing
+// back the run a send started. It used to find no run and report success while the turn ran on.
+test("a stop that arrives while a send is still starting cancels that turn once it starts", async () => {
+  const { host: cursor, fake } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  const agent = fake.agents[0]!;
+  const send = agent.send.bind(agent);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  agent.send = async (...args) => { await gate; return await send(...args); };
+
+  const sending = cursor.send("s1", "turn-1", "hello");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual((await cursor.status("s1")).inFlightTurns, ["turn-1"], "a starting turn counts as in flight");
+  const stopping = cursor.interrupt("s1");
+  release();
+  await sending;
+  await stopping;
+
+  assert.equal(agent.runs[0]!.cancelled, true);
+});
+
+test("reopening an agent waits until its previous session has finished closing", async () => {
+  const { host: cursor, fake } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const run = fake.agents[0]!.runs[0]!;
+  let cancelDone!: () => void;
+  run.cancel = async () => {
+    await new Promise<void>((resolve) => { cancelDone = resolve; });
+    run.cancelled = true;
+    run.settle({ status: "cancelled" });
+  };
+
+  const closing = cursor.close("s1");
+  let reopened = false;
+  const reopening = cursor.open({ sessionId: "s2", cwd: "/w", model: "composer-2.5", agentId: "agent-1" })
+    .then(() => { reopened = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reopened, false, "the old run is still being cancelled");
+  assert.deepEqual(fake.resumed, []);
+
+  cancelDone();
+  await closing;
+  await reopening;
+  assert.deepEqual(fake.resumed, ["agent-1"]);
+});
+
 test("steering a session with no turn in flight is refused, not silently dropped", async () => {
   const { host: cursor } = host();
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });

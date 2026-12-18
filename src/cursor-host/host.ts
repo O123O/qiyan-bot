@@ -175,6 +175,8 @@ export class LocalCursorHost {
   // a turn on an agent this process is holding is the contention this predicate already concedes
   // it cannot resolve from the store alone.
   private readonly handleDropped = new Map<string, number>();
+  // Agents whose session is still closing, so a reopen can wait for it; see `open`.
+  private readonly closing = new Map<string, Promise<void>>();
 
   constructor(private readonly sdk: CursorSdk, private readonly options: CursorHostOptions) {
     this.startedAt = options.now?.() ?? Date.now();
@@ -183,6 +185,11 @@ export class LocalCursorHost {
   async open(request: OpenCursorSessionRequest): Promise<CursorSessionStatus> {
     const existing = this.sessions.get(request.sessionId);
     if (existing) return existing.status();
+    // Reopening an agent waits for its previous session to finish closing, which cancels and
+    // drains that session's run. Requests no longer wait for one another, and resuming the agent
+    // while its old run is still live is refused by Cursor as busy.
+    if (request.agentId !== undefined) await this.closing.get(request.agentId);
+    if (this.sessions.has(request.sessionId)) return this.sessions.get(request.sessionId)!.status();
     const session = new CursorSession(this.sdk, {
       sessionId: request.sessionId,
       cwd: request.cwd,
@@ -274,7 +281,13 @@ export class LocalCursorHost {
     if (dropped !== undefined) this.handleDropped.set(dropped, this.options.now?.() ?? Date.now());
     // Closed and drained BEFORE the subscription is dropped: closing settles the in-flight turn
     // as interrupted, and that terminal event is the only one a waiting caller will ever get.
-    await session.close();
+    const closing = session.close();
+    if (dropped !== undefined) {
+      const done = closing.catch(() => undefined);
+      this.closing.set(dropped, done);
+      void done.then(() => { if (this.closing.get(dropped) === done) this.closing.delete(dropped); });
+    }
+    await closing;
     this.unsubscribes.get(sessionId)?.();
     this.unsubscribes.delete(sessionId);
   }

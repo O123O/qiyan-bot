@@ -785,6 +785,10 @@ var CursorSession = class {
   run;
   activeUuid;
   closed = false;
+  // A send between being accepted and Cursor handing back its run. Requests no longer wait for
+  // one another, so a stop or a close can arrive in exactly this window, when there is no run to
+  // cancel yet; they wait for this, and the turn counts as in flight while it lasts.
+  starting;
   accepted = /* @__PURE__ */ new Set();
   // The live task set, keyed so a repeat report replaces rather than appends. The SDK's task
   // message carries no id of its own, so the key is its text — which is what distinguishes one
@@ -844,7 +848,14 @@ var CursorSession = class {
     this.accepted.add(uuid);
     const images = options.images ?? [];
     const message = images.length > 0 ? { text: text2, images } : text2;
-    const run = options.model === void 0 ? await agent.send(message) : await agent.send(message, { model: options.model });
+    const started = options.model === void 0 ? agent.send(message) : agent.send(message, { model: options.model });
+    this.starting = { uuid, done: started };
+    let run;
+    try {
+      run = await started;
+    } finally {
+      this.starting = void 0;
+    }
     this.run = run;
     this.activeUuid = uuid;
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...run.id ? { runId: run.id } : {} });
@@ -894,6 +905,7 @@ var CursorSession = class {
     );
   }
   async interrupt() {
+    await this.starting?.done.catch(() => void 0);
     const run = this.run;
     if (!run) return;
     await run.cancel();
@@ -902,8 +914,8 @@ var CursorSession = class {
   status() {
     return {
       sessionId: this.options.sessionId,
-      activity: this.run ? "working" : "idle",
-      inFlightTurns: this.activeUuid ? [this.activeUuid] : [],
+      activity: this.run || this.starting ? "working" : "idle",
+      inFlightTurns: this.activeUuid ? [this.activeUuid] : this.starting ? [this.starting.uuid] : [],
       unattributedTurn: false,
       // Reported as "subagent" because that is what a Cursor task is — a `Task` child with its
       // own session. QiYan's two kinds exist because the Web UI reports them separately.
@@ -923,6 +935,7 @@ var CursorSession = class {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    await this.starting?.done.catch(() => void 0);
     if (this.run) await this.run.cancel().catch(() => void 0);
     await this.settling?.catch(() => void 0);
     this.emit({ type: "session/closed", sessionId: this.options.sessionId, at: this.now });
@@ -1107,9 +1120,13 @@ var LocalCursorHost = class _LocalCursorHost {
   // a turn on an agent this process is holding is the contention this predicate already concedes
   // it cannot resolve from the store alone.
   handleDropped = /* @__PURE__ */ new Map();
+  // Agents whose session is still closing, so a reopen can wait for it; see `open`.
+  closing = /* @__PURE__ */ new Map();
   async open(request) {
     const existing = this.sessions.get(request.sessionId);
     if (existing) return existing.status();
+    if (request.agentId !== void 0) await this.closing.get(request.agentId);
+    if (this.sessions.has(request.sessionId)) return this.sessions.get(request.sessionId).status();
     const session = new CursorSession(this.sdk, {
       sessionId: request.sessionId,
       cwd: request.cwd,
@@ -1181,7 +1198,15 @@ var LocalCursorHost = class _LocalCursorHost {
     this.sessions.delete(sessionId);
     const dropped = session.agentId;
     if (dropped !== void 0) this.handleDropped.set(dropped, this.options.now?.() ?? Date.now());
-    await session.close();
+    const closing = session.close();
+    if (dropped !== void 0) {
+      const done = closing.catch(() => void 0);
+      this.closing.set(dropped, done);
+      void done.then(() => {
+        if (this.closing.get(dropped) === done) this.closing.delete(dropped);
+      });
+    }
+    await closing;
     this.unsubscribes.get(sessionId)?.();
     this.unsubscribes.delete(sessionId);
   }

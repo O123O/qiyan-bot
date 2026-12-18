@@ -122,6 +122,10 @@ export class CursorSession {
   private run: CursorRun | undefined;
   private activeUuid: string | undefined;
   private closed = false;
+  // A send between being accepted and Cursor handing back its run. Requests no longer wait for
+  // one another, so a stop or a close can arrive in exactly this window, when there is no run to
+  // cancel yet; they wait for this, and the turn counts as in flight while it lasts.
+  private starting: { uuid: string; done: Promise<unknown> } | undefined;
   private readonly accepted = new Set<string>();
   // The live task set, keyed so a repeat report replaces rather than appends. The SDK's task
   // message carries no id of its own, so the key is its text — which is what distinguishes one
@@ -196,9 +200,12 @@ export class CursorSession {
     const images = options.images ?? [];
     const message: string | { text: string; images?: ReadonlyArray<Record<string, unknown>> } =
       images.length > 0 ? { text, images } : text;
-    const run = options.model === undefined
-      ? await agent.send(message)
-      : await agent.send(message, { model: options.model });
+    const started = options.model === undefined
+      ? agent.send(message)
+      : agent.send(message, { model: options.model });
+    this.starting = { uuid, done: started };
+    let run: CursorRun;
+    try { run = await started; } finally { this.starting = undefined; }
     this.run = run;
     this.activeUuid = uuid;
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...(run.id ? { runId: run.id } : {}) });
@@ -252,6 +259,7 @@ export class CursorSession {
   }
 
   async interrupt(): Promise<void> {
+    await this.starting?.done.catch(() => undefined);
     const run = this.run;
     if (!run) return;
     await run.cancel();
@@ -261,8 +269,8 @@ export class CursorSession {
   status(): CursorSessionStatus {
     return {
       sessionId: this.options.sessionId,
-      activity: this.run ? "working" : "idle",
-      inFlightTurns: this.activeUuid ? [this.activeUuid] : [],
+      activity: this.run || this.starting ? "working" : "idle",
+      inFlightTurns: this.activeUuid ? [this.activeUuid] : this.starting ? [this.starting.uuid] : [],
       unattributedTurn: false,
       // Reported as "subagent" because that is what a Cursor task is — a `Task` child with its
       // own session. QiYan's two kinds exist because the Web UI reports them separately.
@@ -286,6 +294,7 @@ export class CursorSession {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    await this.starting?.done.catch(() => undefined);
     // Cancel before waiting: an uncancelled run settles on its own schedule, and a close that
     // waited for it would be unbounded. The turn settles as interrupted either way, which is
     // what a caller waiting on it has to be told.
