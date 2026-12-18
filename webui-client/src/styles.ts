@@ -193,6 +193,9 @@ code.code-lines {
 .trace-text { min-width:0; word-break:break-word; }
 
 .composer { position:relative; border-top:1px solid var(--line); padding:10px 14px; display:flex; gap:8px; background:var(--panel); }
+.composer-resizer { position:absolute; left:0; right:0; top:-3px; height:6px; cursor:row-resize; z-index:2; }
+.composer-resizer:hover { background:var(--accent); }
+.composer.dropping textarea { border-color:var(--accent); outline:1px dashed var(--accent); }
 .composer textarea { flex:1; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; resize:none; font:inherit; }
 .composer button { background:var(--accent); color:var(--accent-fg); border:0; border-radius:8px; padding:0 18px; cursor:pointer; font-weight:600; }
 /* Distinct from Send, and not alarming: stopping is a normal thing to do to a worker that is

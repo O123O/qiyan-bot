@@ -27,7 +27,9 @@ test("formats protocol goal statuses for display", () => {
 test("renders the selected worker goal above the composer and reflows pinned chat on live changes", async () => {
   const source = await readFile(new URL("../../webui-client/src/App.tsx", import.meta.url), "utf8");
   const row = source.indexOf('{goal && <div className="goal-row"');
-  const composer = source.indexOf('<div className="composer">');
+  const composer = source.indexOf('<div className={`composer');
+
+  assert.notEqual(composer, -1, "composer is rendered");
 
   assert.notEqual(row, -1, "goal row is conditionally rendered");
   assert.ok(row < composer, "goal row precedes the composer");
