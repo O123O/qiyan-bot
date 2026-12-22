@@ -1014,6 +1014,36 @@ test("a turn still running is served under its live id, from the moment it is ac
   assert.deepEqual(page.data[0]!.items.map((item) => item.id), ["ctx:live:0"]);
 });
 
+// The host resumes a turn whose connection to Cursor dropped as a second run under the same turn.
+// The stored view files that run's answers apart from the cut-off one, so the live view starts a
+// new message too, and both of the turn's runs are tied to it.
+test("a turn resumed as a new run starts a new message, and both runs answer to the turn", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  const started = await endpoint.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const threadId = started.thread.id;
+  const session = sessionIdOf(plugin);
+  await endpoint.request("turn/start", { threadId, clientUserMessageId: "t1", input: [{ text: "go" }] });
+  plugin.emitRaw({ type: "turn/accepted", sessionId: session, at: 0, uuid: "t1", runId: "run-1" });
+  plugin.say(session, "Before the drop");
+  plugin.emitRaw({ type: "turn/accepted", sessionId: session, at: 0, uuid: "t1", runId: "run-2" });
+  plugin.say(session, "After the resume");
+
+  assert.deepEqual(
+    notes.filter((note) => note.method === "item/agentMessage/delta").map((note) => note.params.itemId),
+    ["t1:0", "t1:1"],
+  );
+  plugin.historyTurns = [{
+    id: "run-1", status: "inProgress",
+    items: [
+      { type: "agentMessage", id: "run-1:0", text: "Before the drop", phase: "response" },
+      { type: "agentMessage", id: "run-1:1", text: "After the resume", phase: "response" },
+    ],
+  }];
+  const page = await endpoint.request<{ data: Array<{ id: string; items: Array<{ id: string }> }> }>("thread/turns/list", { threadId });
+  assert.deepEqual(page.data.map((turn) => turn.id), ["t1"]);
+  assert.deepEqual(page.data[0]!.items.map((item) => item.id), ["t1:0", "t1:1"]);
+});
+
 // The accept names a turn by the id the caller allocated; one this thread is not running is not
 // a turn it can vouch for, so it is not tied to anything.
 test("an accept for a turn the thread is not running ties nothing", async () => {

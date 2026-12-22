@@ -30,6 +30,7 @@ type StoreRun = {
   status: string;
   result?: string | null;
   error?: string | null;
+  resume?: string | null;
 };
 
 function store(
@@ -1503,4 +1504,84 @@ test("steers keep their arrival numbers when placement reorders them", async () 
     ["run-1:request:1", "first steer, no moment"],
     ["run-1:request:2", "second steer"],
   ]);
+});
+
+// A turn whose connection to Cursor dropped is resumed by the host as a new run, which the store
+// files as a run of its own: new id, next turn number, no prompt, `resume` of kind "resume"
+// (measured on a real local agent). It is the same conversation turn, so it is read as one.
+const said1 = (text: string) => sdkMessage({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
+const thought = (text: string) => sdkMessage({ type: "thinking", text });
+const turnKind = JSON.stringify({ kind: "turn", needs: [], start: "" });
+const resumeKind = JSON.stringify({ kind: "resume", needs: [], start: "abc" });
+
+test("a run that resumed a dropped turn is read as part of that turn, which ends the way the resume did", async () => {
+  const history = await readAgentHistory(store(
+    [
+      { runId: "run-1", turnNumber: 1, status: "error", error: "Stream closed with error code NGHTTP2_INTERNAL_ERROR", resume: turnKind },
+      { runId: "run-2", turnNumber: 2, status: "finished", resume: resumeKind },
+      { runId: "run-3", turnNumber: 3, status: "finished", resume: turnKind },
+    ],
+    {
+      "run-1": [
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "do it" }] } }),
+        said1("step one"),
+        sdkMessage({ type: "tool_call", call_id: "t1", name: "shell", status: "running" }),
+        said1("step two"),
+      ],
+      "run-2": [said1("step three, done")],
+      "run-3": [
+        sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "next" }] } }),
+        said1("ok"),
+      ],
+    },
+  ), "agent-1");
+
+  assert.deepEqual(history.map((turn) => [turn.id, turn.status]), [["run-1", "completed"], ["run-3", "completed"]]);
+  // Numbered on across the drop, and no "This turn failed" from the run that was then resumed.
+  assert.deepEqual(history[0]!.items.map((item) => [item.id, item.phase, item.text]), [
+    ["run-1:request", "request", "do it"],
+    ["run-1:0", "final_answer", "step one"],
+    ["run-1:1", "final_answer", "step two"],
+    ["run-1:2", "final_answer", "step three, done"],
+  ]);
+});
+
+test("a resumed turn that failed again says so once, under the turn's own id", async () => {
+  const history = await readAgentHistory(store(
+    [
+      { runId: "run-1", turnNumber: 1, status: "error", error: "Stream closed", resume: turnKind },
+      { runId: "run-2", turnNumber: 2, status: "error", error: "Stream closed again", resume: resumeKind },
+    ],
+    {
+      "run-1": [sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "do it" }] } }), said1("partial")],
+      "run-2": [said1("more")],
+    },
+  ), "agent-1");
+
+  assert.equal(history.length, 1);
+  assert.deepEqual(history[0]!.items.map((item) => item.id), ["run-1:request", "run-1:0", "run-1:1", "run-1:failure"]);
+  assert.match(history[0]!.items.at(-1)!.text, /Stream closed again/u);
+});
+
+test("a resume record that does not parse is read as an ordinary turn", async () => {
+  const history = await readAgentHistory(store(
+    [
+      { runId: "run-1", turnNumber: 1, status: "finished", resume: turnKind },
+      { runId: "run-2", turnNumber: 2, status: "finished", resume: "not json" },
+    ],
+    { "run-1": [said1("a")], "run-2": [said1("b")] },
+  ), "agent-1");
+  assert.deepEqual(history.map((turn) => turn.id), ["run-1", "run-2"]);
+});
+
+test("a resumed turn's trace includes the reasoning of the run that resumed it", async () => {
+  const entries = await readTurnTrace(store(
+    [
+      { runId: "run-1", turnNumber: 1, status: "error", resume: turnKind },
+      { runId: "run-2", turnNumber: 2, status: "finished", resume: resumeKind },
+      { runId: "run-3", turnNumber: 3, status: "finished", resume: turnKind },
+    ],
+    { "run-1": [thought("before the drop")], "run-2": [thought("after the drop")], "run-3": [thought("another turn")] },
+  ), "agent-1", "run-1");
+  assert.deepEqual(entries.map((entry) => entry.text), ["before the drop", "after the drop"]);
 });

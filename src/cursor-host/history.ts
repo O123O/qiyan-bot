@@ -69,6 +69,26 @@ interface RunDocument {
   readonly updatedAt?: number | null;
   // `LocalAgentRunDocument.error`, the store's own terminal failure text.
   readonly error?: string | null;
+  // `LocalAgentRunDocument.resume`, documented as an opaque record of what the run was started
+  // to do. Read for one thing only: `"kind":"resume"` marks a run `agent.resumeTurn()` started
+  // to continue the turn before it (see `isContinuation`).
+  readonly resume?: string | null;
+}
+
+// Whether this run continues the turn before it rather than starting one. The host resumes a
+// turn whose connection to Cursor dropped (`CursorSession.consume`), and the store files the
+// resumed run as a run of its own -- new run id, next turn number, no prompt. Measured on a
+// real local agent: the interrupted run's `resume` was `{"kind":"turn",...}` and the resumed
+// one's `{"kind":"resume",...}`. The field is documented as opaque, so anything that does not
+// parse to exactly that is read as an ordinary turn, which is what every run was before.
+function isContinuation(run: RunDocument): boolean {
+  if (typeof run.resume !== "string" || run.resume.length === 0) return false;
+  try {
+    const parsed = JSON.parse(run.resume) as { kind?: unknown } | null;
+    return parsed !== null && typeof parsed === "object" && parsed.kind === "resume";
+  } catch {
+    return false;
+  }
 }
 
 // Quoted from `@cursor/sdk/store/local-agent-store.d.ts`, field for field. The previous
@@ -856,7 +876,16 @@ export async function readTurnTrace(
     // about a trace that may well exist -- which is exactly what a stale turn id would produce.
     throw new AppError("THREAD_NOT_FOUND", `no run ${runId} belongs to cursor agent ${agentId}`);
   }
-  const events = await listRunEvents(store, runId);
+  // The turn's whole reasoning: runs that continued it after a dropped connection are folded
+  // into it in history (see `foldContinuations`), so its trace reads them too.
+  const ordered = [...runs].sort((left, right) => left.turnNumber - right.turnNumber);
+  const turnRuns = [own];
+  for (const run of ordered.slice(ordered.indexOf(own) + 1)) {
+    if (!isContinuation(run)) break;
+    turnRuns.push(run);
+  }
+  const events: StoredEvent[] = [];
+  for (const run of turnRuns) events.push(...await listRunEvents(store, run.runId));
   const entries: Array<{ atMs?: number; text: string }> = [];
   for (const event of events) {
     const payload = event.payload;
@@ -934,7 +963,9 @@ export async function readAgentHistory(
   // Compaction runs are kept OUT of the pairing. They have no prompt of their own and Cursor's
   // transcript holds no exchange for them, so leaving them in would let the positional pass hand
   // one of them the next prompt in the file and shift every later turn's prompt by one.
-  const requests = matchRequests(ordered.filter((run) => !read.get(run.runId)?.summarized),
+  // Continuations are kept out too: they have no prompt either, and are folded into the turn
+  // they continue below.
+  const requests = matchRequests(ordered.filter((run) => !read.get(run.runId)?.summarized && !isContinuation(run)),
     options.transcript ?? [], (runId) => read.get(runId)?.request.text ?? "",
     (runId) => (read.get(runId)?.later ?? []).map((message) => message.text));
   for (const run of ordered) {
@@ -1057,5 +1088,52 @@ export async function readAgentHistory(
       ...(completedAt === undefined ? {} : { completedAt }),
     });
   }
-  return turns;
+  return foldContinuations(ordered, turns);
+}
+
+// One turn per conversation turn, not per run: a run that continues the turn before it (see
+// `isContinuation`) is merged into that turn, under the FIRST run's id -- the id the live view
+// re-keys and the trace is asked for by. Its messages are numbered on from the turn's, the same
+// way the live view numbers one turn's messages across the drop; the turn ends the way its LAST
+// run ended, so a failure line from a run that was then resumed is dropped, and an earlier run's
+// messages are re-phased by how the whole turn ended.
+function foldContinuations(runs: readonly RunDocument[], built: readonly CursorHistoryTurn[]): CursorHistoryTurn[] {
+  type Item = CursorHistoryTurn["items"][number];
+  const folded: Array<{ turn: CursorHistoryTurn; answers: number; later: number; compaction: boolean }> = [];
+  runs.forEach((run, index) => {
+    const turn = built[index]!;
+    const compaction = turn.items.some((item) => item.type === "contextCompaction");
+    const head = folded.at(-1);
+    if (!isContinuation(run) || head === undefined || head.compaction) {
+      folded.push({
+        turn, compaction,
+        answers: turn.items.filter((item) => item.type === "agentMessage" && item.id !== failureItemId(turn.id)).length,
+        later: turn.items.filter((item) => item.type === "userMessage" && item.id !== `${turn.id}:request`).length,
+      });
+      return;
+    }
+    const id = head.turn.id;
+    const phase = carriesFinalAnswer(runTerminal(run.status) ?? "completed") ? "final_answer" : "response";
+    const items: Item[] = head.turn.items
+      .filter((item) => item.id !== failureItemId(id))
+      .map((item) => (item.type === "agentMessage" ? { ...item, phase } : item));
+    for (const item of turn.items) {
+      if (item.id === `${run.runId}:request`) continue;
+      if (item.id === failureItemId(run.runId)) {
+        items.push({ ...item, id: failureItemId(id) });
+      } else if (item.type === "userMessage") {
+        head.later += 1;
+        items.push({ ...item, id: `${id}:request:${head.later}` });
+      } else {
+        items.push({ ...item, id: `${id}:${head.answers}` });
+        head.answers += 1;
+      }
+    }
+    head.turn = {
+      id, status: turn.status, items,
+      ...(head.turn.startedAt === undefined ? {} : { startedAt: head.turn.startedAt }),
+      ...(turn.completedAt === undefined ? {} : { completedAt: turn.completedAt }),
+    };
+  });
+  return folded.map((entry) => entry.turn);
 }
