@@ -16,6 +16,9 @@ export type CursorSessionEvent =
   // The live task set after any change, so a consumer never maintains its own counters.
   | { type: "task/set"; sessionId: string; at: number; tasks: Array<{ taskId: string; description?: string; startedAt: number }> }
   | { type: "session/error"; sessionId: string; at: number; message: string }
+  // For the operator's log only (see `LocalCursorHost`): something the session did on its own,
+  // such as resuming a turn whose connection dropped. Not an error, and not forwarded as one.
+  | { type: "session/notice"; sessionId: string; at: number; message: string }
   | { type: "session/closed"; sessionId: string; at: number }
   // `runId` is Cursor's own id for the run that serves this turn. It is reported so the runtime
   // can tie the turn id QiYan allocated to the id the STORE files the same turn under --
@@ -107,11 +110,25 @@ export interface CursorSessionOptions {
   readonly startWaitMs?: number;
   // How long a steer still waits for Cursor's answer once its turn has ended; see `steer`.
   readonly steerGraceMs?: number;
+  // The waits before each resume of a turn whose connection dropped; see `consume`.
+  readonly resumeDelaysMs?: readonly number[];
 }
 
 const START_WAIT_MS = 30_000;
 const TURN_ENDED = Symbol("turn ended");
 const STEER_GRACE_MS = 5_000;
+// A turn whose connection dropped is resumed after these waits, one per attempt in a row; a
+// resumed run that streams anything resets the row. `MAX_RESUMES` bounds a turn whose
+// connection keeps dropping however much it gets done between drops.
+const RESUME_DELAYS_MS: readonly number[] = [2_000, 5_000, 15_000, 30_000, 60_000];
+const MAX_RESUMES = 20;
+// The failures a resume can fix: the stream to Cursor's backend broke. The SDK retries these
+// itself first and gives up after a few attempts that saved no step ("Agent turn stopped after
+// repeated resume attempts made no progress"), ending the run with the transport's message --
+// measured on omniml-a5, about 25 resets a day, `Stream closed with error code
+// NGHTTP2_INTERNAL_ERROR`. Anything else (a model error, a usage limit, a bad request) fails the
+// turn as before: resuming would only repeat it.
+const DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|repeated resume attempts|connection was interrupted/iu;
 
 // Every ambient Cursor settings layer the SDK knows: project, user, team, mdm, plugins. The SDK
 // fails closed when this is omitted, so a worker would run with none of the machine's Cursor
@@ -140,6 +157,16 @@ export class CursorSession {
   private readonly tasks = new Map<string, { taskId: string; description?: string; startedAt: number }>();
   private readonly listeners = new Set<(event: CursorSessionEvent) => void>();
   private settling: Promise<void> | undefined;
+  // Set by a stop or a close, so a turn whose connection dropped is not resumed after the owner
+  // asked it to end; `wakeResume` cuts short the wait before a resume.
+  private stopRequested = false;
+  private wakeResume: (() => void) | undefined;
+  // While a dropped turn waits to be resumed: settles once the resumed run is installed as
+  // `run`, or the turn is given up on. A steer waits for it rather than steering the dead run.
+  private resuming: Promise<void> | undefined;
+  // Settles when the CURRENT run's stream ends -- which, for a turn that is then resumed, is
+  // well before the turn does. What a steer's "the turn ended" grace counts from.
+  private runEnded: Promise<void> | undefined;
 
   constructor(private readonly sdk: CursorSdk, private readonly options: CursorSessionOptions) {}
 
@@ -204,6 +231,7 @@ export class CursorSession {
     if (!agent) throw new AppError("UNKNOWN_SESSION", `cursor session is not open: ${this.options.sessionId}`);
     if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
     this.accepted.add(uuid);
+    this.stopRequested = false;
     const images = options.images ?? [];
     const message: string | { text: string; images?: ReadonlyArray<Record<string, unknown>> } =
       images.length > 0 ? { text, images } : text;
@@ -246,6 +274,7 @@ export class CursorSession {
     // handing back the run. It waits for that rather than finding no turn. Steers that arrive
     // together wait on the same promise and resume in the order they came.
     if (!this.run && this.starting) await this.starting.done.catch(() => undefined);
+    if (this.resuming) await this.resuming;
     const run = this.run;
     if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
     // `Run.steer` is OPTIONAL on the SDK's own interface (`run.d.ts:71`), with `supports()` to
@@ -265,7 +294,9 @@ export class CursorSession {
     // not failed: the server may still have taken the text.
     const answer = run.steer(text);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const turnEnded = (this.settling ?? Promise.resolve()).catch(() => undefined).then(() => new Promise<typeof TURN_ENDED>((resolve) => {
+    // The run's own end, not the turn's: a steer into a run whose connection then dropped was
+    // never answered by that run, and the resumed one does not know about it.
+    const turnEnded = (this.runEnded ?? this.settling ?? Promise.resolve()).catch(() => undefined).then(() => new Promise<typeof TURN_ENDED>((resolve) => {
       timer = setTimeout(() => resolve(TURN_ENDED), this.options.steerGraceMs ?? STEER_GRACE_MS);
     }));
     const outcome = await Promise.race([answer, turnEnded]).finally(() => clearTimeout(timer));
@@ -301,6 +332,8 @@ export class CursorSession {
   }
 
   async interrupt(): Promise<void> {
+    this.stopRequested = true;
+    this.wakeResume?.();
     await this.startedOrGaveUp();
     const run = this.run;
     if (!run) return;
@@ -336,6 +369,7 @@ export class CursorSession {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.wakeResume?.();
     await this.startedOrGaveUp();
     // Cancel before waiting: an uncancelled run settles on its own schedule, and a close that
     // waited for it would be unbounded. The turn settles as interrupted either way, which is
@@ -349,30 +383,78 @@ export class CursorSession {
   // Drains the run's event stream and settles the turn exactly once, whatever the stream does.
   // A turn that ends without a terminal event is reported as failed rather than left in flight:
   // core is waiting on it, and "no answer" is not a state it can reconcile.
-  private async consume(run: CursorRun, uuid: string): Promise<void> {
+  //
+  // A run that failed because its connection to Cursor dropped is not the end of the turn: the
+  // agent resumes it from its last saved step (`resumeTurn`), as a new run under the same turn,
+  // and this keeps draining until a run ends for another reason. A stop or a close ends that.
+  private async consume(first: CursorRun, uuid: string): Promise<void> {
+    let run = first;
     let status: "completed" | "failed" | "interrupted" = "failed";
     let result: Record<string, unknown> | undefined;
     let failure: { reason?: string; expired?: boolean } | undefined;
+    let inARow = 0;
+    let total = 0;
     try {
-      for await (const event of run.stream()) {
-        this.project(event);
+      let thrown: string | undefined;
+      for (;;) {
+        let dropped: string | undefined;
+        let streamed = false;
+        let endRun!: () => void;
+        this.runEnded = new Promise<void>((resolve) => { endRun = resolve; });
+        try {
+          for await (const event of run.stream()) {
+            streamed = true;
+            this.project(event);
+          }
+          const outcome = await run.wait();
+          result = outcome as Record<string, unknown>;
+          status = terminalStatus(outcome.status);
+          failure = undefined;
+          if (status === "failed") {
+            const message = outcome.error?.message;
+            failure = {
+              ...(typeof message === "string" && message.length > 0 ? { reason: message } : {}),
+              ...(typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}),
+            };
+            if (typeof message === "string" && DROPPED_CONNECTION.test(message)) dropped = message;
+          }
+        } catch (error) {
+          status = this.closed ? "interrupted" : "failed";
+          result = undefined;
+          failure = undefined;
+          thrown = error instanceof Error ? error.message : String(error);
+          if (DROPPED_CONNECTION.test(thrown)) dropped = thrown;
+        }
+        endRun();
+        if (streamed && run !== first) inARow = 0;
+        let next: Awaited<ReturnType<CursorSession["resumeDropped"]>>;
+        if (dropped !== undefined) {
+          let resumed!: () => void;
+          this.resuming = new Promise<void>((resolve) => { resumed = resolve; });
+          try {
+            next = await this.resumeDropped(uuid, dropped, inARow, total);
+          } finally {
+            // Given up: no run is left to steer, so a waiting steer finds the turn idle.
+            if (!next) this.run = undefined;
+            this.resuming = undefined;
+            resumed();
+          }
+        }
+        if (!next) {
+          // Ended by the owner while waiting to resume: that is a stop, not a failure.
+          if (dropped !== undefined && (this.closed || this.stopRequested)) {
+            status = "interrupted";
+            failure = undefined;
+          } else if (thrown !== undefined) {
+            this.emit({ type: "session/error", sessionId: this.options.sessionId, at: this.now, message: thrown });
+          }
+          break;
+        }
+        thrown = undefined;
+        inARow = next.inARow;
+        total = next.total;
+        run = next.run;
       }
-      const outcome = await run.wait();
-      result = outcome as Record<string, unknown>;
-      status = terminalStatus(outcome.status);
-      if (status === "failed") {
-        const message = outcome.error?.message;
-        failure = {
-          ...(typeof message === "string" && message.length > 0 ? { reason: message } : {}),
-          ...(typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}),
-        };
-      }
-    } catch (error) {
-      status = this.closed ? "interrupted" : "failed";
-      this.emit({
-        type: "session/error", sessionId: this.options.sessionId, at: this.now,
-        message: error instanceof Error ? error.message : String(error),
-      });
     } finally {
       this.run = undefined;
       this.activeUuid = undefined;
@@ -389,6 +471,73 @@ export class CursorSession {
         ...(result === undefined ? {} : { result }),
         ...(failure === undefined ? {} : { failure }),
       });
+    }
+  }
+
+  // Resumes a turn whose connection dropped, after a wait that grows with each attempt in a row.
+  // Returns the run that continues it, already installed as the turn's run, or nothing when the
+  // turn should end as it is: the SDK cannot resume, the owner stopped it, or the attempts ran
+  // out. A resume that fails, or that Cursor does not answer within `startWaitMs`, counts as an
+  // attempt.
+  //
+  // A stop or a close cuts short both the wait and a `resumeTurn` call still in flight -- the
+  // same network that dropped the turn can leave that call unanswered, and a stop must not wait
+  // on it. A run that arrives after being given up on is cancelled.
+  private async resumeDropped(uuid: string, reason: string, inARow: number, total: number):
+    Promise<{ run: CursorRun; inARow: number; total: number } | undefined> {
+    const agent = this.agent;
+    const delays = this.options.resumeDelaysMs ?? RESUME_DELAYS_MS;
+    const stopped = new Promise<"stopped">((resolve) => { this.wakeResume = () => resolve("stopped"); });
+    const stopping = (): boolean => this.closed || this.stopRequested;
+    // A resume given up on for not answering, and the cancel of the run it may still start. The
+    // next one waits for it, bounded: Cursor refuses a resume as busy while a stopped run is
+    // still saving, so overlapping our own abandoned call would spend attempts on a refusal.
+    let abandoned: Promise<unknown> | undefined;
+    try {
+      while (agent?.resumeTurn && inARow < delays.length && total < MAX_RESUMES) {
+        if (stopping()) return undefined;
+        const delay = delays[inARow]!;
+        inARow += 1;
+        total += 1;
+        this.emit({
+          type: "session/notice", sessionId: this.options.sessionId, at: this.now,
+          message: `turn ${uuid}: connection to Cursor dropped (${reason}); resuming from the last saved step in ${delay / 1000}s (attempt ${inARow} of ${delays.length}, ${total} this turn)`,
+        });
+        // The live status line, so the owner sees why the worker went quiet.
+        this.emit({
+          type: "content/thinking", sessionId: this.options.sessionId, at: this.now,
+          text: `Connection to Cursor dropped; resuming in ${delay / 1000}s (attempt ${inARow} of ${delays.length})`,
+        });
+        if (await within(stopped, delay) === "stopped" || stopping()) return undefined;
+        if (abandoned) {
+          await within(Promise.race([abandoned, stopped]), this.options.startWaitMs ?? START_WAIT_MS);
+          abandoned = undefined;
+          if (stopping()) return undefined;
+        }
+        const call = agent.resumeTurn();
+        const answer = await within(Promise.race([
+          call.then((run) => ({ run }), (error: unknown) => ({ error })),
+          stopped,
+        ]), this.options.startWaitMs ?? START_WAIT_MS);
+        if (answer === undefined || answer === "stopped" || stopping()) {
+          abandoned = call.then((late) => late.cancel(), () => undefined).catch(() => undefined);
+          if (answer === "stopped" || stopping()) return undefined;
+          reason = "Cursor did not answer the resume";
+          continue;
+        }
+        if ("error" in answer) {
+          reason = answer.error instanceof Error ? answer.error.message : String(answer.error);
+          continue;
+        }
+        this.run = answer.run;
+        if (answer.run.id) {
+          this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, runId: answer.run.id });
+        }
+        return { run: answer.run, inARow, total };
+      }
+      return undefined;
+    } finally {
+      this.wakeResume = undefined;
     }
   }
 
@@ -508,4 +657,13 @@ function terminalStatus(value: unknown): CursorTerminal {
   // did not demonstrably succeed, and reporting it as success would be the "maybe" this project
   // forbids. The stored view reads a run that has already ended and defaults the other way.
   return runTerminal(typeof value === "string" ? value : "") ?? "failed";
+}
+
+// The promise's answer, or `undefined` once `ms` pass without one.
+async function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return await Promise.race([
+    promise,
+    new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), ms); }),
+  ]).finally(() => clearTimeout(timer));
 }

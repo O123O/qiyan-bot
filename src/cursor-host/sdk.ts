@@ -95,6 +95,10 @@ export interface CursorAgent {
   // happens AUTOMATICALLY, and both report through the same `summary` stream message — so
   // observing it and triggering it are two separate jobs, not one.
   summarize(): Promise<CursorRun>;
+  // Continues the interrupted turn from its last saved step, as a new run, without sending the
+  // prompt again (`agent.d.ts`: "never sends a prompt again"). Optional on the SDK's own
+  // interface; an SDK without it leaves a dropped turn failed, as before.
+  resumeTurn?(): Promise<CursorRun>;
 }
 
 // `settingSources` names the ambient Cursor settings layers the SDK loads from disk: project

@@ -1209,7 +1209,13 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // the start and the panel's merge-by-id folds the partial read into the live message.
     if (event.type === "turn/accepted" && event.runId) {
       const state = this.threads.get(threadId);
-      if (state?.running.includes(event.uuid)) rememberRun(state, event.runId, event.uuid);
+      if (state?.running.includes(event.uuid)) {
+        // A second run for a turn already running is the host resuming it after its connection
+        // to Cursor dropped. Its text starts a new message, as the stored view files the resumed
+        // run's answers apart from the cut-off one (see `foldContinuations`).
+        if ([...state.runTurnIds.values()].includes(event.uuid)) state.openItem.delete(event.uuid);
+        rememberRun(state, event.runId, event.uuid);
+      }
       return;
     }
     if (event.type === "turn/completed" && event.uuid) {

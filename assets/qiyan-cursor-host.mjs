@@ -317,6 +317,15 @@ function runInProgress(status) {
 }
 
 // src/cursor-host/history.ts
+function isContinuation(run) {
+  if (typeof run.resume !== "string" || run.resume.length === 0) return false;
+  try {
+    const parsed = JSON.parse(run.resume);
+    return parsed !== null && typeof parsed === "object" && parsed.kind === "resume";
+  } catch {
+    return false;
+  }
+}
 function turnStatus(status) {
   if (runInProgress(status)) return "inProgress";
   const terminal = runTerminal(status);
@@ -627,7 +636,14 @@ async function readTurnTrace(store, agentId, runId) {
   if (!own) {
     throw new AppError("THREAD_NOT_FOUND", `no run ${runId} belongs to cursor agent ${agentId}`);
   }
-  const events = await listRunEvents(store, runId);
+  const ordered = [...runs].sort((left, right) => left.turnNumber - right.turnNumber);
+  const turnRuns = [own];
+  for (const run of ordered.slice(ordered.indexOf(own) + 1)) {
+    if (!isContinuation(run)) break;
+    turnRuns.push(run);
+  }
+  const events = [];
+  for (const run of turnRuns) events.push(...await listRunEvents(store, run.runId));
   const entries = [];
   for (const event of events) {
     const payload = event.payload;
@@ -667,7 +683,7 @@ async function readAgentHistory(store, agentId, options = {}) {
     });
   }
   const requests = matchRequests(
-    ordered.filter((run) => !read.get(run.runId)?.summarized),
+    ordered.filter((run) => !read.get(run.runId)?.summarized && !isContinuation(run)),
     options.transcript ?? [],
     (runId) => read.get(runId)?.request.text ?? "",
     (runId) => (read.get(runId)?.later ?? []).map((message) => message.text)
@@ -765,7 +781,47 @@ async function readAgentHistory(store, agentId, options = {}) {
       ...completedAt === void 0 ? {} : { completedAt }
     });
   }
-  return turns;
+  return foldContinuations(ordered, turns);
+}
+function foldContinuations(runs, built) {
+  const folded = [];
+  runs.forEach((run, index) => {
+    const turn = built[index];
+    const compaction = turn.items.some((item) => item.type === "contextCompaction");
+    const head = folded.at(-1);
+    if (!isContinuation(run) || head === void 0 || head.compaction) {
+      folded.push({
+        turn,
+        compaction,
+        answers: turn.items.filter((item) => item.type === "agentMessage" && item.id !== failureItemId(turn.id)).length,
+        later: turn.items.filter((item) => item.type === "userMessage" && item.id !== `${turn.id}:request`).length
+      });
+      return;
+    }
+    const id = head.turn.id;
+    const phase = carriesFinalAnswer(runTerminal(run.status) ?? "completed") ? "final_answer" : "response";
+    const items = head.turn.items.filter((item) => item.id !== failureItemId(id)).map((item) => item.type === "agentMessage" ? { ...item, phase } : item);
+    for (const item of turn.items) {
+      if (item.id === `${run.runId}:request`) continue;
+      if (item.id === failureItemId(run.runId)) {
+        items.push({ ...item, id: failureItemId(id) });
+      } else if (item.type === "userMessage") {
+        head.later += 1;
+        items.push({ ...item, id: `${id}:request:${head.later}` });
+      } else {
+        items.push({ ...item, id: `${id}:${head.answers}` });
+        head.answers += 1;
+      }
+    }
+    head.turn = {
+      id,
+      status: turn.status,
+      items,
+      ...head.turn.startedAt === void 0 ? {} : { startedAt: head.turn.startedAt },
+      ...turn.completedAt === void 0 ? {} : { completedAt: turn.completedAt }
+    };
+  });
+  return folded.map((entry) => entry.turn);
 }
 
 // src/cursor-host/host.ts
@@ -775,6 +831,9 @@ import { readFile } from "node:fs/promises";
 var START_WAIT_MS = 3e4;
 var TURN_ENDED = /* @__PURE__ */ Symbol("turn ended");
 var STEER_GRACE_MS = 5e3;
+var RESUME_DELAYS_MS = [2e3, 5e3, 15e3, 3e4, 6e4];
+var MAX_RESUMES = 20;
+var DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|repeated resume attempts|connection was interrupted/iu;
 var CURSOR_SETTING_SOURCES = ["all"];
 var CursorSession = class {
   constructor(sdk, options) {
@@ -801,6 +860,16 @@ var CursorSession = class {
   tasks = /* @__PURE__ */ new Map();
   listeners = /* @__PURE__ */ new Set();
   settling;
+  // Set by a stop or a close, so a turn whose connection dropped is not resumed after the owner
+  // asked it to end; `wakeResume` cuts short the wait before a resume.
+  stopRequested = false;
+  wakeResume;
+  // While a dropped turn waits to be resumed: settles once the resumed run is installed as
+  // `run`, or the turn is given up on. A steer waits for it rather than steering the dead run.
+  resuming;
+  // Settles when the CURRENT run's stream ends -- which, for a turn that is then resumed, is
+  // well before the turn does. What a steer's "the turn ended" grace counts from.
+  runEnded;
   get now() {
     return (this.options.now ?? Date.now)();
   }
@@ -851,6 +920,7 @@ var CursorSession = class {
     if (!agent) throw new AppError("UNKNOWN_SESSION", `cursor session is not open: ${this.options.sessionId}`);
     if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
     this.accepted.add(uuid);
+    this.stopRequested = false;
     const images = options.images ?? [];
     const message = images.length > 0 ? { text: text2, images } : text2;
     const started = (async () => {
@@ -893,6 +963,7 @@ var CursorSession = class {
   // owner's text to the turn that will actually contain it instead of to the one in flight.
   async steer(text2) {
     if (!this.run && this.starting) await this.starting.done.catch(() => void 0);
+    if (this.resuming) await this.resuming;
     const run = this.run;
     if (!run) throw new AppError("SESSION_IDLE", `cursor session has no turn to steer: ${this.options.sessionId}`);
     if (typeof run.steer !== "function") {
@@ -903,7 +974,7 @@ var CursorSession = class {
     }
     const answer = run.steer(text2);
     let timer;
-    const turnEnded = (this.settling ?? Promise.resolve()).catch(() => void 0).then(() => new Promise((resolve) => {
+    const turnEnded = (this.runEnded ?? this.settling ?? Promise.resolve()).catch(() => void 0).then(() => new Promise((resolve) => {
       timer = setTimeout(() => resolve(TURN_ENDED), this.options.steerGraceMs ?? STEER_GRACE_MS);
     }));
     const outcome = await Promise.race([answer, turnEnded]).finally(() => clearTimeout(timer));
@@ -942,6 +1013,8 @@ var CursorSession = class {
     ]).finally(() => clearTimeout(timer));
   }
   async interrupt() {
+    this.stopRequested = true;
+    this.wakeResume?.();
     await this.startedOrGaveUp();
     const run = this.run;
     if (!run) return;
@@ -972,6 +1045,7 @@ var CursorSession = class {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    this.wakeResume?.();
     await this.startedOrGaveUp();
     if (this.run) await this.run.cancel().catch(() => void 0);
     await this.settling?.catch(() => void 0);
@@ -981,32 +1055,80 @@ var CursorSession = class {
   // Drains the run's event stream and settles the turn exactly once, whatever the stream does.
   // A turn that ends without a terminal event is reported as failed rather than left in flight:
   // core is waiting on it, and "no answer" is not a state it can reconcile.
-  async consume(run, uuid) {
+  //
+  // A run that failed because its connection to Cursor dropped is not the end of the turn: the
+  // agent resumes it from its last saved step (`resumeTurn`), as a new run under the same turn,
+  // and this keeps draining until a run ends for another reason. A stop or a close ends that.
+  async consume(first, uuid) {
+    let run = first;
     let status = "failed";
     let result;
     let failure;
+    let inARow = 0;
+    let total = 0;
     try {
-      for await (const event of run.stream()) {
-        this.project(event);
+      let thrown;
+      for (; ; ) {
+        let dropped;
+        let streamed = false;
+        let endRun;
+        this.runEnded = new Promise((resolve) => {
+          endRun = resolve;
+        });
+        try {
+          for await (const event of run.stream()) {
+            streamed = true;
+            this.project(event);
+          }
+          const outcome = await run.wait();
+          result = outcome;
+          status = terminalStatus(outcome.status);
+          failure = void 0;
+          if (status === "failed") {
+            const message = outcome.error?.message;
+            failure = {
+              ...typeof message === "string" && message.length > 0 ? { reason: message } : {},
+              ...typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}
+            };
+            if (typeof message === "string" && DROPPED_CONNECTION.test(message)) dropped = message;
+          }
+        } catch (error) {
+          status = this.closed ? "interrupted" : "failed";
+          result = void 0;
+          failure = void 0;
+          thrown = error instanceof Error ? error.message : String(error);
+          if (DROPPED_CONNECTION.test(thrown)) dropped = thrown;
+        }
+        endRun();
+        if (streamed && run !== first) inARow = 0;
+        let next;
+        if (dropped !== void 0) {
+          let resumed;
+          this.resuming = new Promise((resolve) => {
+            resumed = resolve;
+          });
+          try {
+            next = await this.resumeDropped(uuid, dropped, inARow, total);
+          } finally {
+            if (!next) this.run = void 0;
+            this.resuming = void 0;
+            resumed();
+          }
+        }
+        if (!next) {
+          if (dropped !== void 0 && (this.closed || this.stopRequested)) {
+            status = "interrupted";
+            failure = void 0;
+          } else if (thrown !== void 0) {
+            this.emit({ type: "session/error", sessionId: this.options.sessionId, at: this.now, message: thrown });
+          }
+          break;
+        }
+        thrown = void 0;
+        inARow = next.inARow;
+        total = next.total;
+        run = next.run;
       }
-      const outcome = await run.wait();
-      result = outcome;
-      status = terminalStatus(outcome.status);
-      if (status === "failed") {
-        const message = outcome.error?.message;
-        failure = {
-          ...typeof message === "string" && message.length > 0 ? { reason: message } : {},
-          ...typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}
-        };
-      }
-    } catch (error) {
-      status = this.closed ? "interrupted" : "failed";
-      this.emit({
-        type: "session/error",
-        sessionId: this.options.sessionId,
-        at: this.now,
-        message: error instanceof Error ? error.message : String(error)
-      });
     } finally {
       this.run = void 0;
       this.activeUuid = void 0;
@@ -1024,6 +1146,73 @@ var CursorSession = class {
         ...result === void 0 ? {} : { result },
         ...failure === void 0 ? {} : { failure }
       });
+    }
+  }
+  // Resumes a turn whose connection dropped, after a wait that grows with each attempt in a row.
+  // Returns the run that continues it, already installed as the turn's run, or nothing when the
+  // turn should end as it is: the SDK cannot resume, the owner stopped it, or the attempts ran
+  // out. A resume that fails, or that Cursor does not answer within `startWaitMs`, counts as an
+  // attempt.
+  //
+  // A stop or a close cuts short both the wait and a `resumeTurn` call still in flight -- the
+  // same network that dropped the turn can leave that call unanswered, and a stop must not wait
+  // on it. A run that arrives after being given up on is cancelled.
+  async resumeDropped(uuid, reason, inARow, total) {
+    const agent = this.agent;
+    const delays = this.options.resumeDelaysMs ?? RESUME_DELAYS_MS;
+    const stopped = new Promise((resolve) => {
+      this.wakeResume = () => resolve("stopped");
+    });
+    const stopping = () => this.closed || this.stopRequested;
+    let abandoned;
+    try {
+      while (agent?.resumeTurn && inARow < delays.length && total < MAX_RESUMES) {
+        if (stopping()) return void 0;
+        const delay = delays[inARow];
+        inARow += 1;
+        total += 1;
+        this.emit({
+          type: "session/notice",
+          sessionId: this.options.sessionId,
+          at: this.now,
+          message: `turn ${uuid}: connection to Cursor dropped (${reason}); resuming from the last saved step in ${delay / 1e3}s (attempt ${inARow} of ${delays.length}, ${total} this turn)`
+        });
+        this.emit({
+          type: "content/thinking",
+          sessionId: this.options.sessionId,
+          at: this.now,
+          text: `Connection to Cursor dropped; resuming in ${delay / 1e3}s (attempt ${inARow} of ${delays.length})`
+        });
+        if (await within(stopped, delay) === "stopped" || stopping()) return void 0;
+        if (abandoned) {
+          await within(Promise.race([abandoned, stopped]), this.options.startWaitMs ?? START_WAIT_MS);
+          abandoned = void 0;
+          if (stopping()) return void 0;
+        }
+        const call = agent.resumeTurn();
+        const answer = await within(Promise.race([
+          call.then((run) => ({ run }), (error) => ({ error })),
+          stopped
+        ]), this.options.startWaitMs ?? START_WAIT_MS);
+        if (answer === void 0 || answer === "stopped" || stopping()) {
+          abandoned = call.then((late) => late.cancel(), () => void 0).catch(() => void 0);
+          if (answer === "stopped" || stopping()) return void 0;
+          reason = "Cursor did not answer the resume";
+          continue;
+        }
+        if ("error" in answer) {
+          reason = answer.error instanceof Error ? answer.error.message : String(answer.error);
+          continue;
+        }
+        this.run = answer.run;
+        if (answer.run.id) {
+          this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, runId: answer.run.id });
+        }
+        return { run: answer.run, inARow, total };
+      }
+      return void 0;
+    } finally {
+      this.wakeResume = void 0;
     }
   }
   project(event) {
@@ -1114,6 +1303,15 @@ var CursorSession = class {
 function terminalStatus(value) {
   return runTerminal(typeof value === "string" ? value : "") ?? "failed";
 }
+async function within(promise, ms) {
+  let timer;
+  return await Promise.race([
+    promise,
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(void 0), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
 
 // src/cursor-host/host.ts
 function isUnclaimedReservation(run, before) {
@@ -1173,13 +1371,15 @@ var LocalCursorHost = class _LocalCursorHost {
       ...request.agentId === void 0 ? {} : { agentId: request.agentId },
       ...this.options.now ? { now: this.options.now } : {},
       ...this.options.startWaitMs === void 0 ? {} : { startWaitMs: this.options.startWaitMs },
-      ...this.options.steerGraceMs === void 0 ? {} : { steerGraceMs: this.options.steerGraceMs }
+      ...this.options.steerGraceMs === void 0 ? {} : { steerGraceMs: this.options.steerGraceMs },
+      ...this.options.resumeDelaysMs === void 0 ? {} : { resumeDelaysMs: this.options.resumeDelaysMs }
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
       if (event.type === "session/error") {
         this.options.report?.(`session ${request.sessionId}: run ended in an exception: ${event.message}`);
       }
+      if (event.type === "session/notice") this.options.report?.(`session ${request.sessionId}: ${event.message}`);
       for (const listener of this.listeners) listener(event);
     }));
     if (request.agentId !== void 0) await this.releaseCreateReservation(request.agentId, request.cwd);

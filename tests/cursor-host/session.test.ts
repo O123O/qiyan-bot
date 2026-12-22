@@ -7,7 +7,6 @@ import type { LocalAgentStoreLike } from "../../src/cursor-host/history.ts";
 import type { CursorSessionEvent } from "../../src/cursor-host/session.ts";
 
 class FakeRun implements CursorRun {
-  readonly id = "run-1";
   readonly steers: string[] = [];
   cancelled = false;
   private events: CursorStreamEvent[] = [];
@@ -19,7 +18,7 @@ class FakeRun implements CursorRun {
   // "finished" is the SDK's own success spelling (`RunResultStatus` at run.d.ts:6-7). The
   // default was "completed", a word the SDK never sends, so every stand-in turn succeeded while
   // every real one settled as FAILED.
-  constructor(private readonly outcome: CursorRunResult = { status: "finished" }) {
+  constructor(private readonly outcome: CursorRunResult = { status: "finished" }, readonly id = "run-1") {
     this.waiting = new Promise<CursorRunResult>((resolve) => { this.finish = resolve; });
   }
 
@@ -419,6 +418,277 @@ test("a failed run result carries its reason with the terminal; a lost stream cl
   // The lost stream's text is not claimed as the turn's failure, but it is not lost either: it
   // goes to the host's diagnostics, which the parent keeps in its private log.
   assert.deepEqual(said, ["session s1: run ended in an exception: socket hang up"]);
+});
+
+// A dropped connection to Cursor's backend ends the run with the transport's message once the
+// SDK's own retries give up. The agent can continue that turn from its last saved step, so the
+// host does, under the same turn, instead of failing work that was merely cut off.
+const DROPPED = "[internal] Stream closed with error code NGHTTP2_INTERNAL_ERROR";
+
+class ResumableAgent extends FakeAgent {
+  readonly resumes: FakeRun[] = [];
+  calls = 0;
+  // What the next `resumeTurn` call does instead of answering at once, when set.
+  next: ((answer: () => FakeRun) => Promise<CursorRun>) | undefined;
+  async resumeTurn(): Promise<CursorRun> {
+    this.calls += 1;
+    const answer = (): FakeRun => {
+      const run = new FakeRun({ status: "finished" }, `run-resumed-${this.resumes.length + 1}`);
+      this.resumes.push(run);
+      return run;
+    };
+    const next = this.next;
+    this.next = undefined;
+    return next ? await next(answer) : answer();
+  }
+}
+
+function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitMs?: number): {
+  host: LocalCursorHost; agent: () => ResumableAgent; events: CursorSessionEvent[]; said: string[];
+} {
+  const agents: ResumableAgent[] = [];
+  const fake: CursorSdk = {
+    Agent: {
+      async create() { const agent = new ResumableAgent("agent-1"); agents.push(agent); return agent; },
+      async resume(agentId) { const agent = new ResumableAgent(agentId); agents.push(agent); return agent; },
+    },
+  };
+  const said: string[] = [];
+  const events: CursorSessionEvent[] = [];
+  const created = new LocalCursorHost(fake, {
+    apiKey: "key-1", report: (line) => said.push(line), resumeDelaysMs,
+    ...(startWaitMs === undefined ? {} : { startWaitMs }),
+  });
+  created.subscribe((event) => events.push(event));
+  return { host: created, agent: () => agents[0]!, events, said };
+}
+
+const tick = (ms = 5): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const completions = (events: CursorSessionEvent[]): unknown[] =>
+  events.flatMap((event) => event.type === "turn/completed" ? [[event.uuid, event.status, event.runId, event.failure]] : []);
+
+test("a turn whose connection dropped is resumed from its last saved step and completes as one turn", async () => {
+  const { host: cursor, agent, events, said } = resumableHost();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+  assert.equal(agent().resumes.length, 1);
+  assert.deepEqual(agent().sent, ["hello"], "the prompt is not sent again");
+  assert.deepEqual(completions(events), [], "the turn is still running while it resumes");
+
+  const resumed = agent().resumes[0]!;
+  resumed.push({ type: "assistant", message: { content: [{ type: "text", text: "done" }] } } as CursorStreamEvent);
+  resumed.settle();
+  await tick();
+
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
+  // The resumed run is announced under the same turn, so its history is filed with it.
+  assert.equal(events.some((event) => event.type === "turn/accepted" && event.uuid === "turn-1" && event.runId === "run-resumed-1"), true);
+  assert.equal(events.some((event) => event.type === "session/error"), false, "a resume is not an error");
+  assert.equal(said.length, 1);
+  assert.match(said[0]!, /connection to Cursor dropped .*NGHTTP2_INTERNAL_ERROR.*attempt 1 of 3/u);
+});
+
+test("a run that throws on a dropped connection is resumed too", async () => {
+  const { host: cursor, agent, events } = resumableHost();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  first.wait = async () => { throw new Error("socket hang up"); };
+  first.settle();
+  await tick();
+
+  agent().resumes[0]!.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
+});
+
+test("a failure that is not a dropped connection fails the turn without resuming", async () => {
+  const { host: cursor, agent, events } = resumableHost();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+
+  agent().runs[0]!.settle({ status: "error", error: { message: "You have reached your usage limit" } });
+  await tick();
+
+  assert.equal(agent().resumes.length, 0);
+  assert.deepEqual(completions(events), [["turn-1", "failed", "run-1", { reason: "You have reached your usage limit" }]]);
+});
+
+test("a stop while waiting to resume ends the turn as interrupted, and nothing is resumed", async () => {
+  const { host: cursor, agent, events } = resumableHost([60_000]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+
+  await cursor.interrupt("s1");
+
+  assert.equal(agent().resumes.length, 0);
+  assert.deepEqual(completions(events), [["turn-1", "interrupted", "run-1", undefined]]);
+});
+
+test("resuming gives up when the attempts in a row run out, and the turn fails with the drop", async () => {
+  const { host: cursor, agent, events } = resumableHost([0, 0]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+  // Each resumed run drops again before streaming anything, so none of them resets the count.
+  agent().resumes[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+  agent().resumes[1]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+
+  assert.equal(agent().resumes.length, 2);
+  assert.deepEqual(completions(events), [["turn-1", "failed", "run-resumed-2", { reason: DROPPED }]]);
+});
+
+test("a resumed run that makes progress starts the count again", async () => {
+  const { host: cursor, agent, events } = resumableHost([0]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+  const resumed = agent().resumes[0]!;
+  resumed.push({ type: "thinking", text: "working" } as CursorStreamEvent);
+  resumed.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+  agent().resumes[1]!.settle();
+  await tick();
+
+  assert.equal(agent().resumes.length, 2, "one attempt allowed in a row, and progress reset it");
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-2", undefined]]);
+});
+
+test("a steer sent while a dropped turn waits to resume goes to the resumed run", async () => {
+  const { host: cursor, agent, events } = resumableHost([30]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+
+  const steered = cursor.steer("s1", "also this");
+  await tick(60);
+  assert.deepEqual(await steered, { outcome: "delivered" });
+  assert.deepEqual(agent().runs[0]!.steers, [], "the dropped run is not steered");
+  assert.deepEqual(agent().resumes[0]!.steers, ["also this"]);
+  agent().resumes[0]!.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
+});
+
+test("a steer waiting on a run whose connection drops ends uncertain when that run ends, not the turn", async () => {
+  const { host: cursor, agent } = resumableHost([0]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  // Cursor never answers this steer: the connection it would answer on is gone.
+  first.steer = () => new Promise<SteerAckOutcome>(() => undefined);
+  const steered = cursor.steer("s1", "lost").catch((error: AppError) => error.code);
+  first.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+  assert.equal(agent().resumes.length, 1, "the turn is resumed and keeps running");
+  // The steer's grace is the host's default 5s; it must not wait for the resumed run to end.
+  assert.equal(await Promise.race([steered, tick(5_500).then(() => "still waiting")]), "OPERATION_UNCERTAIN");
+  agent().resumes[0]!.settle();
+});
+
+test("a stop while Cursor has not answered the resume ends the turn at once, and the late run is cancelled", async () => {
+  const { host: cursor, agent, events } = resumableHost([0]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  let release!: () => void;
+  agent().next = (answer) => new Promise<CursorRun>((resolve) => { release = () => resolve(answer()); });
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+  assert.equal(agent().calls, 1);
+
+  await cursor.interrupt("s1");
+  assert.deepEqual(completions(events), [["turn-1", "interrupted", "run-1", undefined]]);
+
+  release();
+  await tick();
+  assert.equal(agent().resumes[0]!.cancelled, true);
+});
+
+test("a resume Cursor does not answer in time counts as an attempt, and the next one is tried", async () => {
+  const { host: cursor, agent, events } = resumableHost([0, 0], 20);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  agent().next = () => new Promise<CursorRun>(() => undefined);
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick(60);
+
+  assert.equal(agent().calls, 2);
+  agent().resumes[0]!.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
+});
+
+test("after a resume that did not answer in time, the next one waits for it to settle first", async () => {
+  const { host: cursor, agent, events } = resumableHost([0, 0], 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  let release!: () => void;
+  agent().next = (answer) => new Promise<CursorRun>((resolve) => { release = () => resolve(answer()); });
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick(45);
+  assert.equal(agent().calls, 1, "the second attempt waits while the first is still out");
+
+  release();
+  await tick();
+  assert.equal(agent().resumes[0]!.cancelled, true, "the late run is cancelled");
+  assert.equal(agent().calls, 2);
+  agent().resumes[1]!.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-2", undefined]]);
+});
+
+test("a resume refused as busy is tried again", async () => {
+  const { host: cursor, agent, events } = resumableHost([0, 0]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  agent().next = async () => { throw Object.assign(new Error("agent_busy"), { isRetryable: true }); };
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick(20);
+
+  assert.equal(agent().calls, 2);
+  agent().resumes[0]!.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
+});
+
+test("closing a session while a dropped turn waits to resume settles it as interrupted", async () => {
+  const { host: cursor, agent, events } = resumableHost([60_000]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+
+  await cursor.close("s1");
+  assert.equal(agent().calls, 0);
+  assert.deepEqual(completions(events), [["turn-1", "interrupted", "run-1", undefined]]);
+});
+
+test("a turn that keeps dropping is resumed at most twenty times, however much it gets done", async () => {
+  const { host: cursor, agent, events } = resumableHost([0]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick();
+  for (let i = 0; i < 25 && agent().resumes.length > i; i += 1) {
+    const run = agent().resumes[i]!;
+    run.push({ type: "thinking", text: `progress ${i}` } as CursorStreamEvent);
+    run.settle({ status: "error", error: { message: DROPPED } });
+    await tick();
+  }
+  assert.equal(agent().resumes.length, 20);
+  assert.deepEqual(completions(events), [["turn-1", "failed", "run-resumed-20", { reason: DROPPED }]]);
 });
 
 test("closing a session cancels its run and settles the turn as interrupted", async () => {
