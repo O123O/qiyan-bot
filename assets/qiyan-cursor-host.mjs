@@ -1598,9 +1598,11 @@ async function loadCursorSdk(importer) {
   }
   return sdk;
 }
-function enableCursorDiagnostics(sdk) {
+function enableCursorDiagnostics(sdk, env = process.env) {
   if (typeof sdk.configureCursorSdk !== "function") return false;
-  sdk.configureCursorSdk({ local: { diagnosticLogs: true } });
+  sdk.configureCursorSdk({
+    local: { diagnosticLogs: true, ...env.QIYAN_CURSOR_HTTP2 === "1" ? {} : { useHttp1ForAgent: true } }
+  });
   return true;
 }
 async function readCursorApiKey(path = CURSOR_SDK_AUTH_PATH, env = process.env) {

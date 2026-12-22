@@ -38,9 +38,17 @@ export async function loadCursorSdk(importer: () => Promise<unknown>): Promise<C
 // stream failures recorded only "Agent turn stopped after repeated resume attempts made no
 // progress", with the failure kind and request ids of the attempts dropped. An SDK without the
 // switch is still served: the diagnostics are for the operator, not something a turn depends on.
-export function enableCursorDiagnostics(sdk: CursorSdk): boolean {
+//
+// The same call moves agent streams from HTTP/2 to HTTP/1.1 with SSE. Over HTTP/2, long turns
+// had their stream reset by the network ("Stream closed with error code NGHTTP2_INTERNAL_ERROR")
+// about every hour of streaming; the SDK resumes most of them, but a few a week ran out of resume
+// attempts and failed the turn. `QIYAN_CURSOR_HTTP2=1` keeps the SDK's own default. An SDK
+// without the option ignores it.
+export function enableCursorDiagnostics(sdk: CursorSdk, env: NodeJS.ProcessEnv = process.env): boolean {
   if (typeof sdk.configureCursorSdk !== "function") return false;
-  sdk.configureCursorSdk({ local: { diagnosticLogs: true } });
+  sdk.configureCursorSdk({
+    local: { diagnosticLogs: true, ...(env.QIYAN_CURSOR_HTTP2 === "1" ? {} : { useHttp1ForAgent: true }) },
+  });
   return true;
 }
 

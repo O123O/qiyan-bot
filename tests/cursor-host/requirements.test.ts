@@ -57,11 +57,13 @@ test("an SDK that is absent or unrecognisable is reported as unsupported, not as
   await assert.rejects(() => loadCursorSdk(async () => ({ nothing: true })), /exposes no Agent.create/u);
 });
 
-test("the SDK's diagnostic logs are switched on, and an SDK without the switch is still usable", async () => {
+test("the SDK's diagnostic logs and HTTP/1.1 agent streams are switched on, and an SDK without the switch is still usable", async () => {
   const calls: unknown[] = [];
   const sdk = await loadCursorSdk(async () => ({ Agent: { create() {} }, configureCursorSdk: (options: unknown) => { calls.push(options); } }));
   assert.equal(enableCursorDiagnostics(sdk), true);
-  assert.deepEqual(calls, [{ local: { diagnosticLogs: true } }]);
+  assert.deepEqual(calls, [{ local: { diagnosticLogs: true, useHttp1ForAgent: true } }]);
+  assert.equal(enableCursorDiagnostics(sdk, { QIYAN_CURSOR_HTTP2: "1" }), true);
+  assert.deepEqual(calls[1], { local: { diagnosticLogs: true } });
   const older = await loadCursorSdk(async () => ({ Agent: { create() {} } }));
   assert.equal(enableCursorDiagnostics(older), false);
 });

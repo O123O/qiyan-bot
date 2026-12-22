@@ -73,6 +73,12 @@ test("diagnostic logs are switched on through `configureCursorSdk({ local: { dia
     "without it, a turn the SDK abandons records no reason (see enableCursorDiagnostics)");
 });
 
+test("agent streams can be moved to HTTP/1.1 through `configureCursorSdk({ local: { useHttp1ForAgent } })`", { skip }, async () => {
+  const config = await declaration("sdk-config.d.ts");
+  assert.match(config, /local\?:\s*\{[\s\S]*useHttp1ForAgent\?:\s*boolean/u,
+    "without it, agent streams stay on HTTP/2, whose resets fail long turns (see enableCursorDiagnostics)");
+});
+
 test("a failed run carries its error as `error: { message, code? }`", { skip }, async () => {
   const text = await declaration("run.d.ts");
   assert.match(text, /interface RunError\s*\{\s*message:\s*string;\s*code\?:\s*string;/su);
