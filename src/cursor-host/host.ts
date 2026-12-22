@@ -143,6 +143,7 @@ export interface CursorHostOptions {
   readonly report?: (line: string) => void;
   readonly startWaitMs?: number;
   readonly steerGraceMs?: number;
+  readonly resumeDelaysMs?: readonly number[];
 }
 
 // The host for Cursor sessions, mirroring LocalClaudeHost. It is the thing a plugin process
@@ -201,6 +202,7 @@ export class LocalCursorHost {
       ...(this.options.now ? { now: this.options.now } : {}),
       ...(this.options.startWaitMs === undefined ? {} : { startWaitMs: this.options.startWaitMs }),
       ...(this.options.steerGraceMs === undefined ? {} : { steerGraceMs: this.options.steerGraceMs }),
+      ...(this.options.resumeDelaysMs === undefined ? {} : { resumeDelaysMs: this.options.resumeDelaysMs }),
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
@@ -210,6 +212,7 @@ export class LocalCursorHost {
       if (event.type === "session/error") {
         this.options.report?.(`session ${request.sessionId}: run ended in an exception: ${event.message}`);
       }
+      if (event.type === "session/notice") this.options.report?.(`session ${request.sessionId}: ${event.message}`);
       for (const listener of this.listeners) listener(event);
     }));
     // Only on a RESUME. A create makes its own reservation and holds the handle to it.

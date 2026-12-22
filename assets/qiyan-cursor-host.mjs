@@ -775,6 +775,9 @@ import { readFile } from "node:fs/promises";
 var START_WAIT_MS = 3e4;
 var TURN_ENDED = /* @__PURE__ */ Symbol("turn ended");
 var STEER_GRACE_MS = 5e3;
+var RESUME_DELAYS_MS = [2e3, 5e3, 15e3, 3e4, 6e4];
+var MAX_RESUMES = 20;
+var DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|repeated resume attempts|connection was interrupted/iu;
 var CURSOR_SETTING_SOURCES = ["all"];
 var CursorSession = class {
   constructor(sdk, options) {
@@ -801,6 +804,10 @@ var CursorSession = class {
   tasks = /* @__PURE__ */ new Map();
   listeners = /* @__PURE__ */ new Set();
   settling;
+  // Set by a stop or a close, so a turn whose connection dropped is not resumed after the owner
+  // asked it to end; `wakeResume` cuts short the wait before a resume.
+  stopRequested = false;
+  wakeResume;
   get now() {
     return (this.options.now ?? Date.now)();
   }
@@ -851,6 +858,7 @@ var CursorSession = class {
     if (!agent) throw new AppError("UNKNOWN_SESSION", `cursor session is not open: ${this.options.sessionId}`);
     if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
     this.accepted.add(uuid);
+    this.stopRequested = false;
     const images = options.images ?? [];
     const message = images.length > 0 ? { text: text2, images } : text2;
     const started = (async () => {
@@ -942,6 +950,8 @@ var CursorSession = class {
     ]).finally(() => clearTimeout(timer));
   }
   async interrupt() {
+    this.stopRequested = true;
+    this.wakeResume?.();
     await this.startedOrGaveUp();
     const run = this.run;
     if (!run) return;
@@ -972,6 +982,7 @@ var CursorSession = class {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    this.wakeResume?.();
     await this.startedOrGaveUp();
     if (this.run) await this.run.cancel().catch(() => void 0);
     await this.settling?.catch(() => void 0);
@@ -981,32 +992,62 @@ var CursorSession = class {
   // Drains the run's event stream and settles the turn exactly once, whatever the stream does.
   // A turn that ends without a terminal event is reported as failed rather than left in flight:
   // core is waiting on it, and "no answer" is not a state it can reconcile.
-  async consume(run, uuid) {
+  //
+  // A run that failed because its connection to Cursor dropped is not the end of the turn: the
+  // agent resumes it from its last saved step (`resumeTurn`), as a new run under the same turn,
+  // and this keeps draining until a run ends for another reason. A stop or a close ends that.
+  async consume(first, uuid) {
+    let run = first;
     let status = "failed";
     let result;
     let failure;
+    let inARow = 0;
+    let total = 0;
     try {
-      for await (const event of run.stream()) {
-        this.project(event);
+      let thrown;
+      for (; ; ) {
+        let dropped;
+        let streamed = false;
+        try {
+          for await (const event of run.stream()) {
+            streamed = true;
+            this.project(event);
+          }
+          const outcome = await run.wait();
+          result = outcome;
+          status = terminalStatus(outcome.status);
+          failure = void 0;
+          if (status === "failed") {
+            const message = outcome.error?.message;
+            failure = {
+              ...typeof message === "string" && message.length > 0 ? { reason: message } : {},
+              ...typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}
+            };
+            if (typeof message === "string" && DROPPED_CONNECTION.test(message)) dropped = message;
+          }
+        } catch (error) {
+          status = this.closed ? "interrupted" : "failed";
+          result = void 0;
+          failure = void 0;
+          thrown = error instanceof Error ? error.message : String(error);
+          if (DROPPED_CONNECTION.test(thrown)) dropped = thrown;
+        }
+        if (streamed && run !== first) inARow = 0;
+        const next = dropped === void 0 ? void 0 : await this.resumeDropped(uuid, dropped, inARow, total);
+        if (!next) {
+          if (dropped !== void 0 && (this.closed || this.stopRequested)) {
+            status = "interrupted";
+            failure = void 0;
+          } else if (thrown !== void 0) {
+            this.emit({ type: "session/error", sessionId: this.options.sessionId, at: this.now, message: thrown });
+          }
+          break;
+        }
+        thrown = void 0;
+        inARow = next.inARow;
+        total = next.total;
+        run = next.run;
       }
-      const outcome = await run.wait();
-      result = outcome;
-      status = terminalStatus(outcome.status);
-      if (status === "failed") {
-        const message = outcome.error?.message;
-        failure = {
-          ...typeof message === "string" && message.length > 0 ? { reason: message } : {},
-          ...typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}
-        };
-      }
-    } catch (error) {
-      status = this.closed ? "interrupted" : "failed";
-      this.emit({
-        type: "session/error",
-        sessionId: this.options.sessionId,
-        at: this.now,
-        message: error instanceof Error ? error.message : String(error)
-      });
     } finally {
       this.run = void 0;
       this.activeUuid = void 0;
@@ -1025,6 +1066,56 @@ var CursorSession = class {
         ...failure === void 0 ? {} : { failure }
       });
     }
+  }
+  // Resumes a turn whose connection dropped, after a wait that grows with each attempt in a row.
+  // Returns the run that continues it, already installed as the turn's run, or nothing when the
+  // turn should end as it is: the SDK cannot resume, the owner stopped it, or the attempts ran
+  // out. A resume that itself fails counts as an attempt.
+  async resumeDropped(uuid, reason, inARow, total) {
+    const agent = this.agent;
+    const delays = this.options.resumeDelaysMs ?? RESUME_DELAYS_MS;
+    while (agent?.resumeTurn && inARow < delays.length && total < MAX_RESUMES) {
+      if (this.closed || this.stopRequested) return void 0;
+      const delay = delays[inARow];
+      inARow += 1;
+      total += 1;
+      this.emit({
+        type: "session/notice",
+        sessionId: this.options.sessionId,
+        at: this.now,
+        message: `turn ${uuid}: connection to Cursor dropped (${reason}); resuming from the last saved step in ${delay / 1e3}s (attempt ${inARow} of ${delays.length}, ${total} this turn)`
+      });
+      this.emit({
+        type: "content/thinking",
+        sessionId: this.options.sessionId,
+        at: this.now,
+        text: `Connection to Cursor dropped; resuming in ${delay / 1e3}s (attempt ${inARow} of ${delays.length})`
+      });
+      await new Promise((resolve) => {
+        const timer = setTimeout(done, delay);
+        function done() {
+          clearTimeout(timer);
+          resolve();
+        }
+        this.wakeResume = done;
+      });
+      this.wakeResume = void 0;
+      if (this.closed || this.stopRequested) return void 0;
+      let run;
+      try {
+        run = await agent.resumeTurn();
+      } catch (error) {
+        reason = error instanceof Error ? error.message : String(error);
+        continue;
+      }
+      this.run = run;
+      if (this.closed || this.stopRequested) void run.cancel().catch(() => void 0);
+      if (run.id) {
+        this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, runId: run.id });
+      }
+      return { run, inARow, total };
+    }
+    return void 0;
   }
   project(event) {
     if (event.type === "summary") {
@@ -1173,13 +1264,15 @@ var LocalCursorHost = class _LocalCursorHost {
       ...request.agentId === void 0 ? {} : { agentId: request.agentId },
       ...this.options.now ? { now: this.options.now } : {},
       ...this.options.startWaitMs === void 0 ? {} : { startWaitMs: this.options.startWaitMs },
-      ...this.options.steerGraceMs === void 0 ? {} : { steerGraceMs: this.options.steerGraceMs }
+      ...this.options.steerGraceMs === void 0 ? {} : { steerGraceMs: this.options.steerGraceMs },
+      ...this.options.resumeDelaysMs === void 0 ? {} : { resumeDelaysMs: this.options.resumeDelaysMs }
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
       if (event.type === "session/error") {
         this.options.report?.(`session ${request.sessionId}: run ended in an exception: ${event.message}`);
       }
+      if (event.type === "session/notice") this.options.report?.(`session ${request.sessionId}: ${event.message}`);
       for (const listener of this.listeners) listener(event);
     }));
     if (request.agentId !== void 0) await this.releaseCreateReservation(request.agentId, request.cwd);
