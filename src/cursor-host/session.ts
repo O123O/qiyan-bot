@@ -489,6 +489,10 @@ export class CursorSession {
     const delays = this.options.resumeDelaysMs ?? RESUME_DELAYS_MS;
     const stopped = new Promise<"stopped">((resolve) => { this.wakeResume = () => resolve("stopped"); });
     const stopping = (): boolean => this.closed || this.stopRequested;
+    // A resume given up on for not answering, and the cancel of the run it may still start. The
+    // next one waits for it, bounded: Cursor refuses a resume as busy while a stopped run is
+    // still saving, so overlapping our own abandoned call would spend attempts on a refusal.
+    let abandoned: Promise<unknown> | undefined;
     try {
       while (agent?.resumeTurn && inARow < delays.length && total < MAX_RESUMES) {
         if (stopping()) return undefined;
@@ -505,13 +509,18 @@ export class CursorSession {
           text: `Connection to Cursor dropped; resuming in ${delay / 1000}s (attempt ${inARow} of ${delays.length})`,
         });
         if (await within(stopped, delay) === "stopped" || stopping()) return undefined;
+        if (abandoned) {
+          await within(Promise.race([abandoned, stopped]), this.options.startWaitMs ?? START_WAIT_MS);
+          abandoned = undefined;
+          if (stopping()) return undefined;
+        }
         const call = agent.resumeTurn();
         const answer = await within(Promise.race([
           call.then((run) => ({ run }), (error: unknown) => ({ error })),
           stopped,
         ]), this.options.startWaitMs ?? START_WAIT_MS);
         if (answer === undefined || answer === "stopped" || stopping()) {
-          void call.then((late) => late.cancel(), () => undefined).catch(() => undefined);
+          abandoned = call.then((late) => late.cancel(), () => undefined).catch(() => undefined);
           if (answer === "stopped" || stopping()) return undefined;
           reason = "Cursor did not answer the resume";
           continue;

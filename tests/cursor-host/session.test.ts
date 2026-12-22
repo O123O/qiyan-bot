@@ -630,6 +630,25 @@ test("a resume Cursor does not answer in time counts as an attempt, and the next
   assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
 });
 
+test("after a resume that did not answer in time, the next one waits for it to settle first", async () => {
+  const { host: cursor, agent, events } = resumableHost([0, 0], 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  let release!: () => void;
+  agent().next = (answer) => new Promise<CursorRun>((resolve) => { release = () => resolve(answer()); });
+  agent().runs[0]!.settle({ status: "error", error: { message: DROPPED } });
+  await tick(45);
+  assert.equal(agent().calls, 1, "the second attempt waits while the first is still out");
+
+  release();
+  await tick();
+  assert.equal(agent().resumes[0]!.cancelled, true, "the late run is cancelled");
+  assert.equal(agent().calls, 2);
+  agent().resumes[1]!.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-2", undefined]]);
+});
+
 test("a resume refused as busy is tried again", async () => {
   const { host: cursor, agent, events } = resumableHost([0, 0]);
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });

@@ -1164,6 +1164,7 @@ var CursorSession = class {
       this.wakeResume = () => resolve("stopped");
     });
     const stopping = () => this.closed || this.stopRequested;
+    let abandoned;
     try {
       while (agent?.resumeTurn && inARow < delays.length && total < MAX_RESUMES) {
         if (stopping()) return void 0;
@@ -1183,13 +1184,18 @@ var CursorSession = class {
           text: `Connection to Cursor dropped; resuming in ${delay / 1e3}s (attempt ${inARow} of ${delays.length})`
         });
         if (await within(stopped, delay) === "stopped" || stopping()) return void 0;
+        if (abandoned) {
+          await within(Promise.race([abandoned, stopped]), this.options.startWaitMs ?? START_WAIT_MS);
+          abandoned = void 0;
+          if (stopping()) return void 0;
+        }
         const call = agent.resumeTurn();
         const answer = await within(Promise.race([
           call.then((run) => ({ run }), (error) => ({ error })),
           stopped
         ]), this.options.startWaitMs ?? START_WAIT_MS);
         if (answer === void 0 || answer === "stopped" || stopping()) {
-          void call.then((late) => late.cancel(), () => void 0).catch(() => void 0);
+          abandoned = call.then((late) => late.cancel(), () => void 0).catch(() => void 0);
           if (answer === "stopped" || stopping()) return void 0;
           reason = "Cursor did not answer the resume";
           continue;
