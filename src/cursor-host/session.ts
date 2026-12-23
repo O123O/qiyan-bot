@@ -60,6 +60,12 @@ export type CursorSessionEvent =
   // Forwarded as a STATUS, not as a message. It is the latest line that matters, not the 89,
   // so nothing downstream keeps a history of it and none of it is ever stored or delivered.
   | { type: "content/thinking"; sessionId: string; at: number; text: string }
+  // A user message Cursor took into the run: the owner's steer, or the goal's "continue" note. A
+  // message boundary like a tool call. Without it, a worker that answers several steers in a row
+  // with no tool call between them writes ONE message -- measured on a goal run: five answers in
+  // nine minutes, 25 KB, filed as one reply, so every steer sent while it was written showed
+  // above or below all of it depending on which view drew it.
+  | { type: "content/user"; sessionId: string; at: number }
   | {
     type: "content/tool";
     sessionId: string;
@@ -565,6 +571,10 @@ export class CursorSession {
       // 2 of the 89 on that turn were empty, including the very last one before the answer.
       if (text.length === 0) return;
       this.emit({ type: "content/thinking", sessionId: this.options.sessionId, at: this.now, text });
+      return;
+    }
+    if (event.type === "user") {
+      this.emit({ type: "content/user", sessionId: this.options.sessionId, at: this.now });
       return;
     }
     if (event.type === "assistant" && event.message) {

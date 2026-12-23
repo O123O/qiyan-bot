@@ -1096,8 +1096,21 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // meet, so a Cursor-shaped event never reaches anything above.
   private static readonly EVENT_TYPES = new Set([
     "session/init", "session/error", "session/closed", "turn/accepted", "turn/completed",
-    "content/assistant", "content/tool", "content/thinking", "session/compacted", "task/set",
+    "content/assistant", "content/tool", "content/user", "content/thinking", "session/compacted", "task/set",
   ]);
+
+  // Ends the message being written, if any: the next text starts a new one.
+  private closeOpenItem(threadId: string, state: ThreadState, turnId: string): void {
+    const itemId = state.openItem.get(turnId);
+    if (itemId === undefined) return;
+    state.openItem.delete(turnId);
+    const item = (state.items.get(turnId) ?? []).find((entry) => entry.id === itemId);
+    // An open item always has text -- `content/assistant` returns on an empty delta before it
+    // creates one -- so this is a guard against that invariant being broken elsewhere, not
+    // against a case that exists today. A blank bubble in the panel is the cost if it is.
+    if (!item || item.text.length === 0) return;
+    this.emitter.emit("notification", "item/completed", { threadId, turnId, item });
+  }
 
   private project(event: CursorSessionEvent): void {
     // Narrowed here rather than at the wiring: this file owns the event type, so a second caller
@@ -1189,15 +1202,16 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       if (seen.has(event.callId)) return;
       seen.add(event.callId);
       state.boundaries.set(turnId, seen);
-      const itemId = state.openItem.get(turnId);
-      if (itemId === undefined) return;
-      state.openItem.delete(turnId);
-      const item = (state.items.get(turnId) ?? []).find((entry) => entry.id === itemId);
-      // An open item always has text -- `content/assistant` returns on an empty delta before it
-      // creates one -- so this is a guard against that invariant being broken elsewhere, not
-      // against a case that exists today. A blank bubble in the panel is the cost if it is.
-      if (!item || item.text.length === 0) return;
-      this.emitter.emit("notification", "item/completed", { threadId, turnId, item });
+      this.closeOpenItem(threadId, state, turnId);
+      return;
+    }
+    // The other boundary: a user message Cursor took into the run (a steer, the goal's note).
+    // What the worker writes after it answers it, so it is a message of its own, below it.
+    if (event.type === "content/user") {
+      const state = this.threads.get(threadId);
+      const turnId = state?.running[0];
+      if (!state || !turnId) return;
+      this.closeOpenItem(threadId, state, turnId);
       return;
     }
     // The store files a run the moment it starts, so a history read DURING the turn returns it --
@@ -1388,8 +1402,9 @@ function rememberRun(state: { runTurnIds: Map<string, string> }, runId: string, 
 // rewriting only the turn would still leave two distinct rows.
 //
 // The two row ids land on each other only because BOTH sides split a turn the same way, on the
-// same boundary: `answerTexts` in cursor-host/history.ts closes a message on a stored
-// `tool_call` event, and `project()` above closes it on the live `content/tool`. They were once
+// same boundaries: `answerTexts` in cursor-host/history.ts closes a message on a stored
+// `tool_call` or `user` event, and `project()` above closes it on the live `content/tool` or
+// `content/user`. They were once
 // one item each, which was the same agreement by a weaker route; they are N items each now, and
 // if either side ever changes its rule alone the ids diverge, the delivery id and the
 // final-message key diverge with them, and the same answer is posted to chat twice under two
