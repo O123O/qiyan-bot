@@ -864,6 +864,31 @@ test("the panel's task counter follows mypi's tasks line, during a turn too, bac
   await runtime.closeConnection();
 });
 
+test("mypi's schedule line reaches the panel with the task counts: how many, and when the next is due", async () => {
+  const { runtime, started, notifications } = await setup();
+  const { threadId, pi } = await started();
+  const tasks = () => notifications.filter(([method]) => method === "thread/tasks/updated").map(([, params]) => params);
+  pi.emit({ type: "extension_ui_request", id: "s", method: "setStatus", statusKey: "schedule", statusText: "1 schedule, next Wed 2026-12-23 01:56" });
+  assert.deepEqual(tasks().at(-1), {
+    threadId, background: 0, subagents: 0, descriptions: [], schedules: 1, nextScheduledAt: new Date(2026, 11, 23, 1, 56).getTime(),
+  }, "the time is read as local time, as mypi wrote it");
+  pi.emit({ type: "extension_ui_request", id: "t", method: "setStatus", statusKey: "tasks", statusText: "1 background command" });
+  assert.deepEqual(tasks().at(-1), {
+    threadId, background: 1, subagents: 0, descriptions: [], schedules: 1, nextScheduledAt: new Date(2026, 11, 23, 1, 56).getTime(),
+  }, "a task change keeps the schedule");
+  pi.emit({ type: "extension_ui_request", id: "s", method: "setStatus", statusKey: "schedule", statusText: "2 schedules" });
+  assert.deepEqual(tasks().at(-1), { threadId, background: 1, subagents: 0, descriptions: [], schedules: 2 }, "a line with no time still counts");
+  const count = tasks().length;
+  pi.emit({ type: "extension_ui_request", id: "s", method: "setStatus", statusKey: "schedule", statusText: "2 schedules" });
+  assert.equal(tasks().length, count, "an unchanged line is not re-sent");
+  pi.emit({ type: "extension_ui_request", id: "s", method: "setStatus", statusKey: "schedule" });
+  assert.deepEqual(tasks().at(-1), { threadId, background: 1, subagents: 0, descriptions: [] }, "cleared when mypi clears the line");
+  pi.emit({ type: "extension_ui_request", id: "s", method: "setStatus", statusKey: "schedule", statusText: "1 schedule, next Wed 2026-12-23 01:56" });
+  pi.die();
+  assert.deepEqual(tasks().at(-1), { threadId, background: 0, subagents: 0, descriptions: [] }, "a schedule dies with its process");
+  await runtime.closeConnection();
+});
+
 // The parity contract (docs/development/webui-single-timeline-design.md §1): every message the panel
 // sees live -- the owner's prompt and steer, the worker's replies, mypi's own messages -- has the id,
 // role, body and send id a reload of the session file gives it, and owner and worker rows the same

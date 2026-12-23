@@ -52,3 +52,14 @@ export function describeAge(atMs: number, now: number): string {
   if (seconds < 60) return `${seconds}s ago`;
   return `${Math.round(seconds / 60)}m ago`;
 }
+
+// "Next scheduled prompt 09:56, in 3m" (or "2 schedules, next …"): when a worker that is waiting
+// on prompts it scheduled for itself will wake. In the reader's local time.
+export function describeSchedule(schedule: { count: number; nextAt?: number }, now: number): string {
+  const lead = schedule.count === 1 ? "Next scheduled prompt" : `${schedule.count} scheduled prompts, next`;
+  if (schedule.nextAt === undefined) return schedule.count === 1 ? "1 scheduled prompt" : `${schedule.count} scheduled prompts`;
+  const at = new Date(schedule.nextAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const minutes = Math.round((schedule.nextAt - now) / 60_000);
+  const when = minutes <= 0 ? "due now" : minutes < 60 ? `in ${minutes}m` : `in ${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  return `${lead} ${at}, ${when}`;
+}

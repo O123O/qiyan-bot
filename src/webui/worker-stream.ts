@@ -13,7 +13,9 @@ export type WorkerChatEvent =
   | { kind: "agent-message-delta"; turnId: string; itemId: string; delta: string }
   // Claude's own background work, shown as a live indicator beside the composer rather
   // than as conversation. Absent for providers that report no such work.
-  | { kind: "tasks-updated"; background: number; subagents: number; descriptions: string[] }
+  // `schedules`/`nextScheduledAt`: prompts the worker scheduled for itself (mypi's), and when the
+  // next is due. Absent for providers that have none.
+  | { kind: "tasks-updated"; background: number; subagents: number; descriptions: string[]; schedules?: number; nextScheduledAt?: number }
   // What the worker says it is doing, right now. Replaces whatever stood there before: this is
   // a status, not a message, and only the newest one means anything. It is never stored and
   // never delivered to chat -- it exists so a turn spent in tool calls does not read as dead.
@@ -67,7 +69,12 @@ export function normalize(method: string, params: Record<string, unknown>): Work
     const descriptions = Array.isArray(params.descriptions)
       ? params.descriptions.filter((entry): entry is string => typeof entry === "string")
       : [];
-    return { kind: "tasks-updated", background, subagents, descriptions };
+    const schedules = number(params.schedules) ?? 0;
+    const nextScheduledAt = number(params.nextScheduledAt);
+    return {
+      kind: "tasks-updated", background, subagents, descriptions,
+      ...(schedules > 0 ? { schedules, ...(nextScheduledAt === undefined ? {} : { nextScheduledAt }) } : {}),
+    };
   }
   const turn = record(params.turn);
   const turnId = method.startsWith("turn/") ? string(turn?.id) : string(params.turnId);

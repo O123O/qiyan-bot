@@ -7,7 +7,7 @@ import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
 import hljs from "highlight.js/lib/common";
 import "katex/dist/katex.min.css";
-import { describeAge, describeWorkerTasks, formatGoalStatus, plainStatusText, selectedWorkerGoal, type WorkerGoal } from "./goal-presentation";
+import { describeAge, describeSchedule, describeWorkerTasks, formatGoalStatus, plainStatusText, selectedWorkerGoal, type WorkerGoal } from "./goal-presentation";
 import { createBrowserUuid } from "./browser-uuid";
 import { copyText } from "./copy-text";
 import { assistantMessagePresentation, workerMentionDraft } from "./chat-provenance";
@@ -376,6 +376,7 @@ export function App() {
   // Work Claude started for itself, shown beside the composer. Session-scoped, so it
   // persists across turns and is deliberately not part of the message list.
   const workerTasks = liveWorker?.tasks;
+  const workerSchedule = liveWorker?.schedule;
   // What the worker says it is doing right now. Named apart from the imported `workerStatus`
   // helper, which is a different thing entirely -- the session's idle/working label.
   const liveActivity = liveWorker?.status;
@@ -466,6 +467,13 @@ export function App() {
     // The MOMENT, not the object: a status update makes a new object every few seconds, and
     // depending on it tore down and rebuilt the interval each time.
   }, [liveActivity?.atMs]);
+  // The scheduled-prompt row's "in 3m" counts down on the same clock, while that row shows.
+  useEffect(() => {
+    if (workerSchedule === undefined || liveActivity !== undefined) return undefined;
+    setStatusNow(Date.now());
+    const timer = setInterval(() => { setStatusNow(Date.now()); }, 15_000);
+    return () => { clearInterval(timer); };
+  }, [workerSchedule?.nextAt, workerSchedule === undefined, liveActivity === undefined]);
 
   const loadSessions = useCallback(async () => {
     try {
@@ -1458,6 +1466,10 @@ export function App() {
             title={workerTasks.descriptions.join("\n")}>
             <span className="tasks-spinner" aria-hidden="true" />
             <span className="tasks-label">{describeWorkerTasks(workerTasks)}</span>
+          </div>}
+          {workerSchedule && <div className="tasks-row schedule-row" aria-label={`${selected} scheduled prompts`} aria-live="polite">
+            <span className="schedule-dot" aria-hidden="true" />
+            <span className="tasks-label">{describeSchedule(workerSchedule, statusNow)}</span>
           </div>}
           {goal && <div className="goal-row" aria-label={`${selected} goal`} aria-live="polite">
             <div className="goal-meta"><span className="goal-label">Goal</span><span className="goal-status" data-status={goal.status}>{formatGoalStatus(goal.status)}</span></div>
