@@ -590,6 +590,20 @@ function eventMs(event: StoredEvent): number | undefined {
 // it, as before. The goal's own "continue" notification is not the owner's message, and is left
 // out of what was sent mid-turn: one goal run measured carried ten of them seconds apart.
 const WORK_EVENTS = new Set(["assistant", "thinking", "tool_call", "summary"]);
+// The prompt the host recorded for a run, shaped as the run's own request. Treated exactly as if
+// the run's stream had carried it: it is shown, it claims its exchange in the transcript (pass 0
+// of `matchRequests`), and it keeps the moment it was sent. A goal's own continuation note is not
+// the owner's message and is left out, as it is when the stream carries one mid-turn.
+function recordedPrompt(
+  prompts: ReadonlyMap<string, { text: string; atMs?: number }> | undefined,
+  runId: string,
+): { text: string; atMs?: number } {
+  const record = prompts?.get(runId);
+  if (record === undefined || GOAL_NOTIFICATION.test(record.text)) return { text: "" };
+  const text = record.text.trim();
+  return text.length === 0 ? { text: "" } : { text, ...(record.atMs === undefined ? {} : { atMs: record.atMs }) };
+}
+
 const GOAL_NOTIFICATION = /^\s*<system_notification\s+source="goal"/u;
 
 function ownMessages(events: ReadonlyArray<StoredEvent>): {
@@ -914,6 +928,9 @@ export async function readAgentHistory(
     // Cursor's own transcript for this agent, already parsed. Injected rather than read here so
     // this function stays free of the filesystem and the pairing stays testable.
     readonly transcript?: readonly CursorTranscriptExchange[];
+    // What the host recorded sending each run, by run id (`prompt-log.ts`). A run's prompt is
+    // taken from its own stream first, then from here, and only then paired out of the transcript.
+    readonly prompts?: ReadonlyMap<string, { text: string; atMs?: number }>;
   } = {},
 ): Promise<CursorHistoryTurn[]> {
   let runs: readonly RunDocument[];
@@ -957,7 +974,7 @@ export async function readAgentHistory(
     const outcome = summaryOutcome(events);
     const own = outcome.summarized ? { request: { text: "" }, later: [] } : ownMessages(events);
     read.set(run.runId, {
-      request: own.request,
+      request: own.request.text.length > 0 || outcome.summarized ? own.request : recordedPrompt(options.prompts, run.runId),
       later: own.later,
       answers: outcome.summarized ? [] : answerTexts(run.result, events),
       ...outcome,

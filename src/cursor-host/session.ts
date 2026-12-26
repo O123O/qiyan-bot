@@ -118,6 +118,9 @@ export interface CursorSessionOptions {
   readonly steerGraceMs?: number;
   // The waits before each resume of a turn whose connection dropped; see `consume`.
   readonly resumeDelaysMs?: readonly number[];
+  // Told the text of each message that started a run, with the run's id, once Cursor accepts it.
+  // Cursor's store keeps the run but not the prompt; see `prompt-log.ts`.
+  readonly recordPrompt?: (record: { agentId: string; runId: string; text: string; atMs: number }) => void;
 }
 
 const START_WAIT_MS = 30_000;
@@ -258,6 +261,7 @@ export class CursorSession {
     this.run = run;
     if (cancel) void run.cancel().catch(() => undefined);
     this.activeUuid = uuid;
+    if (run.id) this.options.recordPrompt?.({ agentId: agent.agentId, runId: run.id, text, atMs: this.now });
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...(run.id ? { runId: run.id } : {}) });
     this.settling = this.consume(run, uuid);
     return true;

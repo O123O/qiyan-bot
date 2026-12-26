@@ -1,5 +1,50 @@
 #!/usr/bin/env node
 
+// src/cursor-host/prompt-log.ts
+import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+function cursorPromptLogPath(input) {
+  const slug = input.workspaceRef.replace(/[^a-zA-Z0-9]/gu, "-").replace(/-+/gu, "-").replace(/^-+|-+$/gu, "");
+  return join(input.root, slug, "qiyan-prompts", `${input.agentId}.jsonl`);
+}
+function defaultPromptLogRoot() {
+  return join(homedir(), ".cursor", "projects");
+}
+async function appendPromptRecord(path, record) {
+  await mkdir(dirname(path), { recursive: true, mode: 448 });
+  await appendFile(path, `${JSON.stringify(record)}
+`, { encoding: "utf8", mode: 384 });
+}
+async function readPromptLog(path) {
+  let text2;
+  try {
+    text2 = await readFile(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return /* @__PURE__ */ new Map();
+    throw error;
+  }
+  return parsePromptLog(text2);
+}
+function parsePromptLog(text2) {
+  const records = /* @__PURE__ */ new Map();
+  for (const line of text2.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    let entry;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (typeof entry !== "object" || entry === null) continue;
+    const { runId, text: prompt, atMs } = entry;
+    if (typeof runId !== "string" || runId.length === 0 || typeof prompt !== "string") continue;
+    records.set(runId, { text: prompt, ...typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {} });
+  }
+  return records;
+}
+
 // src/cursor-host/bin.ts
 import { pathToFileURL as pathToFileURL2 } from "node:url";
 
@@ -284,8 +329,8 @@ function declaredParameterIds(parameters) {
 }
 
 // src/cursor-host/history.ts
-import { basename, dirname, join } from "node:path";
-import { homedir } from "node:os";
+import { basename, dirname as dirname2, join as join2 } from "node:path";
+import { homedir as homedir2 } from "node:os";
 
 // src/endpoints/turn-terminal.ts
 function carriesFinalAnswer(terminal) {
@@ -392,15 +437,15 @@ function parseCursorTranscript(text2) {
   }));
 }
 function cursorTranscriptPath(input) {
-  const file = join("agent-transcripts", input.agentId, `${input.agentId}.jsonl`);
+  const file = join2("agent-transcripts", input.agentId, `${input.agentId}.jsonl`);
   const root = input.stateRoot;
   if (typeof root === "string" && root.length > 0) {
-    const parent = dirname(root);
-    if (basename(parent) === "sdk-agent-store") return join(dirname(parent), file);
-    if (basename(root) === "sdk-agent-store") return join(dirname(root), file);
+    const parent = dirname2(root);
+    if (basename(parent) === "sdk-agent-store") return join2(dirname2(parent), file);
+    if (basename(root) === "sdk-agent-store") return join2(dirname2(root), file);
   }
   const slug = input.workspaceRef.replace(/[^a-zA-Z0-9]/gu, "-").replace(/-+/gu, "-").replace(/^-+|-+$/gu, "");
-  return join(homedir(), ".cursor", "projects", slug, file);
+  return join2(homedir2(), ".cursor", "projects", slug, file);
 }
 function matchRequests(runs, exchanges, ownRequest, ownLater = () => []) {
   const requests = /* @__PURE__ */ new Map();
@@ -509,6 +554,12 @@ function eventMs(event) {
   return typeof event.createdAt === "number" ? epochMs(event.createdAt) : void 0;
 }
 var WORK_EVENTS = /* @__PURE__ */ new Set(["assistant", "thinking", "tool_call", "summary"]);
+function recordedPrompt(prompts, runId) {
+  const record = prompts?.get(runId);
+  if (record === void 0 || GOAL_NOTIFICATION.test(record.text)) return { text: "" };
+  const text2 = record.text.trim();
+  return text2.length === 0 ? { text: "" } : { text: text2, ...record.atMs === void 0 ? {} : { atMs: record.atMs } };
+}
 var GOAL_NOTIFICATION = /^\s*<system_notification\s+source="goal"/u;
 function ownMessages(events) {
   let request;
@@ -680,7 +731,7 @@ async function readAgentHistory(store, agentId, options = {}) {
     const outcome = summaryOutcome(events);
     const own = outcome.summarized ? { request: { text: "" }, later: [] } : ownMessages(events);
     read.set(run.runId, {
-      request: own.request,
+      request: own.request.text.length > 0 || outcome.summarized ? own.request : recordedPrompt(options.prompts, run.runId),
       later: own.later,
       answers: outcome.summarized ? [] : answerTexts(run.result, events),
       ...outcome
@@ -829,7 +880,7 @@ function foldContinuations(runs, built) {
 }
 
 // src/cursor-host/host.ts
-import { readFile } from "node:fs/promises";
+import { readFile as readFile2 } from "node:fs/promises";
 
 // src/cursor-host/session.ts
 var START_WAIT_MS = 3e4;
@@ -950,6 +1001,7 @@ var CursorSession = class {
     this.run = run;
     if (cancel) void run.cancel().catch(() => void 0);
     this.activeUuid = uuid;
+    if (run.id) this.options.recordPrompt?.({ agentId: agent.agentId, runId: run.id, text: text2, atMs: this.now });
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...run.id ? { runId: run.id } : {} });
     this.settling = this.consume(run, uuid);
     return true;
@@ -1380,7 +1432,14 @@ var LocalCursorHost = class _LocalCursorHost {
       ...this.options.now ? { now: this.options.now } : {},
       ...this.options.startWaitMs === void 0 ? {} : { startWaitMs: this.options.startWaitMs },
       ...this.options.steerGraceMs === void 0 ? {} : { steerGraceMs: this.options.steerGraceMs },
-      ...this.options.resumeDelaysMs === void 0 ? {} : { resumeDelaysMs: this.options.resumeDelaysMs }
+      ...this.options.resumeDelaysMs === void 0 ? {} : { resumeDelaysMs: this.options.resumeDelaysMs },
+      recordPrompt: (record) => {
+        const path = this.promptLogPath(record.agentId, request.cwd);
+        if (path === void 0) return;
+        void appendPromptRecord(path, { runId: record.runId, text: record.text, atMs: record.atMs }).catch((error) => {
+          this.options.report?.(`could not record the prompt of ${record.runId} at ${path}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
@@ -1467,7 +1526,8 @@ var LocalCursorHost = class _LocalCursorHost {
     const store = await open(cwd);
     try {
       const transcript = await this.transcript(store, agentId, cwd);
-      return await readAgentHistory(store, agentId, { transcript });
+      const prompts = await this.prompts(agentId, cwd);
+      return await readAgentHistory(store, agentId, { transcript, prompts });
     } finally {
       await store.dispose?.().catch(() => void 0);
     }
@@ -1537,7 +1597,7 @@ var LocalCursorHost = class _LocalCursorHost {
     });
     let text2;
     try {
-      text2 = await readFile(path, "utf8");
+      text2 = await readFile2(path, "utf8");
     } catch (error) {
       if (error.code === "ENOENT") {
         if (!this.missingTranscripts.has(path)) {
@@ -1551,6 +1611,23 @@ var LocalCursorHost = class _LocalCursorHost {
       });
     }
     return parseCursorTranscript(text2);
+  }
+  promptLogPath(agentId, cwd) {
+    const root = this.options.promptLogRoot;
+    return root === void 0 ? void 0 : cursorPromptLogPath({ agentId, workspaceRef: cwd, root });
+  }
+  // What this host recorded sending each run (`prompt-log.ts`). Unlike the transcript, a log that
+  // cannot be read does not block the history: it is a second source for the owner's messages,
+  // and the page falls back to the transcript alone, as it read before the log existed.
+  async prompts(agentId, cwd) {
+    const path = this.promptLogPath(agentId, cwd);
+    if (path === void 0) return /* @__PURE__ */ new Map();
+    try {
+      return await readPromptLog(path);
+    } catch (error) {
+      this.options.report?.(`prompt log for ${agentId} is unreadable at ${path}: ${error instanceof Error ? error.message : String(error)}`);
+      return /* @__PURE__ */ new Map();
+    }
   }
   // The account's model catalogue, asked of Cursor rather than assumed. Reporting only the
   // configured model as if it were the whole catalogue is what let an invented id ("composer-1")
@@ -1785,11 +1862,11 @@ var LocalCursorHost = class _LocalCursorHost {
 };
 
 // src/cursor-host/requirements.ts
-import { readFile as readFile2 } from "node:fs/promises";
+import { readFile as readFile3 } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { homedir as homedir2 } from "node:os";
-import { join as join2 } from "node:path";
-var CURSOR_SDK_AUTH_PATH = join2(homedir2(), ".cursor", "sdk", "auth.json");
+import { homedir as homedir3 } from "node:os";
+import { join as join3 } from "node:path";
+var CURSOR_SDK_AUTH_PATH = join3(homedir3(), ".cursor", "sdk", "auth.json");
 async function loadCursorSdk(importer) {
   let module;
   try {
@@ -1816,7 +1893,7 @@ async function readCursorApiKey(path = CURSOR_SDK_AUTH_PATH, env = process.env) 
   if (fromEnv) return { apiKey: fromEnv };
   let raw;
   try {
-    raw = await readFile2(path, "utf8");
+    raw = await readFile3(path, "utf8");
   } catch {
     throw new AppError(
       "CONFIGURATION_ERROR",
@@ -1896,6 +1973,8 @@ async function serveCursorHost(options, io) {
       process.stderr.write(`qiyan-cursor-host: ${line}
 `);
     },
+    // Beside Cursor's own per-project folders, where the SDK keeps each workspace's store.
+    promptLogRoot: defaultPromptLogRoot(),
     ...options.mcpConfig ? { mcpServers: JSON.parse(options.mcpConfig) } : {},
     // The SDK's own local store, opened per read, from the `@cursor/sdk/sqlite` subpath it is
     // published on. This is not reaching into private state — the conversation it holds is JSON

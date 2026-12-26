@@ -1614,3 +1614,59 @@ test("a resumed turn's trace includes the reasoning of the run that resumed it",
   ), "agent-1", "run-1");
   assert.deepEqual(entries.map((entry) => entry.text), ["before the drop", "after the drop"]);
 });
+
+// QiYan's own record of each run's prompt (`prompt-log.ts`). Measured on a real worker: once its
+// final checkpoints started failing, Cursor's transcript stopped taking new messages, and after a
+// restart the panel showed the replies with none of the owner's messages above them.
+test("a run's recorded prompt is the owner's message when the transcript never got it", async () => {
+  const history = await readAgentHistory(
+    store([{ runId: "run-1", turnNumber: 1, status: "finished", result: "v8 looks good." }], { "run-1": [] }),
+    "agent-1",
+    { transcript: [], prompts: new Map([["run-1", { text: "is v8 showing good signal?", atMs: 1_000 }]]) },
+  );
+  assert.deepEqual(history[0]!.items, [
+    {
+      type: "userMessage", id: "run-1:request", text: "is v8 showing good signal?", phase: "request",
+      content: [{ type: "text", text: "is v8 showing good signal?" }], atMs: 1_000,
+    },
+    { type: "agentMessage", id: "run-1:0", text: "v8 looks good.", phase: "final_answer" },
+  ]);
+});
+
+test("a recorded prompt claims its transcript exchange, which settles the pairing of the run beside it", async () => {
+  // Two runs started in one minute, two stamped messages in that minute, neither answered in the
+  // transcript: by the minute alone either run could own either message, so neither is paired.
+  // Once run-1's own record claims "first", "second" is the only one left for run-2.
+  const stamped = (text: string) => JSON.stringify({ role: "user", message: { content: [{ type: "text",
+    text: `<timestamp>Friday, Dec 4, 2026, 1:20 AM (UTC)</timestamp>\n<user_query>\n${text}\n</user_query>` }] } });
+  const transcript = parseCursorTranscript([stamped("first"), stamped("second")].join("\n"));
+  const at = Date.parse("2026-12-04T01:20:10Z");
+  const runs = [
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "one", createdAt: at, startedAt: at },
+    { runId: "run-2", turnNumber: 2, status: "finished", result: "two", createdAt: at, startedAt: at },
+  ] as unknown as StoreRun[];
+  const asked = async (prompts?: Map<string, { text: string }>) => (await readAgentHistory(
+    store(runs, { "run-1": [], "run-2": [] }), "agent-1", { transcript, ...(prompts ? { prompts } : {}) },
+  )).map((turn) => turn.items.filter((item) => item.type === "userMessage").map((item) => item.text));
+  assert.deepEqual(await asked(), [[], []]);
+  assert.deepEqual(await asked(new Map([["run-1", { text: "first" }]])), [["first"], ["second"]]);
+});
+
+test("the run's own stream still wins over a recorded prompt, and a goal note is not shown as one", async () => {
+  const history = await readAgentHistory(
+    store([
+      { runId: "run-1", turnNumber: 1, status: "finished", result: "ok" },
+      { runId: "run-2", turnNumber: 2, status: "finished", result: "working" },
+    ], {
+      "run-1": [sdkMessage({ type: "user", message: { role: "user", content: [{ type: "text", text: "from the stream" }] } })],
+      "run-2": [],
+    }),
+    "agent-1",
+    { transcript: [], prompts: new Map([
+      ["run-1", { text: "from the log" }],
+      ["run-2", { text: "<system_notification source=\"goal\">\nContinue working toward the active thread goal." }],
+    ]) },
+  );
+  assert.deepEqual(history[0]!.items.filter((item) => item.type === "userMessage").map((item) => item.text), ["from the stream"]);
+  assert.deepEqual(history[1]!.items.map((item) => item.type), ["agentMessage"]);
+});

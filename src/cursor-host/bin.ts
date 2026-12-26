@@ -6,6 +6,7 @@
 //
 // It speaks the plugin protocol — manifest first, then one request per host method — so the swap
 // machinery that supervises it has no Cursor-specific knowledge at all.
+import { defaultPromptLogRoot } from "./prompt-log.ts";
 import { pathToFileURL } from "node:url";
 import { AppError } from "../core/errors.ts";
 import { encodeFrame, decodeFrames, type PluginFrame } from "../plugins/frames.ts";
@@ -59,6 +60,8 @@ export async function serveCursorHost(
     // operational event, so this is the one channel the host has for something an operator needs
     // and no caller is waiting on.
     report: (line) => { process.stderr.write(`qiyan-cursor-host: ${line}\n`); },
+    // Beside Cursor's own per-project folders, where the SDK keeps each workspace's store.
+    promptLogRoot: defaultPromptLogRoot(),
     ...(options.mcpConfig ? { mcpServers: JSON.parse(options.mcpConfig) as Record<string, unknown> } : {}),
     // The SDK's own local store, opened per read, from the `@cursor/sdk/sqlite` subpath it is
     // published on. This is not reaching into private state — the conversation it holds is JSON
