@@ -6,8 +6,8 @@ export interface WorkerStateSnapshot {
 }
 
 export type WorkerStatus = {
-  label: "working" | "idle" | "error" | "unavailable";
-  tone: "working" | "idle" | "error" | "unavailable";
+  label: "working" | "waiting" | "idle" | "error" | "unavailable";
+  tone: "working" | "waiting" | "idle" | "error" | "unavailable";
 };
 
 export function workerStatus(session: WorkerStateSnapshot): WorkerStatus {
@@ -16,6 +16,12 @@ export function workerStatus(session: WorkerStateSnapshot): WorkerStatus {
   if (session.activeTurnId !== null || session.nativeStatus === "active") {
     return { label: "working", tone: "working" };
   }
-  if (session.nativeStatus === "idle" || session.nativeStatus === "notLoaded") return { label: "idle", tone: "idle" };
+  if (session.nativeStatus === "idle" || session.nativeStatus === "notLoaded") {
+    // No turn, but a goal still driving it: the worker is between turns (a scheduled check, a
+    // job it is waiting on), not done. Display only -- the native status stays idle, so the
+    // busy-worker guard on restarts is unchanged.
+    if (session.goal?.status === "active") return { label: "waiting", tone: "waiting" };
+    return { label: "idle", tone: "idle" };
+  }
   return { label: "unavailable", tone: "unavailable" };
 }

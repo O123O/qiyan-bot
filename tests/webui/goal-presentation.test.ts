@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { describeAge, formatGoalStatus, plainStatusText, selectedWorkerGoal } from "../../webui-client/src/goal-presentation.ts";
+import { describeAge, describeSchedule, formatGoalStatus, plainStatusText, selectedWorkerGoal } from "../../webui-client/src/goal-presentation.ts";
 
 const sessions = [
   { nickname: "with-goal", goal: { objective: "Ship the migration", status: "active" } },
@@ -60,4 +60,14 @@ test("the age of a status is reported at the scale the gaps actually have", () =
   assert.equal(describeAge(1_000_000, 1_364_000), "6m ago");
   // A clock that went backwards reads as now, never as a negative age.
   assert.equal(describeAge(1_000_000, 999_000), "just now");
+});
+
+test("a worker's scheduled prompts read as when it next wakes", () => {
+  const at = new Date(2026, 11, 23, 9, 56).getTime();
+  const clock = new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  assert.equal(describeSchedule({ count: 1, nextAt: at }, at - 3 * 60_000), `Next scheduled prompt ${clock}, in 3m`);
+  assert.equal(describeSchedule({ count: 2, nextAt: at }, at - 90 * 60_000), `2 scheduled prompts, next ${clock}, in 1h 30m`);
+  assert.equal(describeSchedule({ count: 1, nextAt: at }, at + 1_000), `Next scheduled prompt ${clock}, due now`);
+  assert.equal(describeSchedule({ count: 1 }, at), "1 scheduled prompt");
+  assert.equal(describeSchedule({ count: 3 }, at), "3 scheduled prompts");
 });

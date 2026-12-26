@@ -45,7 +45,8 @@ export type WorkerChatEvent =
 export type WorkerStateEvent =
   // Claude's own background work, shown as a live indicator beside the composer rather
   // than as conversation. Providers that report none simply never send this.
-  | { kind: "tasks-updated"; background: number; subagents: number; descriptions: string[] }
+  // `schedules`/`nextScheduledAt`: prompts the worker scheduled for itself, and when the next is due.
+  | { kind: "tasks-updated"; background: number; subagents: number; descriptions: string[]; schedules?: number; nextScheduledAt?: number }
   | { kind: "status-updated"; turnId: string; text: string; atMs?: number };
 
 export interface WorkerEventEnvelope {
@@ -116,6 +117,8 @@ export interface WorkerStreamState {
   // Live count of the work Claude started for itself. Session-scoped, not turn-scoped: it
   // outlives the turn that began it, so it is not part of the message list.
   tasks?: { background: number; subagents: number; descriptions: string[] };
+  // Prompts the worker scheduled for itself: between them it is waiting, not stopped.
+  schedule?: { count: number; nextAt?: number };
   // What the worker says it is doing right now, and which turn is saying it. ONE line, replaced
   // each time. Not in `messages`, because it is not one: nothing stores it or reloads it.
   status?: { turnId: string; text: string; atMs: number };
@@ -168,7 +171,7 @@ export function acknowledgeWorkerSubscription(
 ): WorkerStreamState {
   // The server re-sends the current status line and task counts after this reply; whatever the
   // panel held may have ended while it was away.
-  const { status: _status, tasks: _tasks, ...base } = state;
+  const { status: _status, tasks: _tasks, schedule: _schedule, ...base } = state;
   if (mappingId !== state.mappingId) {
     return {
       ...base, mappingId, subscriptionId, lastSeq: 0, messages: [],
@@ -344,11 +347,16 @@ export function receiveWorkerState(state: WorkerStreamState, envelope: WorkerSta
     return { ...state, status: { turnId: event.turnId, text: event.text, atMs: event.atMs ?? Date.now() } };
   }
   // An empty set clears the indicator rather than leaving a stale "1 subagent running".
-  if (event.background === 0 && event.subagents === 0) {
-    const { tasks: _cleared, ...rest } = state;
-    return rest;
-  }
-  return { ...state, tasks: { background: event.background, subagents: event.subagents, descriptions: event.descriptions } };
+  const { tasks: _tasks, schedule: _schedule, ...rest } = state;
+  return {
+    ...rest,
+    ...(event.background === 0 && event.subagents === 0 ? {} : {
+      tasks: { background: event.background, subagents: event.subagents, descriptions: event.descriptions },
+    }),
+    ...(event.schedules === undefined || event.schedules <= 0 ? {} : {
+      schedule: { count: event.schedules, ...(event.nextScheduledAt === undefined ? {} : { nextAt: event.nextScheduledAt }) },
+    }),
+  };
 }
 
 // A history page. `before` is undefined for the newest page.

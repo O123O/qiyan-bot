@@ -20,7 +20,7 @@ body { margin:0; }
 .tab-copy { display:flex; flex-direction:column; align-items:flex-start; line-height:1.1; }
 .tab-status { color:var(--muted); font-size:10px; }
 .dot { width:8px; height:8px; border-radius:50%; flex:0 0 auto; }
-.dot.idle { background:#3fd68a; } .dot.working { background:#f5b13d; } .dot.error { background:#ef6b73; } .dot.unavailable, .dot.other { background:#7d93a3; }
+.dot.idle { background:#3fd68a; } .dot.working { background:#f5b13d; } .dot.waiting { background:#4aa3ff; } .dot.error { background:#ef6b73; } .dot.unavailable, .dot.other { background:#7d93a3; }
 .right { display:flex; align-items:center; gap:10px; }
 .live { font-size:12px; color:var(--muted); } .live.on { color:#3fd68a; }
 .ghost { background:transparent; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:5px 9px; cursor:pointer; }
@@ -172,6 +172,7 @@ code.code-lines {
 
 .tasks-row { border-top:1px solid var(--line); padding:6px 14px; background:var(--panel); display:flex; align-items:center; gap:8px; color:var(--muted); font-size:12px; }
 .tasks-spinner { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:#4aa3ff; animation:tasks-pulse 1.4s ease-in-out infinite; }
+.schedule-dot { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:#4aa3ff; }
 .tasks-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 @keyframes tasks-pulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
 

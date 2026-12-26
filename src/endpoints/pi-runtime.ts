@@ -741,10 +741,14 @@ export class PiRuntime implements ManagedAppServerEndpoint {
 
   // The panel's task counter, as Claude and Cursor feed it: sent on every change, during a turn
   // too, and with zeros once mypi's `tasks` line clears.
+  // mypi's scheduled prompts ride along: a worker waiting on one is idle, not dead, and the panel
+  // says when it will next wake.
   private publishTasks(threadId: string, state: ThreadState): void {
     const activity = activityOf(state);
+    const schedule = scheduleOf(state);
     this.emit("thread/tasks/updated", {
       threadId, background: activity?.backgroundTasks ?? 0, subagents: activity?.subagents ?? 0, descriptions: [],
+      ...(schedule ? { schedules: schedule.count, ...(schedule.nextAt === undefined ? {} : { nextScheduledAt: schedule.nextAt }) } : {}),
     });
   }
 
@@ -939,6 +943,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     const wasKept = state.process === pi && keptAlive(state);
     // Background work dies with the process: the worker reads idle again.
     const hadActivity = state.process === pi && activityTotal(state) > 0;
+    const hadSchedule = state.process === pi && scheduleOf(state) !== undefined;
     if (state.process === pi) {
       state.process = undefined;
       // Pi's queue died with it.
@@ -950,6 +955,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     }
     if (this.threads.get(threadId) !== state) return;
     if (hadActivity) this.publishActivity(threadId, state);
+    if (hadActivity || hadSchedule) this.publishTasks(threadId, state);
     if (wasKept && !ownedTurn && state.buffered === undefined) {
       // Idle when it died: started again in the background, within the same bound as a turn's loss.
       const now = this.now();
@@ -1135,6 +1141,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
             this.publishTasks(threadId, state);
             this.publishActivity(threadId, state);
           }
+          if (event.statusKey === "schedule" && before !== text) this.publishTasks(threadId, state);
           if (!keptAlive(state)) this.scheduleReap(threadId, state);
           else if (state.reapTimer) { clearTimeout(state.reapTimer); state.reapTimer = undefined; }
         } else if (method === "notify" && typeof event.message === "string" && state.ownCommands === 0) {
@@ -1506,6 +1513,18 @@ function activityOf(state: { statuses: Map<string, string> }): { backgroundTasks
 function activityTotal(state: { statuses: Map<string, string> }): number {
   const activity = activityOf(state);
   return activity ? activity.backgroundTasks + activity.subagents : 0;
+}
+
+// mypi's `schedule` status line, "2 schedules, next Wed 2026-12-23 01:56": how many, and when the
+// next is due. The time is the Pi process's local time, which is QiYan's: the process is its child.
+function scheduleOf(state: { statuses: Map<string, string> }): { count: number; nextAt?: number } | undefined {
+  const text = state.statuses.get("schedule") ?? "";
+  const count = Number(/^(\d+) schedule/u.exec(text)?.[1] ?? 0);
+  if (count <= 0) return undefined;
+  const next = /next \w+ (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})/u.exec(text);
+  if (!next) return { count };
+  const [, year, month, day, hour, minute] = next.map(Number);
+  return { count, nextAt: new Date(year!, month! - 1, day!, hour!, minute!).getTime() };
 }
 
 // mypi's `schedule` and `tasks` status lines: while either says something, the process must run.

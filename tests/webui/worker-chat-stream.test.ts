@@ -256,6 +256,21 @@ test("status and task counts are state: replaced, cleared by their turn's end an
   assert.equal(resubscribed.tasks, undefined);
 });
 
+test("a worker's scheduled prompts are state beside its task counts: set, replaced, cleared", () => {
+  let state = opened("pi");
+  state = receiveWorkerState(state, stateEvent({ kind: "tasks-updated", background: 0, subagents: 0, descriptions: [], schedules: 1, nextScheduledAt: 5_000 }));
+  assert.deepEqual(state.schedule, { count: 1, nextAt: 5_000 });
+  assert.equal(state.tasks, undefined, "no counts, no counts row");
+  state = receiveWorkerState(state, stateEvent({ kind: "tasks-updated", background: 1, subagents: 0, descriptions: [], schedules: 2 }));
+  assert.deepEqual(state.schedule, { count: 2 });
+  assert.deepEqual(state.tasks, { background: 1, subagents: 0, descriptions: [] });
+  const resubscribed = acknowledgeWorkerSubscription(state, ids.subscriptionId, "", { resumed: true });
+  assert.equal(resubscribed.schedule, undefined, "re-sent by the server after a resubscribe");
+  state = receiveWorkerState(state, stateEvent({ kind: "tasks-updated", background: 0, subagents: 0, descriptions: [] }));
+  assert.equal("schedule" in state, false);
+  assert.equal("tasks" in state, false);
+});
+
 test("older pages set the cursor; a later newest page keeps the one scrolled back to", () => {
   let state = opened("codex", { hasOlder: true, nextCursor: "c1" });
   assert.equal(state.olderCursor, "c1");

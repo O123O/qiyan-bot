@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import type { WebSocket } from "ws";
 import { WebBus } from "../../src/webui/web-bus.ts";
-import { createWorkerStream, offerWorkerNotification, type WorkerStream } from "../../src/webui/worker-stream.ts";
+import { createWorkerStream, normalize, offerWorkerNotification, type WorkerStream } from "../../src/webui/worker-stream.ts";
 
 function fakeSocket(events: unknown[]): WebSocket {
   return { readyState: 1, bufferedAmount: 0, send: (payload: string) => events.push(JSON.parse(payload)), close: () => undefined } as unknown as WebSocket;
@@ -231,4 +231,13 @@ test("a panel opened mid-turn is handed the current status line, and not after t
 
   stream.handleNotification("cursor-local", "turn/completed", { threadId: "t1", turn: { id: "turn-1", status: "completed" } });
   assert.deepEqual(open(), []);
+});
+
+test("a worker's scheduled prompts travel with its task counts, and only when it has some", () => {
+  assert.deepEqual(normalize("thread/tasks/updated", { threadId: "t", background: 0, subagents: 0, schedules: 1, nextScheduledAt: 5_000 }),
+    { kind: "tasks-updated", background: 0, subagents: 0, descriptions: [], schedules: 1, nextScheduledAt: 5_000 });
+  assert.deepEqual(normalize("thread/tasks/updated", { threadId: "t", background: 1, subagents: 0, schedules: 0, nextScheduledAt: 5_000 }),
+    { kind: "tasks-updated", background: 1, subagents: 0, descriptions: [] });
+  assert.deepEqual(normalize("thread/tasks/updated", { threadId: "t", background: 0, subagents: 0, schedules: 2 }),
+    { kind: "tasks-updated", background: 0, subagents: 0, descriptions: [], schedules: 2 });
 });
