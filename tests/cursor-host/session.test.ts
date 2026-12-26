@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { cursorPromptLogPath } from "../../src/cursor-host/prompt-log.ts";
 import type { AppError } from "../../src/core/errors.ts";
 import { LocalCursorHost } from "../../src/cursor-host/host.ts";
 import type { CursorAgent, CursorRun, CursorRunResult, CursorSdk, CursorStreamEvent, SteerAckOutcome } from "../../src/cursor-host/sdk.ts";
@@ -1516,4 +1520,50 @@ test("a send whose model lookup fails can be sent again under the same id", asyn
   failing = false;
   assert.equal(await cursor.send("s1", "turn-1", "hello"), true);
   assert.deepEqual(fake.agents[0]!.sent, ["hello"]);
+});
+
+// Cursor's store keeps the run and not the prompt that started it, so the host writes the prompt
+// down itself the moment Cursor accepts it -- and reads it back when the history is rebuilt, which
+// after a restart is the only way the owner's message comes back if Cursor's transcript lacks it.
+test("the prompt that started a run is recorded under the run's id and read back into the history", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cursor-prompts-"));
+  try {
+    const fake = sdk();
+    const store: LocalAgentStoreLike = {
+      runs: { list: async () => ({ items: [{ runId: "run-1", agentId: "agent-1", turnNumber: 1, status: "finished", result: "fine" }] }) },
+      runEvents: { list: async () => ({ items: [] }) },
+    };
+    const cursor = new LocalCursorHost(fake.sdk, { apiKey: "key-1", promptLogRoot: root, openStore: async () => store });
+    await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-2.5" });
+    await cursor.send("s1", "turn-1", "how is v8?");
+
+    const path = cursorPromptLogPath({ agentId: "agent-1", workspaceRef: "/work/repo", root });
+    let written = "";
+    for (let tries = 0; tries < 50 && written.length === 0; tries += 1) {
+      written = await readFile(path, "utf8").catch(() => "");
+      if (written.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(JSON.parse(written.trim()), { runId: "run-1", text: "how is v8?", atMs: JSON.parse(written.trim()).atMs });
+
+    const history = await cursor.history("agent-1", "/work/repo");
+    assert.deepEqual(history[0]!.items.filter((item) => item.type === "userMessage").map((item) => item.text), ["how is v8?"]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("a steer Cursor queues as a run of its own is recorded as that run's prompt", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cursor-prompts-"));
+  try {
+    const cursor = new LocalCursorHost(sdk().sdk, { apiKey: "key-1", promptLogRoot: root });
+    await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-2.5" });
+    await cursor.send("s1", "turn-1", "start");
+    await cursor.steer("s1", "queue this too");
+    const path = cursorPromptLogPath({ agentId: "agent-1", workspaceRef: "/work/repo", root });
+    let lines: Array<{ runId: string; text: string }> = [];
+    for (let tries = 0; tries < 50 && lines.length < 2; tries += 1) {
+      lines = (await readFile(path, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      if (lines.length < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(lines.map(({ runId, text }) => ({ runId, text })).sort((a, b) => a.runId.localeCompare(b.runId)),
+      [{ runId: "run-1", text: "start" }, { runId: "run-followup", text: "queue this too" }]);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

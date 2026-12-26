@@ -11,6 +11,7 @@ import {
   type CursorHistoryTurn, type CursorTranscriptExchange, type LocalAgentStoreLike,
 } from "./history.ts";
 import { readFile } from "node:fs/promises";
+import { appendPromptRecord, cursorPromptLogPath, readPromptLog } from "./prompt-log.ts";
 import {
   CursorSession, type CursorSessionEvent, type CursorSessionStatus, type CursorSteerResult,
 } from "./session.ts";
@@ -144,6 +145,9 @@ export interface CursorHostOptions {
   readonly startWaitMs?: number;
   readonly steerGraceMs?: number;
   readonly resumeDelaysMs?: readonly number[];
+  // Where the per-agent prompt logs live (`prompt-log.ts`). Unset, no log is written or read --
+  // which is what keeps a test's host from writing into the real `~/.cursor/projects`.
+  readonly promptLogRoot?: string;
 }
 
 // The host for Cursor sessions, mirroring LocalClaudeHost. It is the thing a plugin process
@@ -203,6 +207,15 @@ export class LocalCursorHost {
       ...(this.options.startWaitMs === undefined ? {} : { startWaitMs: this.options.startWaitMs }),
       ...(this.options.steerGraceMs === undefined ? {} : { steerGraceMs: this.options.steerGraceMs }),
       ...(this.options.resumeDelaysMs === undefined ? {} : { resumeDelaysMs: this.options.resumeDelaysMs }),
+      recordPrompt: (record) => {
+        const path = this.promptLogPath(record.agentId, request.cwd);
+        if (path === undefined) return;
+        // Never in the way of the turn: the message is already with Cursor. A record that cannot
+        // be written costs the panel this one prompt after a restart, and says so.
+        void appendPromptRecord(path, { runId: record.runId, text: record.text, atMs: record.atMs }).catch((error: unknown) => {
+          this.options.report?.(`could not record the prompt of ${record.runId} at ${path}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      },
     });
     this.sessions.set(request.sessionId, session);
     this.unsubscribes.set(request.sessionId, session.subscribe((event) => {
@@ -308,7 +321,8 @@ export class LocalCursorHost {
     const store = await open(cwd);
     try {
       const transcript = await this.transcript(store, agentId, cwd);
-      return await readAgentHistory(store, agentId, { transcript });
+      const prompts = await this.prompts(agentId, cwd);
+      return await readAgentHistory(store, agentId, { transcript, prompts });
     } finally {
       await store.dispose?.().catch(() => undefined);
     }
@@ -401,6 +415,25 @@ export class LocalCursorHost {
       });
     }
     return parseCursorTranscript(text);
+  }
+
+  private promptLogPath(agentId: string, cwd: string): string | undefined {
+    const root = this.options.promptLogRoot;
+    return root === undefined ? undefined : cursorPromptLogPath({ agentId, workspaceRef: cwd, root });
+  }
+
+  // What this host recorded sending each run (`prompt-log.ts`). Unlike the transcript, a log that
+  // cannot be read does not block the history: it is a second source for the owner's messages,
+  // and the page falls back to the transcript alone, as it read before the log existed.
+  private async prompts(agentId: string, cwd: string): Promise<ReadonlyMap<string, { text: string; atMs?: number }>> {
+    const path = this.promptLogPath(agentId, cwd);
+    if (path === undefined) return new Map();
+    try {
+      return await readPromptLog(path);
+    } catch (error) {
+      this.options.report?.(`prompt log for ${agentId} is unreadable at ${path}: ${error instanceof Error ? error.message : String(error)}`);
+      return new Map();
+    }
   }
 
   // The account's model catalogue, asked of Cursor rather than assumed. Reporting only the

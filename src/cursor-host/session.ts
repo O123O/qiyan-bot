@@ -118,6 +118,9 @@ export interface CursorSessionOptions {
   readonly steerGraceMs?: number;
   // The waits before each resume of a turn whose connection dropped; see `consume`.
   readonly resumeDelaysMs?: readonly number[];
+  // Told the text of each message that started a run, with the run's id, once Cursor accepts it.
+  // Cursor's store keeps the run but not the prompt; see `prompt-log.ts`.
+  readonly recordPrompt?: (record: { agentId: string; runId: string; text: string; atMs: number }) => void;
 }
 
 const START_WAIT_MS = 30_000;
@@ -238,6 +241,9 @@ export class CursorSession {
     if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
     this.accepted.add(uuid);
     this.stopRequested = false;
+    // The moment the owner's message left, not when Cursor answered: the answer can come after the
+    // run's first events, and the history orders the message by this.
+    const sentAt = this.now;
     const images = options.images ?? [];
     const message: string | { text: string; images?: ReadonlyArray<Record<string, unknown>> } =
       images.length > 0 ? { text, images } : text;
@@ -258,6 +264,7 @@ export class CursorSession {
     this.run = run;
     if (cancel) void run.cancel().catch(() => undefined);
     this.activeUuid = uuid;
+    if (run.id) this.options.recordPrompt?.({ agentId: agent.agentId, runId: run.id, text, atMs: sentAt });
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...(run.id ? { runId: run.id } : {}) });
     this.settling = this.consume(run, uuid);
     return true;
@@ -298,6 +305,7 @@ export class CursorSession {
     //
     // After the turn ends the answer gets a short grace to arrive; past that it is uncertain,
     // not failed: the server may still have taken the text.
+    const sentAt = this.now;
     const answer = run.steer(text);
     let timer: ReturnType<typeof setTimeout> | undefined;
     // The run's own end, not the turn's: a steer into a run whose connection then dropped was
@@ -315,6 +323,12 @@ export class CursorSession {
     // The object form. Checking it as a string would take the wrong branch silently.
     if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") {
       const followUp = (outcome.run as { id?: unknown } | undefined)?.id;
+      // Queued as a run of its own: that run starts with this text, which its stream will not
+      // record, so it is written down like any prompt that starts a run.
+      const agentId = this.agent?.agentId;
+      if (typeof followUp === "string" && followUp.length > 0 && agentId !== undefined) {
+        this.options.recordPrompt?.({ agentId, runId: followUp, text, atMs: sentAt });
+      }
       return {
         outcome: "queued",
         ...(typeof followUp === "string" && followUp.length > 0 ? { followUpTurnId: followUp } : {}),
