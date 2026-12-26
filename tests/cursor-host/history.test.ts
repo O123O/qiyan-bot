@@ -1649,7 +1649,27 @@ test("a recorded prompt claims its transcript exchange, which settles the pairin
     store(runs, { "run-1": [], "run-2": [] }), "agent-1", { transcript, ...(prompts ? { prompts } : {}) },
   )).map((turn) => turn.items.filter((item) => item.type === "userMessage").map((item) => item.text));
   assert.deepEqual(await asked(), [[], []]);
-  assert.deepEqual(await asked(new Map([["run-1", { text: "first" }]])), [["first"], ["second"]]);
+  assert.deepEqual(await asked(new Map([["run-1", { text: "first", atMs: at }]])), [["first"], ["second"]]);
+});
+
+test("a recorded prompt does not claim an older turn's message that has the same words", async () => {
+  // The owner said "check" on Dec 4 (run-1, answered in the transcript by its result's text being
+  // absent, so only the minute pairs it) and again on Dec 6 (run-2, recorded, its own entry never
+  // written). By text alone run-2's record would claim Dec 4's "check" and leave run-1 bare.
+  const entry = (stamp: string, text: string) => JSON.stringify({ role: "user", message: { content: [{ type: "text",
+    text: `<timestamp>${stamp}</timestamp>\n<user_query>\n${text}\n</user_query>` }] } });
+  const transcript = parseCursorTranscript([entry("Friday, Dec 4, 2026, 1:20 AM (UTC)", "check")].join("\n"));
+  const first = Date.parse("2026-12-04T01:20:10Z");
+  const second = Date.parse("2026-12-06T09:00:10Z");
+  const runs = [
+    { runId: "run-1", turnNumber: 1, status: "finished", result: "one", createdAt: first, startedAt: first },
+    { runId: "run-2", turnNumber: 2, status: "finished", result: "two", createdAt: second, startedAt: second },
+  ] as unknown as StoreRun[];
+  const history = await readAgentHistory(store(runs, { "run-1": [], "run-2": [] }), "agent-1", {
+    transcript, prompts: new Map([["run-2", { text: "check", atMs: second }]]),
+  });
+  assert.deepEqual(history.map((turn) => turn.items.filter((item) => item.type === "userMessage").map((item) => item.text)),
+    [["check"], ["check"]]);
 });
 
 test("the run's own stream still wins over a recorded prompt, and a goal note is not shown as one", async () => {

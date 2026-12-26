@@ -322,6 +322,8 @@ function matchRequests(
   // Messages the run's own stream shows were sent into it mid-turn. The run already shows them,
   // so their exchanges are only claimed, never handed to another run as its prompt.
   ownLater: (runId: string) => readonly string[] = () => [],
+  // The prompt the host recorded sending a run whose stream carries none (`prompt-log.ts`).
+  recorded: (runId: string) => { text: string; atMs?: number } | undefined = () => undefined,
 ): Map<string, string> {
   const requests = new Map<string, string>();
   const claimed = new Set<number>();
@@ -341,6 +343,24 @@ function matchRequests(
     if (index === -1) continue;
     claimed.add(index);
     requests.set(run.runId, own);
+  }
+  // A run the host recorded starting is captioned with that record, whatever the transcript
+  // holds. It claims its exchange only where the stamps agree -- the entry written within a minute
+  // of the send. Text alone is not enough: an owner repeats short messages ("check"), and the
+  // record exists precisely because the transcript may lack this run's own entry, so an equal
+  // text further back is another turn's message. Claimed, it would leave that turn without its
+  // prompt, and shrink the unanswered list the positional pass below counts on.
+  const minuteOfMs = (ms: number): number => Math.floor(ms / 60_000);
+  for (const run of runs) {
+    if (requests.has(run.runId)) continue;
+    const record = recorded(run.runId);
+    if (record === undefined || record.text.length === 0) continue;
+    requests.set(run.runId, record.text);
+    if (record.atMs === undefined) continue;
+    const sent = minuteOfMs(record.atMs);
+    const index = exchanges.findIndex((exchange, at) => !claimed.has(at) && exchange.request === record.text
+      && exchange.atMs !== undefined && Math.abs(minuteOfMs(exchange.atMs) - sent) <= 1);
+    if (index !== -1) claimed.add(index);
   }
   // A message sent mid-turn is an exchange of its own in the transcript, written where the owner
   // typed it -- AFTER the prompt that started the run, which the store did not record. So the
@@ -963,6 +983,8 @@ export async function readAgentHistory(
   // can see them.
   const read = new Map<string, {
     request: { text: string; atMs?: number };
+    // The prompt the host recorded sending this run (`prompt-log.ts`), when its stream has none.
+    recorded?: { text: string; atMs?: number } | undefined;
     // Messages the owner sent into the run after the one that started it.
     later: Array<{ text: string; atMs?: number }>;
     answers: Array<{ text: string; atMs?: number }>;
@@ -974,7 +996,9 @@ export async function readAgentHistory(
     const outcome = summaryOutcome(events);
     const own = outcome.summarized ? { request: { text: "" }, later: [] } : ownMessages(events);
     read.set(run.runId, {
-      request: own.request.text.length > 0 || outcome.summarized ? own.request : recordedPrompt(options.prompts, run.runId),
+      request: own.request,
+      // Only where the stream has none: the run's own stream is the better evidence.
+      recorded: own.request.text.length > 0 || outcome.summarized ? undefined : recordedPrompt(options.prompts, run.runId),
       later: own.later,
       answers: outcome.summarized ? [] : answerTexts(run.result, events),
       ...outcome,
@@ -987,7 +1011,8 @@ export async function readAgentHistory(
   // they continue below.
   const requests = matchRequests(ordered.filter((run) => !read.get(run.runId)?.summarized && !isContinuation(run)),
     options.transcript ?? [], (runId) => read.get(runId)?.request.text ?? "",
-    (runId) => (read.get(runId)?.later ?? []).map((message) => message.text));
+    (runId) => (read.get(runId)?.later ?? []).map((message) => message.text),
+    (runId) => read.get(runId)?.recorded);
   for (const run of ordered) {
     const own = read.get(run.runId);
     // The event stream FIRST, and Cursor's transcript when it has nothing.
@@ -1030,10 +1055,12 @@ export async function readAgentHistory(
     }
     const request = (own?.request.text ?? "") || requests.get(run.runId) || "";
     if (request.length > 0) {
-      // The owner's own moment when the stream recorded one. A request taken from Cursor's
-      // transcript instead has none, and falls back to the turn's start as before -- which is
-      // right for it, because a transcript request is the one that STARTED the turn.
-      const requestAt = own?.request.text === request ? own.request.atMs : undefined;
+      // The owner's own moment when the stream or the host's record has one. A request taken
+      // from Cursor's transcript instead has none, and falls back to the turn's start as before --
+      // which is right for it, because a transcript request is the one that STARTED the turn.
+      const requestAt = own?.request.text === request
+        ? own.request.atMs
+        : own?.recorded?.text === request ? own.recorded.atMs : undefined;
       // A userMessage carries `content` as typed parts, NOT a bare `text` field: the reader that
       // serves the owner's transcript reads `item.content` for a user message and `item.text`
       // for an agent one, and an item in the wrong shape is dropped without a word.

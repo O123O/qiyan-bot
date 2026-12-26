@@ -1549,3 +1549,21 @@ test("the prompt that started a run is recorded under the run's id and read back
     assert.deepEqual(history[0]!.items.filter((item) => item.type === "userMessage").map((item) => item.text), ["how is v8?"]);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("a steer Cursor queues as a run of its own is recorded as that run's prompt", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cursor-prompts-"));
+  try {
+    const cursor = new LocalCursorHost(sdk().sdk, { apiKey: "key-1", promptLogRoot: root });
+    await cursor.open({ sessionId: "s1", cwd: "/work/repo", model: "composer-2.5" });
+    await cursor.send("s1", "turn-1", "start");
+    await cursor.steer("s1", "queue this too");
+    const path = cursorPromptLogPath({ agentId: "agent-1", workspaceRef: "/work/repo", root });
+    let lines: Array<{ runId: string; text: string }> = [];
+    for (let tries = 0; tries < 50 && lines.length < 2; tries += 1) {
+      lines = (await readFile(path, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      if (lines.length < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(lines.map(({ runId, text }) => ({ runId, text })).sort((a, b) => a.runId.localeCompare(b.runId)),
+      [{ runId: "run-1", text: "start" }, { runId: "run-followup", text: "queue this too" }]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

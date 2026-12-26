@@ -447,7 +447,7 @@ function cursorTranscriptPath(input) {
   const slug = input.workspaceRef.replace(/[^a-zA-Z0-9]/gu, "-").replace(/-+/gu, "-").replace(/^-+|-+$/gu, "");
   return join2(homedir2(), ".cursor", "projects", slug, file);
 }
-function matchRequests(runs, exchanges, ownRequest, ownLater = () => []) {
+function matchRequests(runs, exchanges, ownRequest, ownLater = () => [], recorded = () => void 0) {
   const requests = /* @__PURE__ */ new Map();
   const claimed = /* @__PURE__ */ new Set();
   for (const run of runs) {
@@ -457,6 +457,17 @@ function matchRequests(runs, exchanges, ownRequest, ownLater = () => []) {
     if (index === -1) continue;
     claimed.add(index);
     requests.set(run.runId, own);
+  }
+  const minuteOfMs = (ms) => Math.floor(ms / 6e4);
+  for (const run of runs) {
+    if (requests.has(run.runId)) continue;
+    const record = recorded(run.runId);
+    if (record === void 0 || record.text.length === 0) continue;
+    requests.set(run.runId, record.text);
+    if (record.atMs === void 0) continue;
+    const sent = minuteOfMs(record.atMs);
+    const index = exchanges.findIndex((exchange, at) => !claimed.has(at) && exchange.request === record.text && exchange.atMs !== void 0 && Math.abs(minuteOfMs(exchange.atMs) - sent) <= 1);
+    if (index !== -1) claimed.add(index);
   }
   const occurrences = /* @__PURE__ */ new Map();
   for (const exchange of exchanges) occurrences.set(exchange.request, (occurrences.get(exchange.request) ?? 0) + 1);
@@ -731,7 +742,9 @@ async function readAgentHistory(store, agentId, options = {}) {
     const outcome = summaryOutcome(events);
     const own = outcome.summarized ? { request: { text: "" }, later: [] } : ownMessages(events);
     read.set(run.runId, {
-      request: own.request.text.length > 0 || outcome.summarized ? own.request : recordedPrompt(options.prompts, run.runId),
+      request: own.request,
+      // Only where the stream has none: the run's own stream is the better evidence.
+      recorded: own.request.text.length > 0 || outcome.summarized ? void 0 : recordedPrompt(options.prompts, run.runId),
       later: own.later,
       answers: outcome.summarized ? [] : answerTexts(run.result, events),
       ...outcome
@@ -741,7 +754,8 @@ async function readAgentHistory(store, agentId, options = {}) {
     ordered.filter((run) => !read.get(run.runId)?.summarized && !isContinuation(run)),
     options.transcript ?? [],
     (runId) => read.get(runId)?.request.text ?? "",
-    (runId) => (read.get(runId)?.later ?? []).map((message) => message.text)
+    (runId) => (read.get(runId)?.later ?? []).map((message) => message.text),
+    (runId) => read.get(runId)?.recorded
   );
   for (const run of ordered) {
     const own = read.get(run.runId);
@@ -773,7 +787,7 @@ async function readAgentHistory(store, agentId, options = {}) {
     }
     const request = (own?.request.text ?? "") || requests.get(run.runId) || "";
     if (request.length > 0) {
-      const requestAt = own?.request.text === request ? own.request.atMs : void 0;
+      const requestAt = own?.request.text === request ? own.request.atMs : own?.recorded?.text === request ? own.recorded.atMs : void 0;
       items.push({
         type: "userMessage",
         id: `${run.runId}:request`,
@@ -976,6 +990,7 @@ var CursorSession = class {
     if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
     this.accepted.add(uuid);
     this.stopRequested = false;
+    const sentAt = this.now;
     const images = options.images ?? [];
     const message = images.length > 0 ? { text: text2, images } : text2;
     const started = (async () => {
@@ -1001,7 +1016,7 @@ var CursorSession = class {
     this.run = run;
     if (cancel) void run.cancel().catch(() => void 0);
     this.activeUuid = uuid;
-    if (run.id) this.options.recordPrompt?.({ agentId: agent.agentId, runId: run.id, text: text2, atMs: this.now });
+    if (run.id) this.options.recordPrompt?.({ agentId: agent.agentId, runId: run.id, text: text2, atMs: sentAt });
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...run.id ? { runId: run.id } : {} });
     this.settling = this.consume(run, uuid);
     return true;
@@ -1028,6 +1043,7 @@ var CursorSession = class {
         `this cursor run cannot be steered: ${this.options.sessionId}`
       );
     }
+    const sentAt = this.now;
     const answer = run.steer(text2);
     let timer;
     const turnEnded = (this.runEnded ?? this.settling ?? Promise.resolve()).catch(() => void 0).then(() => new Promise((resolve) => {
@@ -1044,6 +1060,10 @@ var CursorSession = class {
     if (outcome === "revert_to_followup") return { outcome: "resend" };
     if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") {
       const followUp = outcome.run?.id;
+      const agentId = this.agent?.agentId;
+      if (typeof followUp === "string" && followUp.length > 0 && agentId !== void 0) {
+        this.options.recordPrompt?.({ agentId, runId: followUp, text: text2, atMs: sentAt });
+      }
       return {
         outcome: "queued",
         ...typeof followUp === "string" && followUp.length > 0 ? { followUpTurnId: followUp } : {}
