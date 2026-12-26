@@ -344,23 +344,27 @@ function matchRequests(
     claimed.add(index);
     requests.set(run.runId, own);
   }
-  // A run the host recorded starting is captioned with that record, whatever the transcript
-  // holds. It claims its exchange only where the stamps agree -- the entry written within a minute
-  // of the send. Text alone is not enough: an owner repeats short messages ("check"), and the
-  // record exists precisely because the transcript may lack this run's own entry, so an equal
-  // text further back is another turn's message. Claimed, it would leave that turn without its
-  // prompt, and shrink the unanswered list the positional pass below counts on.
+  // A run the host recorded starting (`prompt-log.ts`) is captioned with that record by the
+  // caller, whatever happens here. Here it only takes its exchange off the list, and only where
+  // the stamps agree -- the entry written within a minute of the send. Text alone is not enough:
+  // an owner repeats short messages ("check"), and the record exists precisely because the
+  // transcript may lack this run's own entry, so an equal text further back is another turn's.
+  //
+  // A recorded run whose entry is not found this way is NOT taken out of the passes below. Its
+  // entry may still be in the transcript -- a queued steer is written when its run starts, which
+  // can be minutes after it was sent -- and a run that stopped competing for it would leave it to
+  // be handed to a different turn.
   const minuteOfMs = (ms: number): number => Math.floor(ms / 60_000);
   for (const run of runs) {
     if (requests.has(run.runId)) continue;
     const record = recorded(run.runId);
-    if (record === undefined || record.text.length === 0) continue;
-    requests.set(run.runId, record.text);
-    if (record.atMs === undefined) continue;
+    if (record === undefined || record.text.length === 0 || record.atMs === undefined) continue;
     const sent = minuteOfMs(record.atMs);
     const index = exchanges.findIndex((exchange, at) => !claimed.has(at) && exchange.request === record.text
       && exchange.atMs !== undefined && Math.abs(minuteOfMs(exchange.atMs) - sent) <= 1);
-    if (index !== -1) claimed.add(index);
+    if (index === -1) continue;
+    claimed.add(index);
+    requests.set(run.runId, record.text);
   }
   // A message sent mid-turn is an exchange of its own in the transcript, written where the owner
   // typed it -- AFTER the prompt that started the run, which the store did not record. So the
@@ -1053,7 +1057,8 @@ export async function readAgentHistory(
       });
       continue;
     }
-    const request = (own?.request.text ?? "") || requests.get(run.runId) || "";
+    // The run's own stream, then what the host recorded sending it, then the transcript's pairing.
+    const request = (own?.request.text ?? "") || (own?.recorded?.text ?? "") || requests.get(run.runId) || "";
     if (request.length > 0) {
       // The owner's own moment when the stream or the host's record has one. A request taken
       // from Cursor's transcript instead has none, and falls back to the turn's start as before --

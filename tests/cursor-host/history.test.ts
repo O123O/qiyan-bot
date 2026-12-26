@@ -1690,3 +1690,24 @@ test("the run's own stream still wins over a recorded prompt, and a goal note is
   assert.deepEqual(history[0]!.items.filter((item) => item.type === "userMessage").map((item) => item.text), ["from the stream"]);
   assert.deepEqual(history[1]!.items.map((item) => item.type), ["agentMessage"]);
 });
+
+test("a recorded run whose entry is written late still competes for it, so no other turn takes it", async () => {
+  // run-1: an older cancelled run whose transcript entry was lost. run-2: a queued steer recorded
+  // when it was sent (01:10) and written to the transcript only when its run started (01:20),
+  // then cancelled. Its entry is too far from the send to be claimed by the record, so the record
+  // only captions run-2; were run-2 taken out of the pairing, the positional pass would hand its
+  // entry to run-1, a message the owner never sent that turn.
+  const entry = JSON.stringify({ role: "user", message: { content: [{ type: "text",
+    text: "<timestamp>Friday, Dec 4, 2026, 1:20 AM (UTC)</timestamp>\n<user_query>\nB's message\n</user_query>" }] } });
+  const at = (iso: string) => Date.parse(iso);
+  const runs = [
+    { runId: "run-1", turnNumber: 1, status: "cancelled", result: "", createdAt: at("2026-12-04T01:00:00Z"), startedAt: at("2026-12-04T01:00:00Z") },
+    { runId: "run-2", turnNumber: 2, status: "cancelled", result: "", createdAt: at("2026-12-04T01:10:00Z"), startedAt: at("2026-12-04T01:20:00Z") },
+  ] as unknown as StoreRun[];
+  const history = await readAgentHistory(store(runs, { "run-1": [], "run-2": [] }), "agent-1", {
+    transcript: parseCursorTranscript(entry),
+    prompts: new Map([["run-2", { text: "B's message", atMs: at("2026-12-04T01:10:00Z") }]]),
+  });
+  assert.deepEqual(history.map((turn) => turn.items.filter((item) => item.type === "userMessage").map((item) => item.text)),
+    [[], ["B's message"]]);
+});

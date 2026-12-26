@@ -462,12 +462,12 @@ function matchRequests(runs, exchanges, ownRequest, ownLater = () => [], recorde
   for (const run of runs) {
     if (requests.has(run.runId)) continue;
     const record = recorded(run.runId);
-    if (record === void 0 || record.text.length === 0) continue;
-    requests.set(run.runId, record.text);
-    if (record.atMs === void 0) continue;
+    if (record === void 0 || record.text.length === 0 || record.atMs === void 0) continue;
     const sent = minuteOfMs(record.atMs);
     const index = exchanges.findIndex((exchange, at) => !claimed.has(at) && exchange.request === record.text && exchange.atMs !== void 0 && Math.abs(minuteOfMs(exchange.atMs) - sent) <= 1);
-    if (index !== -1) claimed.add(index);
+    if (index === -1) continue;
+    claimed.add(index);
+    requests.set(run.runId, record.text);
   }
   const occurrences = /* @__PURE__ */ new Map();
   for (const exchange of exchanges) occurrences.set(exchange.request, (occurrences.get(exchange.request) ?? 0) + 1);
@@ -785,7 +785,7 @@ async function readAgentHistory(store, agentId, options = {}) {
       });
       continue;
     }
-    const request = (own?.request.text ?? "") || requests.get(run.runId) || "";
+    const request = (own?.request.text ?? "") || (own?.recorded?.text ?? "") || requests.get(run.runId) || "";
     if (request.length > 0) {
       const requestAt = own?.request.text === request ? own.request.atMs : own?.recorded?.text === request ? own.recorded.atMs : void 0;
       items.push({
