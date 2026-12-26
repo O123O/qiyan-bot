@@ -18,7 +18,7 @@ var AppError = class extends Error {
 // package.json
 var package_default = {
   name: "qiyan-bot",
-  version: "1.11.7",
+  version: "1.11.8",
   type: "module",
   bin: {
     "qiyan-bot": "dist/qiyan-bot"
