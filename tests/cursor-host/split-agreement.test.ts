@@ -25,6 +25,8 @@ import { CursorRuntime, type CursorPluginClient } from "../../src/endpoints/curs
 // frames: `glob` reports "running" twice and "completed" twice for one call.
 const TURN: ReadonlyArray<Record<string, unknown>> = [
   { type: "status", status: "RUNNING" },
+  // The prompt itself: a user event before any text, which must close nothing.
+  { type: "user", message: { role: "user", content: [{ type: "text", text: "go" }] } },
   { type: "thinking", text: "deciding" },
   { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Narrating step one," }] } },
   { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: " then reading alpha.txt." }] } },
@@ -40,6 +42,12 @@ const TURN: ReadonlyArray<Record<string, unknown>> = [
   { type: "tool_call", call_id: "call-2", name: "read", status: "completed" },
   { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Step three: here are" }] } },
   { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: " both files." }] } },
+  // A steer Cursor took in, and the answer to it with NO tool call between: the user event is the
+  // only boundary. Measured on a goal run, five answers in nine minutes came out as one message.
+  { type: "user", message: { role: "user", content: [{ type: "text", text: "and the readme?" }] } },
+  { type: "thinking", text: "reading the question" },
+  { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "The readme" }] } },
+  { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: " is empty." }] } },
 ];
 
 const RESULT = "Step three: here are both files.";
@@ -227,10 +235,11 @@ for (const terminal of TERMINALS) {
       "Narrating step one, then reading alpha.txt.",
       "Step two: reading beta.txt now.",
       "Step three: here are both files.",
+      "The readme is empty.",
       ...(failed ? [`This turn failed: ${FAILURE}.`] : []),
     ]);
     assert.deepEqual(live.items.map((item) => item.phase),
-      [terminal.phase, terminal.phase, terminal.phase, ...(failed ? ["final_answer"] : [])]);
+      [terminal.phase, terminal.phase, terminal.phase, terminal.phase, ...(failed ? ["final_answer"] : [])]);
 
     // And the ids must agree once the suffix is read off the turn each side names the turn by:
     // the live side keys on the client's turn id, the stored side on the run id, and
@@ -238,7 +247,7 @@ for (const terminal of TERMINALS) {
     const suffix = (id: string): string => id.slice(id.indexOf(":") + 1);
     assert.deepEqual(live.items.map((item) => suffix(item.id)), stored.items.map((item) => suffix(item.id)));
     assert.deepEqual(stored.items.map((item) => item.id),
-      ["run-1:0", "run-1:1", "run-1:2", ...(failed ? ["run-1:failure"] : [])]);
+      ["run-1:0", "run-1:1", "run-1:2", "run-1:3", ...(failed ? ["run-1:failure"] : [])]);
 
     // The reported TURN STATUS is pinned, not compared, because the two views genuinely differ
     // on a failed turn and the difference is deliberate: the contract has no failed terminal,

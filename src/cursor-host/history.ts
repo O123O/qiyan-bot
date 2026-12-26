@@ -692,6 +692,9 @@ function answerTexts(
       close();
       continue;
     }
+    // A user message taken into the run -- a steer, the goal's note -- ends the message too: what
+    // follows answers it. The live stream closes on the same event (`content/user`).
+    if (typed.type === "user") { close(); continue; }
     if (typed.type !== "assistant") continue;
     const content = typed.message?.content;
     if (!Array.isArray(content)) continue;

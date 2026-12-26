@@ -561,6 +561,10 @@ function answerTexts(result, events) {
       close();
       continue;
     }
+    if (typed.type === "user") {
+      close();
+      continue;
+    }
     if (typed.type !== "assistant") continue;
     const content = typed.message?.content;
     if (!Array.isArray(content)) continue;
@@ -1233,6 +1237,10 @@ var CursorSession = class {
       const text2 = typeof event.text === "string" ? event.text.trim() : "";
       if (text2.length === 0) return;
       this.emit({ type: "content/thinking", sessionId: this.options.sessionId, at: this.now, text: text2 });
+      return;
+    }
+    if (event.type === "user") {
+      this.emit({ type: "content/user", sessionId: this.options.sessionId, at: this.now });
       return;
     }
     if (event.type === "assistant" && event.message) {

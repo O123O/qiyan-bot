@@ -332,6 +332,35 @@ test("a message sent mid-turn is not also handed to an unanswered run as its pro
     ["start", "a steer with no reply of its own", "and another"]);
 });
 
+// Measured on a goal run: five steers answered in nine minutes with no tool call between the
+// answers, read back as ONE 25 KB reply below every steer -- while the live view showed it below
+// the first. A user event Cursor took in ends the reply being written, on both paths.
+test("a steer answered with no tool call in between splits the reply, and sits between the halves", async () => {
+  const history = await readAgentHistory(store(
+    [{ runId: "run-1", turnNumber: 1, status: "running" }],
+    {
+      "run-1": [
+        sentAt("what's our status", 1000),
+        wrote("Status: phase 7", 2000),
+        wrote(" is running.", 3000),
+        sentAt("<system_notification source=\"goal\">\nContinue working toward the active thread goal.", 4000),
+        wrote("Still running.", 5000),
+        sentAt("what's the idea?", 6000),
+        sdkMessage({ type: "thinking", text: "reading the question" }, 6500),
+        wrote("The idea is full-vocab KL.", 7000),
+      ],
+    },
+  ), "agent-1");
+  assert.deepEqual(history[0]!.items.map((item) => [item.type, item.id, item.text]), [
+    ["userMessage", "run-1:request", "what's our status"],
+    ["agentMessage", "run-1:0", "Status: phase 7 is running."],
+    // The goal's note is not shown, but it still ends the reply before it.
+    ["agentMessage", "run-1:1", "Still running."],
+    ["userMessage", "run-1:request:1", "what's the idea?"],
+    ["agentMessage", "run-1:2", "The idea is full-vocab KL."],
+  ]);
+});
+
 // The prompt is inferred from a position, so only where the position is certain. Both of these
 // once captioned a turn with a real owner message that belonged elsewhere.
 const wrote = (text: string, at: number) =>
