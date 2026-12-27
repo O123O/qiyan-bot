@@ -42,8 +42,11 @@ import {
   failWorkerHistory,
   receiveWorkerEvent,
   receiveWorkerState,
+  reconcilePendingSends,
   removeOptimisticWorkerMessage,
   resetWorkerHistory,
+  workerPendingKey,
+  type PendingWorkerSend,
   type WorkerEventEnvelope,
   type WorkerSnapshot,
   type WorkerStateEnvelope,
@@ -450,7 +453,20 @@ export function App() {
     const next = [...(prev[k] ?? []), m];
     return { ...prev, [k]: next.length > MAX_LIVE_LOG ? next.slice(next.length - MAX_LIVE_LOG) : next };
   });
-  const replaceWorker = useCallback((next: WorkerStreamState | null) => { workerRef.current = next; setWorkerChat(next); }, []);
+  // Sends each worker has not taken in yet, by worker and mapping. They outlive the panel, which
+  // holds one worker at a time, so a queued message is still shown after switching away and back.
+  const pendingSendsRef = useRef(new Map<string, PendingWorkerSend[]>());
+  const replaceWorker = useCallback((next: WorkerStreamState | null) => {
+    const pendingKey = next ? workerPendingKey(next.nickname, next.mappingId) : "";
+    const pending = next ? pendingSendsRef.current.get(pendingKey) : undefined;
+    if (next && pending) {
+      const reconciled = reconcilePendingSends(next, pending);
+      next = reconciled.state;
+      if (reconciled.pending.length > 0) pendingSendsRef.current.set(pendingKey, reconciled.pending);
+      else pendingSendsRef.current.delete(pendingKey);
+    }
+    workerRef.current = next; setWorkerChat(next);
+  }, []);
   // Mirrors replaceWorker: the ref is what callbacks with no deps read, the state is what
   // renders. Keeping them in one writer is what stops the two disagreeing about the run.
   const applyHistory = useCallback((next: Msg[]) => { historyRef.current = next; setHistory(next); }, []);
@@ -993,7 +1009,11 @@ export function App() {
       const timeline = active?.nickname === target && active.mappingId === mappingId
         ? active
         : beginWorkerSubscription(target, session?.provider ?? "codex", createBrowserUuid(), mappingId);
-      replaceWorker(addOptimisticWorkerMessage(timeline, `to:web:${clientInputId}`, body, Date.now()));
+      const sentAt = Date.now();
+      const pendingKey = workerPendingKey(target, mappingId);
+      const queued = pendingSendsRef.current.get(pendingKey) ?? [];
+      pendingSendsRef.current.set(pendingKey, [...queued, { clientId: `to:web:${clientInputId}`, body, at: sentAt }]);
+      replaceWorker(addOptimisticWorkerMessage(timeline, `to:web:${clientInputId}`, body, sentAt));
     } else if (inputDisplayMode === "ephemeral") {
       push(key, {
         ...(selected === null && redirect && clientInputId ? { id: `web:${clientInputId}` } : {}),
@@ -1001,7 +1021,14 @@ export function App() {
       });
     }
     const removeRejectedOptimisticMessage = () => {
-      if (!target || target !== selected || !clientInputId) return;
+      if (!target || !clientInputId) return;
+      for (const [pendingKey, sends] of pendingSendsRef.current) {
+        const kept = sends.filter((send) => send.clientId !== `to:web:${clientInputId}`);
+        if (kept.length === sends.length) continue;
+        if (kept.length > 0) pendingSendsRef.current.set(pendingKey, kept);
+        else pendingSendsRef.current.delete(pendingKey);
+      }
+      if (target !== selected) return;
       const current = workerRef.current;
       if (current?.nickname === target) replaceWorker(removeOptimisticWorkerMessage(current, `to:web:${clientInputId}`));
     };

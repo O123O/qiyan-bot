@@ -223,6 +223,45 @@ export function removeOptimisticWorkerMessage(state: WorkerStreamState, clientId
   return { ...state, messages: state.messages.filter((message) => !(message.optimistic && message.clientId === clientId)) };
 }
 
+// A message sent from this tab that the worker has not taken in yet. The panel holds one worker
+// at a time and starts another one empty, so the pending bubble would vanish on a switch away and
+// back, then reappear only once the worker consumed it. The owner keeps these per worker and puts
+// back whichever the timeline does not yet show as delivered.
+export interface PendingWorkerSend { clientId: string; body: string; at: number }
+
+export function workerPendingKey(nickname: string, mappingId: string): string {
+  return `${nickname}\u0000${mappingId}`;
+}
+
+// How far a delivered row's time may precede the send that matches it by text (the two clocks
+// differ). Only for rows that came back without the send's client id.
+const PENDING_TEXT_MATCH_SKEW_MS = 60_000;
+
+export function reconcilePendingSends(
+  state: WorkerStreamState,
+  pending: readonly PendingWorkerSend[],
+): { state: WorkerStreamState; pending: PendingWorkerSend[] } {
+  if (pending.length === 0) return { state, pending: [] };
+  const claimed = new Set<string>();
+  const delivered = (send: PendingWorkerSend): boolean => {
+    const byId = state.messages.find((message) => !message.optimistic && message.clientId === send.clientId);
+    if (byId) { claimed.add(byId.id); return true; }
+    const body = send.body.trim();
+    const byText = state.messages.find((message) => !message.optimistic && message.role === "you" && !message.clientId
+      && !claimed.has(message.id) && message.body.trim() === body && message.completedAt >= send.at - PENDING_TEXT_MATCH_SKEW_MS);
+    if (byText) { claimed.add(byText.id); return true; }
+    return false;
+  };
+  const still = pending.filter((send) => !delivered(send));
+  let next = state;
+  for (const send of still) {
+    if (!next.messages.some((message) => message.optimistic && message.clientId === send.clientId)) {
+      next = addOptimisticWorkerMessage(next, send.clientId, send.body, send.at);
+    }
+  }
+  return { state: next, pending: still };
+}
+
 function comparePosition(left: WorkerRowPosition, right: WorkerRowPosition): number {
   return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
 }

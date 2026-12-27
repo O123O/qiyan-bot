@@ -10,6 +10,7 @@ import {
   failWorkerHistory,
   receiveWorkerEvent,
   receiveWorkerState,
+  reconcilePendingSends,
   removeOptimisticWorkerMessage,
   resetWorkerHistory,
   type WorkerEventEnvelope,
@@ -60,6 +61,32 @@ test("a pending send another row merely repeats the text of stays pending", () =
   state = addOptimisticWorkerMessage(state, "send-2", "same text", 10);
   state = applyWorkerSnapshot(state, snapshot([row("u:older", 5, { role: "you", clientId: "send-1", body: "same text" })]));
   assert.deepEqual(state.messages.map((message) => [message.id, message.optimistic]), [["u:older", false], ["optimistic:send-2", true]]);
+});
+
+test("a queued send is shown again when the panel comes back to its worker, until the worker takes it in", () => {
+  const pending = [{ clientId: "to:web:queued", body: "next question", at: 10 }];
+  // Switching away and back starts the worker's panel empty; the send it had not taken comes back.
+  let back = reconcilePendingSends(opened("cursor", { messages: [row("u:old", 5, { role: "you", clientId: "to:web:old", body: "old" })] }), pending);
+  assert.deepEqual(back.state.messages.map((message) => [message.id, message.optimistic]), [["u:old", false], ["optimistic:to:web:queued", true]]);
+  assert.deepEqual(back.pending, pending);
+  // Reconciling again does not add a second bubble.
+  back = reconcilePendingSends(back.state, back.pending);
+  assert.equal(back.state.messages.filter((message) => message.optimistic).length, 1);
+  // Once a page shows it delivered, it is no longer pending and the bubble is the delivered row.
+  const delivered = applyWorkerSnapshot(back.state, snapshot([row("u:new", 20, { role: "you", clientId: "to:web:queued", body: "next question" })]));
+  const settled = reconcilePendingSends(delivered, back.pending);
+  assert.deepEqual(settled.pending, []);
+  assert.deepEqual(settled.state.messages.map((message) => [message.id, message.optimistic]), [["u:old", false], ["u:new", false]]);
+});
+
+test("a delivered row without the send's client id settles it by text, but an older repeat of the text does not", () => {
+  const pending = [{ clientId: "to:web:a", body: "check", at: 100_000 }];
+  const older = opened("cursor", { messages: [row("u:earlier", 10_000, { role: "you", body: "check" })] });
+  assert.deepEqual(reconcilePendingSends(older, pending).pending, pending);
+  const taken = opened("cursor", { messages: [row("u:run", 99_000, { role: "you", body: "check" })] });
+  const settled = reconcilePendingSends(taken, pending);
+  assert.deepEqual(settled.pending, []);
+  assert.deepEqual(settled.state.messages.map((message) => message.id), ["u:run"]);
 });
 
 test("a rejected worker send removes only its optimistic echo", () => {
