@@ -4011,7 +4011,7 @@ export async function buildProductionApp(
         // something `createRemote` builds.
         // The host's stderr in full, which the journal cannot hold: it is token-only, so every
         // line below reaches it as `reason=unknown`. That includes the SDK's own diagnostics --
-        // the only record of why it abandoned a turn (see enableCursorDiagnostics). Named per
+        // the only record of why it abandoned a turn (see configureCursorSdkDefaults). Named per
         // machine: the data directory can be shared over NFS, and two bots appending to and
         // rotating one file would interleave lines and rename each other's logs away.
         cursorHostLog = localCursorDef === undefined
