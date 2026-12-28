@@ -447,7 +447,7 @@ class ResumableAgent extends FakeAgent {
   }
 }
 
-function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitMs?: number): {
+function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitMs?: number, stallCutMs?: number): {
   host: LocalCursorHost; agent: () => ResumableAgent; events: CursorSessionEvent[]; said: string[];
 } {
   const agents: ResumableAgent[] = [];
@@ -462,6 +462,7 @@ function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitM
   const created = new LocalCursorHost(fake, {
     apiKey: "key-1", report: (line) => said.push(line), resumeDelaysMs,
     ...(startWaitMs === undefined ? {} : { startWaitMs }),
+    ...(stallCutMs === undefined ? {} : { stallCutMs }),
   });
   created.subscribe((event) => events.push(event));
   return { host: created, agent: () => agents[0]!, events, said };
@@ -1566,4 +1567,113 @@ test("a steer Cursor queues as a run of its own is recorded as that run's prompt
     assert.deepEqual(lines.map(({ runId, text }) => ({ runId, text })).sort((a, b) => a.runId.localeCompare(b.runId)),
       [{ runId: "run-1", text: "start" }, { runId: "run-followup", text: "queue this too" }]);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+// Polls in small steps, so a test settles the resumed run before it, too, outlasts the limit.
+async function until(condition: () => boolean, ms = 2_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not reached");
+    await tick(1);
+  }
+}
+
+// A run that stops sending anything -- not even failing -- is cut and resumed like a dropped
+// connection: measured, a turn received only Cursor's keep-alives for 75 minutes after its last
+// command, and every message sent to it waited on it until the owner stopped it.
+test("a run silent past the stall limit with nothing open is cancelled and resumed, and told why", async () => {
+  const { host: cursor, agent, events, said } = resumableHost([0, 0, 0], undefined, 40);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  first.push({ type: "tool_call", call_id: "c1", name: "shell", status: "running" } as CursorStreamEvent);
+  first.push({ type: "tool_call", call_id: "c1", name: "shell", status: "completed" } as CursorStreamEvent);
+
+  await until(() => agent().resumes.length > 0);
+  assert.equal(first.cancelled, true, "the silent run is cancelled");
+  assert.equal(agent().resumes.length, 1, "and the turn resumed from its last saved step");
+  assert.deepEqual(agent().sent, ["hello"], "the prompt is not sent again");
+  assert.deepEqual(completions(events), [], "the turn is still running while it resumes");
+  const resumed = agent().resumes[0]!;
+  await until(() => resumed.steers.length > 0);
+  assert.equal(resumed.steers.length, 1);
+  assert.match(resumed.steers[0]!, /^\[system\] QiYan resumed this turn because Cursor stopped responding .*terminal records/u);
+  assert.match(said[0]!, /turn turn-1: Cursor stopped responding \(no event from Cursor for 0 min\); resuming/u);
+
+  resumed.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
+});
+
+test("an open tool call is a real wait: a silent run is never cut while one runs", async () => {
+  const { host: cursor, agent, events } = resumableHost([0], undefined, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  first.push({ type: "tool_call", call_id: "c1", name: "shell", status: "running" } as CursorStreamEvent);
+
+  await tick(150);
+  assert.equal(first.cancelled, false);
+  assert.equal(agent().resumes.length, 0);
+
+  first.push({ type: "tool_call", call_id: "c1", name: "shell", status: "completed" } as CursorStreamEvent);
+  first.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-1", undefined]]);
+});
+
+test("a run whose stream ended but whose result never comes is cut and resumed too", async () => {
+  const { host: cursor, agent, events } = resumableHost([0], undefined, 40);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  first.wait = () => new Promise(() => undefined);
+  first.push({ type: "__end" } as unknown as CursorStreamEvent);
+
+  await until(() => agent().resumes.length > 0);
+  agent().resumes[0]!.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
+});
+
+test("a steer waiting on a run that went silent is released when the run is cut", async () => {
+  const { host: cursor, agent } = resumableHost([0], undefined, 40);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  // Cursor never answers this steer, as it never answered the owner's on the stuck turn.
+  first.steer = () => new Promise(() => undefined);
+  const steer = cursor.steer("s1", "are you stuck?").then(() => "answered", (error: Error) => error.message);
+
+  await tick(5_300);
+  assert.match(await steer, /the turn ended before Cursor confirmed the message/u);
+});
+
+test("a stop returns even when the run does not answer its cancel, and the turn ends interrupted", async () => {
+  const { host: cursor, agent, events } = resumableHost([0], 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  first.cancel = () => new Promise(() => undefined);
+
+  await cursor.interrupt("s1");
+
+  assert.equal(agent().resumes.length, 0, "a stop is not resumed");
+  assert.deepEqual(completions(events), [["turn-1", "interrupted", "run-1", undefined]]);
+});
+
+test("a stall note Cursor queues as a turn of its own is cancelled, not left to run untracked", async () => {
+  const { host: cursor, agent, said } = resumableHost([0], undefined, 40);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  const followUp = new FakeRun({ status: "finished" }, "run-note");
+  agent().next = async (answer) => {
+    const run = answer();
+    run.steer = async (text: string) => { run.steers.push(text); return { outcome: "queued", run: followUp }; };
+    return run;
+  };
+  await cursor.send("s1", "turn-1", "hello");
+
+  await until(() => said.some((line) => /note on the stall was not taken into the resumed run \(queued\)/u.test(line)));
+  agent().resumes[0]!.settle();
+  await until(() => followUp.cancelled);
 });

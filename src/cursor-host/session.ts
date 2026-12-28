@@ -118,6 +118,11 @@ export interface CursorSessionOptions {
   readonly steerGraceMs?: number;
   // The waits before each resume of a turn whose connection dropped; see `consume`.
   readonly resumeDelaysMs?: readonly number[];
+  // How long a run may go without a single event, while no tool call or subagent of it is open,
+  // before it is cut and resumed; see `drain`. Zero turns the watchdog off.
+  readonly stallCutMs?: number;
+  // Cursor's `terminals/` folder for this workspace, named to a turn resumed after a stall.
+  readonly terminalsDir?: string;
   // Told the text of each message that started a run, with the run's id, once Cursor accepts it.
   // Cursor's store keeps the run but not the prompt; see `prompt-log.ts`.
   readonly recordPrompt?: (record: { agentId: string; runId: string; text: string; atMs: number }) => void;
@@ -138,6 +143,20 @@ const MAX_RESUMES = 20;
 // NGHTTP2_INTERNAL_ERROR`. Anything else (a model error, a usage limit, a bad request) fails the
 // turn as before: resuming would only repeat it.
 const DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|repeated resume attempts|connection was interrupted/iu;
+// A run can also stop without failing: measured on omniml-a5 (2026-12-28), a turn ran its last
+// command at 18:38:55 and then received nothing but Cursor's keep-alives for 75 minutes, until the
+// owner stopped it. Nothing ended it -- not a reset, which on HTTP/2 had eventually ended an
+// earlier 12-hour silence of the same worker, and not the SDK's own stall detector, which cannot
+// see this: it is meant to cut a stream that brings only keep-alives for 3x its 30 s limit, but
+// @cursor/sdk 1.7.0 records each keep-alive with `reset("inbound_message", "heartbeat")`, whose
+// third argument -- "this was meaningful activity" -- defaults to true, so every keep-alive also
+// restarts the keep-alives-only clock. Every message sent to the turn meanwhile waited on it.
+//
+// So a run that yields no event at all for this long, while no tool call or subagent of it is
+// open, is cut and resumed from its last saved step like a dropped connection. An open tool call
+// is a real wait (a long command, a `sleep`, a subagent) and is never cut; nothing else Cursor does
+// is silent for this long -- the model's own narration arrives every few seconds while it thinks.
+const STALL_CUT_MS = 20 * 60_000;
 
 // Every ambient Cursor settings layer the SDK knows: project, user, team, mdm, plugins. The SDK
 // fails closed when this is omitted, so a worker would run with none of the machine's Cursor
@@ -173,6 +192,12 @@ export class CursorSession {
   // While a dropped turn waits to be resumed: settles once the resumed run is installed as
   // `run`, or the turn is given up on. A steer waits for it rather than steering the dead run.
   private resuming: Promise<void> | undefined;
+  // Set while `drain` reads a run: gives up on that run at once. A stop or a close uses it when the
+  // run does not end after being cancelled -- a run that stopped answering may not answer that.
+  // Tied to its run, so a stop that arrives late can never give up on the turn after it.
+  private abandonRun: { run: CursorRun; abandon: () => void } | undefined;
+  // An owner steer Cursor queued as a follow-up run of this turn; see `tellResumedAfterStall`.
+  private ownerFollowUpQueued = false;
   // Settles when the CURRENT run's stream ends -- which, for a turn that is then resumed, is
   // well before the turn does. What a steer's "the turn ended" grace counts from.
   private runEnded: Promise<void> | undefined;
@@ -266,6 +291,7 @@ export class CursorSession {
     this.activeUuid = uuid;
     if (run.id) this.options.recordPrompt?.({ agentId: agent.agentId, runId: run.id, text, atMs: sentAt });
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...(run.id ? { runId: run.id } : {}) });
+    this.ownerFollowUpQueued = false;
     this.settling = this.consume(run, uuid);
     return true;
   }
@@ -322,6 +348,7 @@ export class CursorSession {
     if (outcome === "revert_to_followup") return { outcome: "resend" };
     // The object form. Checking it as a string would take the wrong branch silently.
     if (typeof outcome === "object" && outcome !== null && outcome.outcome === "queued") {
+      this.ownerFollowUpQueued = true;
       const followUp = (outcome.run as { id?: unknown } | undefined)?.id;
       // Queued as a run of its own: that run starts with this text, which its stream will not
       // record, so it is written down like any prompt that starts a run.
@@ -357,8 +384,21 @@ export class CursorSession {
     await this.startedOrGaveUp();
     const run = this.run;
     if (!run) return;
-    await run.cancel();
-    await this.settling;
+    await this.cancelBounded(run);
+  }
+
+  // Cancels the run and waits for its turn to settle, each for at most `startWaitMs`; a run that
+  // has not ended by then is abandoned, which settles the turn as interrupted.
+  private async cancelBounded(run: CursorRun): Promise<void> {
+    const wait = this.options.startWaitMs ?? START_WAIT_MS;
+    // Captured first: by the time the cancel answers, a new turn may have its own.
+    const settling = this.settling;
+    await within(run.cancel().catch(() => undefined), wait);
+    if (!settling) return;
+    if (await within(settling.then(() => true, () => true), wait) === undefined) {
+      if (this.abandonRun?.run === run) this.abandonRun.abandon();
+      await settling.catch(() => undefined);
+    }
   }
 
   status(): CursorSessionStatus {
@@ -394,7 +434,7 @@ export class CursorSession {
     // Cancel before waiting: an uncancelled run settles on its own schedule, and a close that
     // waited for it would be unbounded. The turn settles as interrupted either way, which is
     // what a caller waiting on it has to be told.
-    if (this.run) await this.run.cancel().catch(() => undefined);
+    if (this.run) await this.cancelBounded(this.run);
     await this.settling?.catch(() => undefined);
     this.emit({ type: "session/closed", sessionId: this.options.sessionId, at: this.now });
     this.listeners.clear();
@@ -418,25 +458,35 @@ export class CursorSession {
       let thrown: string | undefined;
       for (;;) {
         let dropped: string | undefined;
+        let stalled: string | undefined;
         let streamed = false;
         let endRun!: () => void;
         this.runEnded = new Promise<void>((resolve) => { endRun = resolve; });
         try {
-          for await (const event of run.stream()) {
-            streamed = true;
-            this.project(event);
-          }
-          const outcome = await run.wait();
-          result = outcome as Record<string, unknown>;
-          status = terminalStatus(outcome.status);
-          failure = undefined;
-          if (status === "failed") {
-            const message = outcome.error?.message;
-            failure = {
-              ...(typeof message === "string" && message.length > 0 ? { reason: message } : {}),
-              ...(typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}),
-            };
-            if (typeof message === "string" && DROPPED_CONNECTION.test(message)) dropped = message;
+          const drained = await this.drain(run, () => { streamed = true; });
+          if ("stalledMs" in drained) {
+            // Not a result: the run never ended. It is cancelled without waiting -- a run that
+            // stopped answering may not answer the cancel either -- and continued like a drop.
+            void run.cancel().catch(() => undefined);
+            status = "failed";
+            result = undefined;
+            stalled = `no event from Cursor for ${Math.round(drained.stalledMs / 60_000)} min`;
+            // The reason the turn fails with if it cannot be resumed; a stop makes it interrupted.
+            failure = { reason: `Cursor stopped responding (${stalled})` };
+            dropped = stalled;
+          } else {
+            const outcome = drained.outcome;
+            result = outcome as Record<string, unknown>;
+            status = terminalStatus(outcome.status);
+            failure = undefined;
+            if (status === "failed") {
+              const message = outcome.error?.message;
+              failure = {
+                ...(typeof message === "string" && message.length > 0 ? { reason: message } : {}),
+                ...(typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}),
+              };
+              if (typeof message === "string" && DROPPED_CONNECTION.test(message)) dropped = message;
+            }
           }
         } catch (error) {
           status = this.closed ? "interrupted" : "failed";
@@ -452,7 +502,7 @@ export class CursorSession {
           let resumed!: () => void;
           this.resuming = new Promise<void>((resolve) => { resumed = resolve; });
           try {
-            next = await this.resumeDropped(uuid, dropped, inARow, total);
+            next = await this.resumeDropped(uuid, dropped, inARow, total, stalled === undefined ? "dropped" : "stalled");
           } finally {
             // Given up: no run is left to steer, so a waiting steer finds the turn idle.
             if (!next) this.run = undefined;
@@ -470,6 +520,13 @@ export class CursorSession {
           }
           break;
         }
+        // The cut run's subagents ended with it, and their "completed" frames will never come; one
+        // left in the set would keep the watchdog off for the rest of the turn.
+        if (this.tasks.size > 0) {
+          this.tasks.clear();
+          this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [] });
+        }
+        if (stalled !== undefined) this.tellResumedAfterStall(next.run, uuid, stalled);
         thrown = undefined;
         inARow = next.inARow;
         total = next.total;
@@ -503,8 +560,9 @@ export class CursorSession {
   // A stop or a close cuts short both the wait and a `resumeTurn` call still in flight -- the
   // same network that dropped the turn can leave that call unanswered, and a stop must not wait
   // on it. A run that arrives after being given up on is cancelled.
-  private async resumeDropped(uuid: string, reason: string, inARow: number, total: number):
+  private async resumeDropped(uuid: string, reason: string, inARow: number, total: number, cause: "dropped" | "stalled"):
     Promise<{ run: CursorRun; inARow: number; total: number } | undefined> {
+    const what = cause === "stalled" ? "Cursor stopped responding" : "connection to Cursor dropped";
     const agent = this.agent;
     const delays = this.options.resumeDelaysMs ?? RESUME_DELAYS_MS;
     const stopped = new Promise<"stopped">((resolve) => { this.wakeResume = () => resolve("stopped"); });
@@ -521,12 +579,12 @@ export class CursorSession {
         total += 1;
         this.emit({
           type: "session/notice", sessionId: this.options.sessionId, at: this.now,
-          message: `turn ${uuid}: connection to Cursor dropped (${reason}); resuming from the last saved step in ${delay / 1000}s (attempt ${inARow} of ${delays.length}, ${total} this turn)`,
+          message: `turn ${uuid}: ${what} (${reason}); resuming from the last saved step in ${delay / 1000}s (attempt ${inARow} of ${delays.length}, ${total} this turn)`,
         });
         // The live status line, so the owner sees why the worker went quiet.
         this.emit({
           type: "content/thinking", sessionId: this.options.sessionId, at: this.now,
-          text: `Connection to Cursor dropped; resuming in ${delay / 1000}s (attempt ${inARow} of ${delays.length})`,
+          text: `${what[0]!.toUpperCase()}${what.slice(1)}; resuming in ${delay / 1000}s (attempt ${inARow} of ${delays.length})`,
         });
         if (await within(stopped, delay) === "stopped" || stopping()) return undefined;
         if (abandoned) {
@@ -559,6 +617,99 @@ export class CursorSession {
     } finally {
       this.wakeResume = undefined;
     }
+  }
+
+  // Reads a run to its end, or gives up on it once it has been silent for `stallCutMs` with
+  // nothing of its own open (see `STALL_CUT_MS`). The silence is measured from the last event of
+  // any kind, and through `wait()` as well as the stream: a run whose stream ended but whose result
+  // never comes is just as stuck, and the owner's messages wait on it just the same.
+  private async drain(run: CursorRun, onEvent: () => void):
+    Promise<{ outcome: Awaited<ReturnType<CursorRun["wait"]>> } | { stalledMs: number }> {
+    const limit = this.options.stallCutMs ?? STALL_CUT_MS;
+    const openCalls = new Set<string>();
+    let lastEventAt = this.now;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Unref'd: a watch on a run must never be what keeps the process alive.
+    const arm = (check: () => void, ms: number): void => { timer = setTimeout(check, ms); timer.unref?.(); };
+    const stalled = new Promise<{ stalledMs: number }>((resolve) => {
+      if (!(limit > 0)) return;
+      const check = (): void => {
+        const quiet = this.now - lastEventAt;
+        // A tool call or a subagent can legitimately run for hours without the run saying a word.
+        if (openCalls.size > 0 || this.tasks.size > 0) { arm(check, limit); return; }
+        if (quiet < limit) { arm(check, limit - quiet); return; }
+        resolve({ stalledMs: quiet });
+      };
+      arm(check, limit);
+    });
+    const abandoned = new Promise<{ stalledMs: number }>((resolve) => {
+      this.abandonRun = { run, abandon: () => resolve({ stalledMs: this.now - lastEventAt }) };
+    });
+    const gaveUp = Promise.race([stalled, abandoned]);
+    // A call's frames repeat ("running" at least twice before "completed"), so one that already
+    // ended is remembered: a late repeat must not reopen it and keep the watchdog off for good.
+    const endedCalls = new Set<string>();
+    const events = run.stream()[Symbol.asyncIterator]();
+    let streamDone = false;
+    try {
+      for (;;) {
+        const next = await Promise.race([events.next(), gaveUp]);
+        if ("stalledMs" in next) return next;
+        if (next.done) { streamDone = true; break; }
+        lastEventAt = this.now;
+        const event = next.value;
+        if (event.type === "tool_call" && typeof event.call_id === "string") {
+          const status = typeof event.status === "string" ? event.status : "running";
+          if (status !== "running") { openCalls.delete(event.call_id); endedCalls.add(event.call_id); }
+          else if (!endedCalls.has(event.call_id)) openCalls.add(event.call_id);
+        }
+        onEvent();
+        this.project(event);
+      }
+      return await Promise.race([run.wait().then((value) => ({ outcome: value })), gaveUp]);
+    } finally {
+      clearTimeout(timer);
+      this.abandonRun = undefined;
+      if (!streamDone) void Promise.resolve(events.return?.()).catch(() => undefined);
+    }
+  }
+
+  // A run resumed after a stall continues from its last SAVED step, and on the turn that prompted
+  // this the saves had stopped minutes before the run did: the resumed model did not remember
+  // three commands it had run, and explained the gap by inventing one that "hung until your message
+  // interrupted it". It is told what happened and where its commands' outcomes are recorded.
+  //
+  // Best-effort and not awaited: a note that cannot be delivered costs the model this context,
+  // never the turn.
+  private tellResumedAfterStall(run: CursorRun, uuid: string, reason: string): void {
+    if (typeof run.steer !== "function") return;
+    const where = this.options.terminalsDir === undefined
+      ? "Cursor's terminal records for this workspace"
+      : `the terminal records in ${this.options.terminalsDir} (newest files first)`;
+    const note = `[system] QiYan resumed this turn because Cursor stopped responding (${reason}). `
+      + "You are continuing from your last saved step, so your most recent steps may be missing from your memory. "
+      + `Before redoing or reporting on any command, check how it actually ended in ${where}.`;
+    void run.steer(note).then((outcome) => {
+      if (outcome === "complete_delivered") return;
+      // Queued means Cursor will run the note as a turn of its own once this one ends -- a turn
+      // QiYan never started and would not follow, which the owner's next message would then collide
+      // with. Cancelled when Cursor names it; said either way.
+      // Decided when the resumed run ends, not now: an owner message queued meanwhile may share
+      // the note's follow-up run, and that message has been reported as on its way.
+      if (typeof outcome === "object" && outcome.outcome === "queued") {
+        const followUp = outcome.run as Partial<CursorRun> | undefined;
+        const ended = this.runEnded ?? Promise.resolve();
+        if (typeof followUp?.cancel === "function") {
+          void ended.then(() => {
+            if (!this.ownerFollowUpQueued) void followUp.cancel!().catch(() => undefined);
+          });
+        }
+      }
+      this.emit({
+        type: "session/notice", sessionId: this.options.sessionId, at: this.now,
+        message: `turn ${uuid}: the note on the stall was not taken into the resumed run (${typeof outcome === "object" ? outcome.outcome : String(outcome)})`,
+      });
+    }, () => undefined);
   }
 
   private project(event: CursorStreamEvent): void {
