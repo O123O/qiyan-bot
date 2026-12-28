@@ -33,14 +33,24 @@ export async function loadCursorSdk(importer: () => Promise<unknown>): Promise<C
   return sdk as CursorSdk;
 }
 
-// Turns on the SDK's diagnostic logs, so a turn it abandons says why on stderr -- which the parent
-// keeps (see `cursorHostDiagnosticsLog`). Without them, a turn the SDK gave up on after repeated
-// stream failures recorded only "Agent turn stopped after repeated resume attempts made no
-// progress", with the failure kind and request ids of the attempts dropped. An SDK without the
-// switch is still served: the diagnostics are for the operator, not something a turn depends on.
-export function enableCursorDiagnostics(sdk: CursorSdk): boolean {
+// The SDK's process-wide defaults, set once before any agent is made. An SDK without the switch
+// is still served: neither setting is something a turn cannot run without.
+//
+// `diagnosticLogs`: a turn the SDK abandons says why on stderr -- which the parent keeps (see
+// `cursorHostDiagnosticsLog`). Without them, a turn the SDK gave up on after repeated stream
+// failures recorded only "Agent turn stopped after repeated resume attempts made no progress",
+// with the failure kind and request ids of the attempts dropped.
+//
+// `useHttp1ForAgent`: over HTTP/2, once an agent's saved conversation grows past roughly 45-60 KB
+// (it grows with every message and tool step, and compaction does not shrink it), Cursor resets
+// the stream with NGHTTP2_INTERNAL_ERROR right after the turn ends and the turn's final checkpoint
+// never arrives. The next turn then starts from the one before, so the agent forgets its own last
+// answer and answers old questions again. Reproduced with the bare SDK and no QiYan in the process,
+// on local disk and NFS alike; over HTTP/1.1 the same growth kept every checkpoint. Turns are
+// slower, which is the price of not losing them.
+export function configureCursorSdkDefaults(sdk: CursorSdk): boolean {
   if (typeof sdk.configureCursorSdk !== "function") return false;
-  sdk.configureCursorSdk({ local: { diagnosticLogs: true } });
+  sdk.configureCursorSdk({ local: { diagnosticLogs: true, useHttp1ForAgent: true } });
   return true;
 }
 

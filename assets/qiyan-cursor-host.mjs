@@ -1903,9 +1903,9 @@ async function loadCursorSdk(importer) {
   }
   return sdk;
 }
-function enableCursorDiagnostics(sdk) {
+function configureCursorSdkDefaults(sdk) {
   if (typeof sdk.configureCursorSdk !== "function") return false;
-  sdk.configureCursorSdk({ local: { diagnosticLogs: true } });
+  sdk.configureCursorSdk({ local: { diagnosticLogs: true, useHttp1ForAgent: true } });
   return true;
 }
 async function readCursorApiKey(path = CURSOR_SDK_AUTH_PATH, env = process.env) {
@@ -1979,8 +1979,8 @@ function parseCursorHostArgs(argv) {
 }
 async function serveCursorHost(options, io) {
   const sdk = await loadCursorSdk(() => importCursorModule(options.sdkPath));
-  if (!enableCursorDiagnostics(sdk)) {
-    process.stderr.write("qiyan-cursor-host: this @cursor/sdk has no configureCursorSdk; its diagnostic logs stay off\n");
+  if (!configureCursorSdkDefaults(sdk)) {
+    process.stderr.write("qiyan-cursor-host: this @cursor/sdk has no configureCursorSdk; its diagnostic logs stay off and it stays on HTTP/2\n");
   }
   const sqlitePath = cursorSqliteSpecifier(options.sdkPath);
   const { apiKey } = await readCursorApiKey();

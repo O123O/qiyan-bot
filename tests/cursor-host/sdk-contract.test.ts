@@ -65,12 +65,14 @@ test("an agent's identity is `agentId`, not `id`", { skip }, async () => {
     "SDKAgent must declare agentId; reading `id` returned undefined from every real agent");
 });
 
-test("diagnostic logs are switched on through `configureCursorSdk({ local: { diagnosticLogs } })`", { skip }, async () => {
+test("diagnostic logs and HTTP/1.1 are switched on through `configureCursorSdk({ local: { diagnosticLogs, useHttp1ForAgent } })`", { skip }, async () => {
   const index = await declaration("index.d.ts");
   assert.match(index, /\bconfigureCursorSdk\b/u, "the switch must be exported from the entry the host imports");
   const config = await declaration("sdk-config.d.ts");
   assert.match(config, /local\?:\s*\{[\s\S]*diagnosticLogs\?:\s*boolean/u,
-    "without it, a turn the SDK abandons records no reason (see enableCursorDiagnostics)");
+    "without it, a turn the SDK abandons records no reason (see configureCursorSdkDefaults)");
+  assert.match(config, /local\?:\s*\{[\s\S]*useHttp1ForAgent\?:\s*boolean/u,
+    "without it, a long agent loses each turn's final checkpoint over HTTP/2 (see configureCursorSdkDefaults)");
 });
 
 test("a failed run carries its error as `error: { message, code? }`", { skip }, async () => {

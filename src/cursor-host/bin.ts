@@ -15,7 +15,7 @@ import { PLUGIN_PROTOCOL_VERSION } from "../plugins/manifest.ts";
 import { LocalCursorHost, type OpenCursorSessionRequest } from "./host.ts";
 import {
   loadCursorSdk, loadCursorLocalStore, cursorSqliteSpecifier, importCursorModule, readCursorApiKey,
-  enableCursorDiagnostics,
+  configureCursorSdkDefaults,
 } from "./requirements.ts";
 
 export interface CursorHostBinOptions {
@@ -49,8 +49,8 @@ export async function serveCursorHost(
   io: { write(line: string): void; input: AsyncIterable<string> },
 ): Promise<void> {
   const sdk = await loadCursorSdk(() => importCursorModule(options.sdkPath));
-  if (!enableCursorDiagnostics(sdk)) {
-    process.stderr.write("qiyan-cursor-host: this @cursor/sdk has no configureCursorSdk; its diagnostic logs stay off\n");
+  if (!configureCursorSdkDefaults(sdk)) {
+    process.stderr.write("qiyan-cursor-host: this @cursor/sdk has no configureCursorSdk; its diagnostic logs stay off and it stays on HTTP/2\n");
   }
   const sqlitePath = cursorSqliteSpecifier(options.sdkPath);
   const { apiKey } = await readCursorApiKey();
