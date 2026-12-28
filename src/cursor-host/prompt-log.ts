@@ -32,8 +32,14 @@ export function cursorPromptLogPath(input: {
   readonly workspaceRef: string;
   readonly root: string;
 }): string {
-  const slug = input.workspaceRef.replace(/[^a-zA-Z0-9]/gu, "-").replace(/-+/gu, "-").replace(/^-+|-+$/gu, "");
-  return join(input.root, slug, "qiyan-prompts", `${input.agentId}.jsonl`);
+  return join(cursorProjectDir(input.root, input.workspaceRef), "qiyan-prompts", `${input.agentId}.jsonl`);
+}
+
+// `<root>/<slug>`: the folder Cursor keeps for one workspace, which also holds its `terminals/`
+// records of every command an agent there ran.
+export function cursorProjectDir(root: string, workspaceRef: string): string {
+  const slug = workspaceRef.replace(/[^a-zA-Z0-9]/gu, "-").replace(/-+/gu, "-").replace(/^-+|-+$/gu, "");
+  return join(root, slug);
 }
 
 export function defaultPromptLogRoot(): string {
