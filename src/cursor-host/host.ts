@@ -11,8 +11,7 @@ import {
   type CursorHistoryTurn, type CursorTranscriptExchange, type LocalAgentStoreLike,
 } from "./history.ts";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { appendPromptRecord, cursorProjectDir, cursorPromptLogPath, readPromptLog } from "./prompt-log.ts";
+import { appendPromptRecord, cursorPromptLogPath, readPromptLog } from "./prompt-log.ts";
 import {
   CursorSession, type CursorSessionEvent, type CursorSessionStatus, type CursorSteerResult,
 } from "./session.ts";
@@ -146,7 +145,7 @@ export interface CursorHostOptions {
   readonly startWaitMs?: number;
   readonly steerGraceMs?: number;
   readonly resumeDelaysMs?: readonly number[];
-  readonly stallCutMs?: number;
+  readonly steerHandoffMs?: number;
   // Where the per-agent prompt logs live (`prompt-log.ts`). Unset, no log is written or read --
   // which is what keeps a test's host from writing into the real `~/.cursor/projects`.
   readonly promptLogRoot?: string;
@@ -209,10 +208,7 @@ export class LocalCursorHost {
       ...(this.options.startWaitMs === undefined ? {} : { startWaitMs: this.options.startWaitMs }),
       ...(this.options.steerGraceMs === undefined ? {} : { steerGraceMs: this.options.steerGraceMs }),
       ...(this.options.resumeDelaysMs === undefined ? {} : { resumeDelaysMs: this.options.resumeDelaysMs }),
-      ...(this.options.stallCutMs === undefined ? {} : { stallCutMs: this.options.stallCutMs }),
-      ...(this.options.promptLogRoot === undefined
-        ? {}
-        : { terminalsDir: join(cursorProjectDir(this.options.promptLogRoot, request.cwd), "terminals") }),
+      ...(this.options.steerHandoffMs === undefined ? {} : { steerHandoffMs: this.options.steerHandoffMs }),
       recordPrompt: (record) => {
         const path = this.promptLogPath(record.agentId, request.cwd);
         if (path === undefined) return;
