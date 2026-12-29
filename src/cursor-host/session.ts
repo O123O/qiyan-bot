@@ -171,7 +171,9 @@ const STEER_HANDOFF_MS = 5 * 60_000;
 // the resumed run re-executes the pending `AwaitShell` from zero. Measured on omniml-a5
 // (2026-12-29): a 110-minute `AwaitShell` whose stream was closed every 14-73 minutes never
 // finished; the SDK reconnected 10 times in 7 hours, each time back into the same wait, and then
-// gave up, failing the turn. Such a run is continued instead as a new run with `LOST_WAIT_NOTE`,
+// gave up, failing the turn. The silence counts up to the run's first reported reconnect, not its
+// end, so a busy run whose network went away for a while is resumed as before. A lost wait is
+// continued instead as a new run with `LOST_WAIT_NOTE`,
 // which tells the model the wait was lost -- what the owner would otherwise have to do by hand.
 const LOST_WAIT_MS = 10 * 60_000;
 const LOST_WAIT_NOTE = "[QiYan] The connection to Cursor kept dropping while you waited without output "
@@ -247,6 +249,10 @@ export class CursorSession {
   // How long the run `drain` last read had been silent when it ended, with no tool call or
   // subagent of it open; zero when one was. See `LOST_WAIT_MS`.
   private lastRunQuietMs = 0;
+  // When the run being drained first reported reconnecting since it last sent anything. Silence
+  // is measured up to here, not to the run's end: a run that was busy when its network went away
+  // was not waiting, however long the SDK then spent retrying before it gave up.
+  private reconnectingSince: number | undefined;
   // Settles when the CURRENT run's stream ends -- which, for a turn that is then resumed, is
   // well before the turn does. What a steer's "the turn ended" grace counts from.
   private runEnded: Promise<void> | undefined;
@@ -268,7 +274,13 @@ export class CursorSession {
     // ("Not persisted. Pass it again on `Agent.resume`"), so a resume that omitted them would
     // reopen the conversation with different ambient context and different tools than the turn
     // that created it — a difference nothing downstream could observe.
-    const local = { cwd: this.options.cwd, settingSources: CURSOR_SETTING_SOURCES };
+    // The reconnects of whatever run is being drained; see `reconnectingSince`.
+    const local = {
+      cwd: this.options.cwd, settingSources: CURSOR_SETTING_SOURCES,
+      onConnectionStateChange: (state: { state: string }) => {
+        if (state.state === "reconnecting") this.reconnectingSince ??= this.now;
+      },
+    };
     // Inline, per session. The alternative is writing `.cursor/mcp.json` into the user's own
     // repository, which is not QiYan's file to create.
     const mcp = this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {};
@@ -792,6 +804,9 @@ export class CursorSession {
   private async drain(run: CursorRun, onEvent: () => void):
     Promise<{ outcome: Awaited<ReturnType<CursorRun["wait"]>> } | { abandoned: true } | { handoff: Handoff }> {
     const limit = this.options.steerHandoffMs ?? STEER_HANDOFF_MS;
+    // Reset first, so a run whose stream cannot even be opened is never judged by the last one.
+    this.lastRunQuietMs = 0;
+    this.reconnectingSince = undefined;
     const openCalls = new Set<string>();
     let lastEventAt = this.now;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -835,6 +850,7 @@ export class CursorSession {
         if ("handoff" in next || "abandoned" in next) return next;
         if (next.done) { streamDone = true; break; }
         lastEventAt = this.now;
+        this.reconnectingSince = undefined;
         const event = next.value;
         if (event.type === "tool_call" && typeof event.call_id === "string") {
           const status = typeof event.status === "string" ? event.status : "running";
@@ -848,7 +864,8 @@ export class CursorSession {
     } finally {
       clearTimeout(timer);
       this.abandonRun = undefined;
-      this.lastRunQuietMs = openCalls.size === 0 && this.tasks.size === 0 ? this.now - lastEventAt : 0;
+      this.lastRunQuietMs = openCalls.size === 0 && this.tasks.size === 0
+        ? Math.max(0, (this.reconnectingSince ?? this.now) - lastEventAt) : 0;
       if (!streamDone) void Promise.resolve(events.return?.()).catch(() => undefined);
     }
   }

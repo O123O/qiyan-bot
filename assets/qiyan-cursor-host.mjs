@@ -949,6 +949,10 @@ var CursorSession = class {
   // How long the run `drain` last read had been silent when it ended, with no tool call or
   // subagent of it open; zero when one was. See `LOST_WAIT_MS`.
   lastRunQuietMs = 0;
+  // When the run being drained first reported reconnecting since it last sent anything. Silence
+  // is measured up to here, not to the run's end: a run that was busy when its network went away
+  // was not waiting, however long the SDK then spent retrying before it gave up.
+  reconnectingSince;
   // Settles when the CURRENT run's stream ends -- which, for a turn that is then resumed, is
   // well before the turn does. What a steer's "the turn ended" grace counts from.
   runEnded;
@@ -965,7 +969,13 @@ var CursorSession = class {
   // continues its own conversation instead of starting a second one beside it.
   async open() {
     if (this.agent) return this.status();
-    const local = { cwd: this.options.cwd, settingSources: CURSOR_SETTING_SOURCES };
+    const local = {
+      cwd: this.options.cwd,
+      settingSources: CURSOR_SETTING_SOURCES,
+      onConnectionStateChange: (state) => {
+        if (state.state === "reconnecting") this.reconnectingSince ??= this.now;
+      }
+    };
     const mcp = this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {};
     this.agent = this.options.agentId === void 0 ? await this.sdk.Agent.create({
       apiKey: this.options.apiKey,
@@ -1448,6 +1458,8 @@ var CursorSession = class {
   // result never comes holds the owner's message just the same.
   async drain(run, onEvent) {
     const limit = this.options.steerHandoffMs ?? STEER_HANDOFF_MS;
+    this.lastRunQuietMs = 0;
+    this.reconnectingSince = void 0;
     const openCalls = /* @__PURE__ */ new Set();
     let lastEventAt = this.now;
     let timer;
@@ -1495,6 +1507,7 @@ var CursorSession = class {
           break;
         }
         lastEventAt = this.now;
+        this.reconnectingSince = void 0;
         const event = next.value;
         if (event.type === "tool_call" && typeof event.call_id === "string") {
           const status = typeof event.status === "string" ? event.status : "running";
@@ -1510,7 +1523,7 @@ var CursorSession = class {
     } finally {
       clearTimeout(timer);
       this.abandonRun = void 0;
-      this.lastRunQuietMs = openCalls.size === 0 && this.tasks.size === 0 ? this.now - lastEventAt : 0;
+      this.lastRunQuietMs = openCalls.size === 0 && this.tasks.size === 0 ? Math.max(0, (this.reconnectingSince ?? this.now) - lastEventAt) : 0;
       if (!streamDone) void Promise.resolve(events.return?.()).catch(() => void 0);
     }
   }

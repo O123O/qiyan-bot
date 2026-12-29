@@ -110,6 +110,12 @@ export interface CursorAgent {
 export interface CursorLocalAgentOptions {
   cwd: string;
   settingSources?: readonly string[];
+  // Told when a run's transport retry changes state. "reconnecting" comes when the SDK commits to
+  // a retry that is not immediate -- the first retry of a run is immediate and is not reported --
+  // and "connected" once a retried attempt makes progress, which includes the server re-issuing
+  // a tool call already in flight. A healthy run, however long its tool call, reports neither.
+  // Not persisted by the SDK: passed on create and on resume alike.
+  onConnectionStateChange?: (state: { state: "connected" } | { state: "reconnecting"; attempt: number }) => void;
 }
 
 // One row of `Agent.list`. `archived` is documented as "undefined on older shapes", so an
