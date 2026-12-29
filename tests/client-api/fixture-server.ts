@@ -3,7 +3,7 @@ import { createWebServer } from "../../src/webui/web-server.ts";
 import { createWorkerStream } from "../../src/webui/worker-stream.ts";
 import type { OwnerConversationMessage, WebReadsDeps } from "../../src/webui/web-reads.ts";
 import type { WorkerHistoryMessage } from "../../src/webui/worker-history-reader.ts";
-import { mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -99,8 +99,15 @@ export async function fixture(
     },
   };
   const dir = await mkdtemp(join(tmpdir(), "qiyan-fixture-"));
+  const project = join(dir, "workspace");
+  await mkdir(join(project, "private-data"), { recursive: true });
+  await writeFile(join(project, "Notes.md"), "# Release notes\nA project preview.");
+  await copyFile("assets/brand/qiyan-logo.png", join(project, "logo.png"));
+  await writeFile(join(project, "report.pdf"), samplePdf());
+  worker.project_dir = project;
   const server = createWebServer({
-    deviceFile: join(dir, "linked-devices.json"),
+    deviceFile: join(project, "private-data", "linked-devices.json"),
+    pushAndroidPath: join(project, "android-settings.json"),
     ...(push ? { push } : {}),
     uploads: { dir, maxBytes: 1024 * 1024, ttlMs: 60000 },
     token,
@@ -109,7 +116,11 @@ export async function fixture(
     reads,
     host: "127.0.0.1",
     staticDir: process.env.QIYAN_TEST_WEBUI_DIR ?? "assets/webui",
-    files: { fileTarget: () => undefined, projectDir: () => undefined, maxFileBytes: 1 },
+    files: {
+      fileTarget: (name) => name === "mobile" ? { transport: "local", projectDir: project } : undefined,
+      projectDir: (name) => name === "mobile" ? project : undefined,
+      maxFileBytes: 4 * 1024 * 1024,
+    },
     openGoalAdmission() {},
     closeGoalAdmission() {},
     async waitForGoalControls() {},
@@ -189,4 +200,22 @@ if (import.meta.main) {
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => void Promise.all(servers.map((server) => server.stop())));
   }
+}
+
+// Two small pages with different content for native PDF rendering tests.
+function samplePdf() {
+  const page = (stream: number) =>
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 440] /Contents ${stream} 0 R >>`;
+  const fill = (rgb: string) => {
+    const data = `${rgb} rg 20 20 280 400 re f\n`;
+    return `<< /Length ${data.length} >>\nstream\n${data}endstream`;
+  };
+  let pdf = "%PDF-1.4\n";
+  const entries = ["0000000000 65535 f "];
+  for (const part of ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>",
+    page(5), page(6), fill("0 0.2 0.4"), fill("0.9 0.3 0.1")]) {
+    entries.push(String(pdf.length).padStart(10, "0") + " 00000 n ");
+    pdf += `${entries.length - 1} 0 obj\n${part}\nendobj\n`;
+  }
+  return pdf + `xref\n0 7\n${entries.join("\n")}\ntrailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF\n`;
 }

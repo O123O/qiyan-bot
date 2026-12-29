@@ -37,11 +37,20 @@ HTTP uses `/api/v1/conversations` for the list. A path ID is `qiyan` or `worker:
 | --- | --- | --- |
 | GET | /rows | subscriptionId, before and optional limit from 1 to 50 |
 | GET | /turns/{turnId}/trace | subscriptionId |
+| POST | /preview | Current mappingId and path, control access required |
 | POST | /messages | clientId as UUID and text |
 | POST | /interrupt | Empty body |
 | POST | /goal | Worker only. requestId as UUID, action, and objective for set |
 
 The server parses `@nickname` for assistant input. A POST body is limited to 256 KiB. HTTP errors include an error object with code and message. A stale cursor calls for a WebSocket refresh. An unavailable history read can be retried. Attention messages are independent of conversation sequence numbers. They support optional short-term replay as described below.
+
+## File previews
+
+Send a JSON object such as `{"mappingId":"current-mapping","path":"docs/report.pdf"}` to the conversation preview route. Use the actual mapping from the current conversation. A worker resolves relative paths inside its project on the configured host. An absolute path must be inside that project or identify a server-named file in the upload store. The assistant accepts only uploads. Remote projects require the existing SSH connection and Linux tools including `realpath`, `/proc` and GNU `base64`.
+
+Grant control access only to trusted devices. They can request files even when the conversation has no link to them. The server rejects traversal, hidden paths, symlinks and common credential filenames. Local reads exclude configured Firebase files and QiYan's private data directory except for uploads. Keep other secrets outside project roots. Device credentials cannot open the Web UI's owner-only raw route.
+
+The response includes `kind`, `content` and `truncated`. UTF-8 text is clipped at a character boundary within 128 KiB. Images, PDFs and supported archives or office files return base64 content as `image`, `pdf` or `file` up to 4 MiB before encoding. A lower server limit takes precedence. A changed mapping returns 409, an oversized binary returns 413 and unsupported binary data returns 415. Clients should clear previews when switching servers or sessions.
 
 ## Verification
 

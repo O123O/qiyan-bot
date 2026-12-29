@@ -143,7 +143,10 @@ export const goalBody = z.discriminatedUnion("action", [
 ]);
 export const page = z.object({ ...paging, rows: z.array(row) });
 export type Page = z.infer<typeof page>;
+export const previewBody = z.object({ mappingId: id, path: z.string().min(1).max(2048) }).strict();
 export const wire = z.union([
+  previewBody,
+  z.object({ kind: z.enum(["text", "image", "pdf", "file"]), content: z.string(), truncated: z.boolean() }),
   command,
   event,
   sendBody,

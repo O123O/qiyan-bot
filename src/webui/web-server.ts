@@ -424,6 +424,13 @@ export function createWebServer(options: WebServerOptions): WebServer {
       }
       if (device && !devices?.authorize(request.headers.authorization)) { json(response, 401, {error:{code:"unauthorized",message:"Device session ended."}}); return; }
       const result = await api.http(request.method ?? "", url, body);
+      if (url.pathname.endsWith("/preview")) {
+        response.setHeader("cache-control", "no-store");
+        if (device && !devices?.authorize(request.headers.authorization)) {
+          json(response, 401, { error: { code: "unauthorized", message: "Device session ended." } });
+          return;
+        }
+      }
       json(response, result.status, result.body);
       return;
     }
