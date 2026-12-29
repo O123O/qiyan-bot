@@ -1,6 +1,6 @@
 # Testing the v1 conversation API
 
-The Android preview uses the Web UI listener, a per-device sign-in and a separate WebSocket connection. The browser still uses the legacy conversation protocol. Both transports share the worker notification stream and native history readers. The Web UI's current wire protocol is still available for older tabs.
+The Android preview uses the Web UI listener, a per-device sign-in and a separate WebSocket connection. The browser uses the legacy conversation protocol for chat and shares the v1 file preview endpoint with native clients. Both transports share the worker notification stream and native history readers. The Web UI's current wire protocol is still available for older tabs.
 
 ## Server setup
 
@@ -37,7 +37,7 @@ HTTP uses `/api/v1/conversations` for the list. A path ID is `qiyan` or `worker:
 | --- | --- | --- |
 | GET | /rows | subscriptionId, before and optional limit from 1 to 50 |
 | GET | /turns/{turnId}/trace | subscriptionId |
-| POST | /preview | Current mappingId and path, control access required |
+| GET | /preview | Current mappingId and path, optional download=1. Owner or control access required |
 | POST | /messages | clientId as UUID and text |
 | POST | /interrupt | Empty body |
 | POST | /goal | Worker only. requestId as UUID, action, and objective for set |
@@ -46,11 +46,16 @@ The server parses `@nickname` for assistant input. A POST body is limited to 256
 
 ## File previews
 
-Send a JSON object such as `{"mappingId":"current-mapping","path":"docs/report.pdf"}` to the conversation preview route. Use the actual mapping from the current conversation. A worker resolves relative paths inside its project on the configured host. An absolute path must be inside that project or identify a server-named file in the upload store. The assistant accepts only uploads. Remote projects require the existing SSH connection and Linux tools including `realpath`, `/proc` and GNU `base64`.
+Both clients request `GET /api/v1/conversations/<id>/preview?mappingId=...&path=...`. URL-encode the path and the mapping ID from the current conversation. Use `download=1` for attachment disposition. The server derives access from authentication. Changing a query parameter cannot expand access. Redact query strings in proxy logs because these URLs can contain file paths, mapping IDs and browser credentials.
 
-Grant control access only to trusted devices. They can request files even when the conversation has no link to them. The server rejects traversal, hidden paths, symlinks and common credential filenames. Local reads exclude configured Firebase files and QiYan's private data directory except for uploads. Keep other secrets outside project roots. Device credentials cannot open the Web UI's owner-only raw route.
+Successful reads return HTTP 200 with the file bytes, `Cache-Control: no-store`, `X-QiYan-Kind` (`text`, `image`, `pdf` or `file`) and `X-QiYan-Truncated` (`0` or `1`). A stale mapping returns 409. Discard previews when changing servers or mappings. Treat an interrupted body as a failed read.
 
-The response includes `kind`, `content` and `truncated`. UTF-8 text is clipped at a character boundary within 128 KiB. Images, PDFs and supported archives or office files return base64 content as `image`, `pdf` or `file` up to 4 MiB before encoding. A lower server limit takes precedence. A changed mapping returns 409, an oversized binary returns 413 and unsupported binary data returns 415. Clients should clear previews when switching servers or sessions.
+- The owner can stream any readable regular file on the selected host. Browser image, document and download requests use this same route. HTML and SVG retain their sandbox and credential-stripping redirect. The Web UI clips text in its panel at 5 MB.
+- Control devices can preview worker project paths and server-named uploads. The assistant accepts uploads only. The server rejects traversal, hidden project paths, symlinks, hard links and common credential filenames. Local reads exclude configured Firebase files and the private data directory except uploads. Keep other secrets outside accessible projects. A control device can request files even without a link in chat.
+- Device text is inert UTF-8, including HTML and SVG source, clipped at a character boundary within 128 KiB. Images, PDFs and supported archives or office documents are capped at 4 MiB. A lower server limit takes precedence. Oversized binaries return 413 and unsupported binary data returns 415. Remote device reads require the existing SSH connection, Linux `/proc`, `realpath` and GNU `stat` and `base64`.
+- Read-only devices cannot preview or download files.
+
+The server advertises `previewBytes: true` in the v1 welcome frame. For compatibility, older Android builds can still POST a JSON body with `mappingId` and `path` to the same route and receive the scoped JSON response with `kind`, `content` and `truncated`. Older browser tabs can still use the owner-only `/api/raw` alias. New clients should use GET when advertised and never retry a denied request with broader permissions.
 
 ## Verification
 

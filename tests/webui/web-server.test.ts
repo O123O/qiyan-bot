@@ -436,7 +436,7 @@ test("dispatches a remote session's files over ssh (browse + raw stream + upload
   const { tmpdir } = await import("node:os");
   const dir = await mkdtemp(join(tmpdir(), "qiyan-rsrv-"));
   const ssh = join(dir, "ssh");
-  await writeFile(ssh, `#!/bin/bash\nif [ "$1" = "-G" ]; then printf 'hostname localhost\\nuser u\\nport 22\\ncontrolmaster no\\n'; exit 0; fi\ncmd="\${@: -1}"\nexec bash -c "$cmd"\n`);
+  await writeFile(ssh, `#!/bin/bash\nif [ "$1" = "-G" ]; then printf 'hostname localhost\\nuser u\\nport 22\\ncontrolmaster no\\n'; exit 0; fi\ncmd="\${@: -1}"\nif [[ "$cmd" == *partial.txt* ]]; then printf partial; sleep 0.1; exit 5; fi\nexec bash -c "$cmd"\n`);
   await chmod(ssh, 0o755);
   const remoteRoot = await mkdtemp(join(tmpdir(), "qiyan-rroot-"));
   await writeFile(join(remoteRoot, "r.txt"), "remote-bytes\n");
@@ -445,10 +445,11 @@ test("dispatches a remote session's files over ssh (browse + raw stream + upload
   const bus = new WebBus();
   const staticDir = await mkdtemp(join(tmpdir(), "qiyan-rstatic-"));
   await writeFile(join(staticDir, "index.html"), "ok");
+  let connected = true;
   const server = createWebServer({
     host: "127.0.0.1", port: 0, token: TOKEN, staticDir, bus, reads,
-    files: { projectDir: () => undefined, maxFileBytes: 4096, fileTarget: (n) => (n === "rworker" ? { transport: "remote", projectDir: remoteRoot, host: "testhost" } : undefined) },
-    remote: () => ({ sshBinary: ssh, sshRuntimeRoot: sshRt }),
+    files: { projectDir: () => undefined, maxFileBytes: 4096, fileTarget: (n) => (n === "rworker" || n === "payments" ? { transport: "remote", projectDir: remoteRoot, host: "testhost" } : undefined) },
+    remote: () => connected ? { sshBinary: ssh, sshRuntimeRoot: sshRt } : undefined,
     submitInput: async () => ({ ok: true }), controlGoal: async () => ({ ok: true }),
     interruptSession: async () => ({ ok: true }),
     openGoalAdmission: () => {}, closeGoalAdmission: () => {}, waitForGoalControls: async () => {}, report: () => {},
@@ -499,6 +500,15 @@ test("dispatches a remote session's files over ssh (browse + raw stream + upload
     const crlf = await fetch(`${base}/api/raw?session=rworker&path=${encodeURIComponent("e\r\nvil.txt")}&download=1&token=${TOKEN}`);
     assert.equal(crlf.status, 200);
     assert.doesNotMatch(crlf.headers.get("content-disposition") ?? "", /[\r\n]/);
+    const preview = (path: string) => fetch(base + "/api/v1/conversations/worker:payments/preview?" +
+      new URLSearchParams({ mappingId: "m1", path, download: "1" }), { headers: { authorization: "Bearer " + TOKEN } });
+    assert.equal(await (await preview("r.txt")).text(), "remote-bytes\n");
+    await assert.rejects(async () => (await preview("partial.txt")).text());
+    const empty = await preview("empty.txt");
+    assert.equal(empty.status, 200);
+    assert.match(empty.headers.get("content-disposition")!, /attachment/);
+    connected = false;
+    assert.equal((await preview(outside)).status, 404);
   } finally { await server.stop(); }
 });
 

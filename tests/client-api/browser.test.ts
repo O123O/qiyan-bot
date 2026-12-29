@@ -173,3 +173,44 @@ test(
     await page.locator(".composer textarea").waitFor();
   },
 );
+
+test("browser loads Markdown, images and downloads through conversation previews", {
+  skip: !executablePath, timeout: 25000,
+}, async (t) => {
+  if (!executablePath) return;
+  const api = await fixture();
+  t.after(api.stop);
+  const browser = await chromium.launch({ executablePath });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(4500);
+  const urls: URL[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/preview") || url.pathname === "/api/raw") urls.push(url);
+  });
+  await page.goto(api.base + "/?token=" + api.token);
+  await page.locator(".tab-name").getByText("mobile", { exact: true }).click();
+  await page.getByText("32 tests passed.").waitFor();
+  await page.locator(".composer textarea").fill("[Notes](Notes.md) ![Logo](logo.png)");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await page.locator(".md-img").last().evaluate((img) => (img as HTMLImageElement).decode());
+  await page.locator(".file-link").filter({hasText: "Notes"}).last().click();
+  await page.locator(".modal").getByText("Release notes", {exact:true}).waitFor();
+  const saved = page.waitForEvent("download");
+  await page.locator('.modal button[title="Download"]').click();
+  const download = await saved;
+  assert.equal(download.suggestedFilename(), "Notes.md");
+  urls.push(new URL(download.url()));
+  assert.ok(urls.some(u => u.searchParams.get("path") === "logo.png"));
+  assert.ok(urls.some(u => u.searchParams.get("download") === "1"));
+  for (const url of urls) {
+    assert.equal(url.pathname, process.env.QIYAN_TEST_WEBUI_DIR ? "/api/raw" : "/api/v1/conversations/worker:mobile/preview");
+    if (!process.env.QIYAN_TEST_WEBUI_DIR) assert.equal(url.searchParams.get("mappingId"), api.worker.mapping_id);
+  }
+  if (!process.env.QIYAN_TEST_WEBUI_DIR) {
+    api.worker.mapping_id = "replacement";
+    api.notify();
+    await page.locator(".modal").waitFor({state:"detached"});
+  }
+});

@@ -1,5 +1,6 @@
 import {firebaseSender,type PushSender} from "../client-api/push.ts";
 import { DeviceAuth } from "../client-api/devices.ts";
+import { previewKind, previewTarget } from "../client-api/file-preview.ts";
 import { ClientApi } from "../client-api/server.ts";
 import { APP_VERSION } from "../version.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -41,7 +42,7 @@ const AUTH_COOKIE = "qiyan_web_token";
 //
 // `allow-popups-to-escape-sandbox` is the one flag with a precondition OUTSIDE this constant: a
 // window it opens runs unsandboxed at the real origin, which is harmless only while no route
-// serves attacker-authored HTML without these guards. Every path that can (/api/raw local,
+// serves attacker-authored HTML without these guards. Every path that can (conversation previews and /api/raw, local,
 // remote and empty-file) applies them, and unknown types are octet-stream + nosniff. A future
 // "just serve this file as HTML" shortcut would turn that flag into a full compromise, so it is
 // named here as a dependency rather than left to be rediscovered.
@@ -59,7 +60,7 @@ const MAX_GOAL_OBJECTIVE_CODE_UNITS = 16_000;
 const RAW_CONTENT_TYPES: Record<string, string> = {
   ".pdf": "application/pdf", ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
-  ".svg": "image/svg+xml", ".webp": "image/webp", ".txt": "text/plain; charset=utf-8",
+  ".bmp": "image/bmp", ".svg": "image/svg+xml", ".webp": "image/webp", ".txt": "text/plain; charset=utf-8",
   ".md": "text/plain; charset=utf-8", ".log": "text/plain; charset=utf-8",
   ".json": "application/json; charset=utf-8", ".csv": "text/csv; charset=utf-8",
 };
@@ -102,7 +103,10 @@ async function serveRaw(response: ServerResponse, target: string | undefined, do
     "content-disposition": disposition, "x-content-type-options": "nosniff",
   };
   response.writeHead(200, { ...headers, ...previewGuards(contentType) });
-  createReadStream(target).pipe(response);
+  const file = createReadStream(target);
+  file.on("error", () => response.destroy());
+  response.once("close", () => file.destroy());
+  file.pipe(response);
 }
 
 const MAX_REMOTE_STREAM = 64 * 1024 * 1024;
@@ -120,30 +124,71 @@ async function serveRemoteRaw(response: ServerResponse, remote: RemoteDeps, host
     try { response.writeHead(status, headers); return true; } catch { return false; }
   };
   const finish = (body?: string): void => { if (finished) return; finished = true; try { response.end(body); } catch { /* already ended */ } };
+  // Sanitize the download filename — strip CR/LF (header injection) and quotes/backslash.
+  const name = (path.split("/").pop() || "download").replace(/[\r\n"\\]/g, "_");
+  const headers: Record<string, string> = { "content-type": contentType, "content-disposition": download ? `attachment; filename="${name}"` : "inline", "x-content-type-options": "nosniff", ...previewGuards(contentType) };
+  // Once headers have been sent, a clean end would turn a failed SSH read
+  // into a successful partial download. Abort the transport instead.
+  const abort = () => { finished = true; killChild(); response.destroy(); };
+  child.stderr.resume();
+  child.stdout.on("error", abort);
   response.on("close", killChild);
   child.stdout.on("data", (chunk: Buffer) => {
     if (finished) return;
     if (!started) {
       started = true;
-      // Sanitize the download filename — strip CR/LF (header injection) and quotes/backslash.
-      const name = (path.split("/").pop() || "download").replace(/[\r\n"\\]/g, "_");
-      const headers: Record<string, string> = { "content-type": contentType, "content-disposition": download ? `attachment; filename="${name}"` : "inline", "x-content-type-options": "nosniff", ...previewGuards(contentType) };
       if (!safeHead(200, headers)) { killChild(); finish(); return; }
     }
     size += chunk.length;
-    if (size > MAX_REMOTE_STREAM) { killChild(); finish(); return; }
+    if (size > MAX_REMOTE_STREAM) { abort(); return; }
     if (!response.write(chunk)) { child.stdout.pause(); response.once("drain", () => child.stdout.resume()); }
   });
   child.on("close", (code) => {
-    if (finished || started) { finish(); return; }
+    if (finished) return;
+    if (started) { if (code === 0) finish(); else abort(); return; }
     // Empty file. The body is zero bytes so nothing can execute, but it is served with the same
     // guards as any other preview rather than a bare content-type: a header set only on the
     // non-empty path is a header someone will later assume is always there.
-    if (code === 0) { safeHead(200, { "content-type": contentType, "x-content-type-options": "nosniff", ...previewGuards(contentType) }); finish(); }
+    if (code === 0) { safeHead(200, headers); finish(); }
     else { finish(safeHead(404, { "content-type": "text/plain" }) ? "not found" : undefined); } // guard fail / ssh down
   });
-  child.on("error", () => { if (finished) return; if (!started) safeHead(502, { "content-type": "text/plain" }); finish(); });
+  child.on("error", () => {
+    if (finished) return;
+    if (started) { abort(); return; }
+    safeHead(502, { "content-type": "text/plain" });
+    finish();
+  });
+  if (response.destroyed) abort();
 }
+// Owner file access is OS-scoped, including paths outside a worker project.
+// A missing remote transport must never turn a remote path into a local read.
+async function serveOwnerPreview(response: ServerResponse, options: WebServerOptions, url: URL,
+  session: string | undefined, path: string): Promise<void> {
+  response.setHeader("cache-control", "no-store");
+  const target = previewTarget(options, session, path);
+  const download = url.searchParams.get("download") === "1";
+  const local = resolvePath(target?.projectDir, path);
+  const name = target?.transport === "remote" ? path : local ?? path;
+  // A script in an HTML or SVG preview can read its own URL. Trade query
+  // credentials for the HttpOnly cookie before serving any such document.
+  if (url.searchParams.has("token") && isPreviewDocumentPath(name) && !download) {
+    const clean = new URL(url);
+    clean.searchParams.delete("token");
+    response.writeHead(302, { location: `${clean.pathname}${clean.search}`, "referrer-policy": "no-referrer" });
+    response.end();
+    return;
+  }
+  response.setHeader("x-qiyan-kind", previewKind(name));
+  response.setHeader("x-qiyan-truncated", "0");
+  if (target?.transport === "remote") {
+    const remote = options.remote?.();
+    if (!remote || !target.host) { response.writeHead(404); response.end("not found"); return; }
+    await serveRemoteRaw(response, remote, target.host, target.projectDir, path, download);
+    return;
+  }
+  await serveRaw(response, session && !target ? undefined : local, download);
+}
+
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".png": "image/png",
@@ -423,13 +468,32 @@ export function createWebServer(options: WebServerOptions): WebServer {
         catch { json(response, 400, { error: { code: "invalid", message: "Invalid JSON." } }); return; }
       }
       if (device && !devices?.authorize(request.headers.authorization)) { json(response, 401, {error:{code:"unauthorized",message:"Device session ended."}}); return; }
-      const result = await api.http(request.method ?? "", url, body);
+      const result = await api.http(request.method ?? "", url, body, device?.access ?? "owner");
       if (url.pathname.endsWith("/preview")) {
         response.setHeader("cache-control", "no-store");
         if (device && !devices?.authorize(request.headers.authorization)) {
           json(response, 401, { error: { code: "unauthorized", message: "Device session ended." } });
           return;
         }
+      }
+      if ("ownerFile" in result) {
+        if (!owner) { response.writeHead(403); response.end(); return; }
+        await serveOwnerPreview(response, options, url, result.ownerFile.nickname, result.ownerFile.path);
+        return;
+      }
+      if ("preview" in result) {
+        const { kind, bytes, truncated } = result.preview;
+        const path = url.searchParams.get("path")!;
+        // Scoped HTML and SVG are inert UTF-8 source, never executable documents.
+        const type = kind === "text" ? "text/plain; charset=utf-8"
+          : RAW_CONTENT_TYPES[extname(path).toLowerCase()] ?? "application/octet-stream";
+        response.writeHead(200, {
+          "content-type": type, "content-length": bytes.length, "x-content-type-options": "nosniff",
+          "x-qiyan-kind": kind, "x-qiyan-truncated": truncated ? "1" : "0",
+          "content-disposition": url.searchParams.get("download") === "1" ? "attachment" : "inline",
+        });
+        response.end(bytes);
+        return;
       }
       json(response, result.status, result.body);
       return;
@@ -594,33 +658,10 @@ export function createWebServer(options: WebServerOptions): WebServer {
       json(response, "error" in result ? 400 : 200, result);
       return;
     }
-    // Unified streaming for any mentioned/browsed file. This owner-only preview opens ANY file the user
-    // can read (a worker legitimately references files outside its project dir); an absolute path is
-    // used as-is, a relative one resolves under ?session=’s project — local via fs, remote via ssh. The
-    // client streams text into the panel, uses it as an <img> src, or opens pdf/html in a new tab.
-    if (request.method === "GET" && url.pathname === "/api/raw") {
-      const session = url.searchParams.get("session") || undefined;
-      const path = url.searchParams.get("path") ?? "";
-      const download = url.searchParams.get("download") === "1";
-      // A preview document can run scripts, and a script can read its own URL. The token must not
-      // be in it. The cookie was just set from this very request, so bounce to the same URL without
-      // ?token= and let the cookie carry the retry — the document that finally executes sees a
-      // clean `location`. Stripping the parameter makes the next pass fall through here, so this
-      // cannot loop. A download is bytes, never a document, so it is left alone.
-      if (!download && url.searchParams.has("token") && isPreviewDocumentPath(path)) {
-        const clean = new URL(url);
-        clean.searchParams.delete("token");
-        response.writeHead(302, { location: `${clean.pathname}${clean.search}`, "referrer-policy": "no-referrer" });
-        response.end();
-        return;
-      }
-      const target = session ? options.files.fileTarget(session) : undefined;
-      if (target?.transport === "remote" && target.host && remote) {
-        await serveRemoteRaw(response, remote, target.host, target.projectDir, path, download);
-        return;
-      }
-      const local = resolvePath(session ? options.files.projectDir(session) : undefined, path);
-      await serveRaw(response, local, download);
+    // Compatibility for tabs that loaded the previous Web UI bundle.
+    if (request.method === "GET" && url.pathname === "/api/raw" && owner) {
+      await serveOwnerPreview(response, options, url, url.searchParams.get("session") || undefined,
+        url.searchParams.get("path") ?? "");
       return;
     }
     // Create a file/folder in a session's project (tree write ops).

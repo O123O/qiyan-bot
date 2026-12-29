@@ -100,6 +100,7 @@ export const event = z.discriminatedUnion("type", [
     protocol: z.literal(protocol),
     serverVersion: id,
     presence: z.boolean().optional(),
+    previewBytes: z.boolean().optional(),
     alertCursor: uuid.optional(),
   }),
   error.extend({ type: z.literal("error") }),

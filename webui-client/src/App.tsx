@@ -171,15 +171,12 @@ function optionCells(session: Session): Array<{ name: string; label: string; val
 interface Msg { id?: string; turnId?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker" | "event"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; }
 type FileResult = { kind: "dir"; path: string; entries: Array<{ name: string; type: "dir" | "file" | "other" }> } | { kind: "file"; path: string; content: string; truncated: boolean; encoding: string } | { error: string };
 interface GitStatus { branch: string; ahead: number; behind: number; staged: string[]; changes: string[]; untracked: string[] }
-type Preview = { path?: string; session?: string | null } & (
+type Preview = { path?: string; session?: string | null; mappingId?: string } & (
   | { kind: "loading"; title: string }
   | { kind: "text"; title: string; text: string; truncated: boolean; lang?: string }
   | { kind: "image"; title: string; url: string }
   | { kind: "error"; title: string; error: string }
 );
-
-// One streaming endpoint resolves any path (absolute → any root; relative → the session's project).
-const rawUrl = (path: string, session: string | null) => `/api/raw?path=${encodeURIComponent(path)}&session=${encodeURIComponent(session ?? "")}${TOKEN_Q}`;
 
 // Stream a text file into the panel (capped), instead of preloading it — matches Codex-Web-UI.
 async function readTextStream(url: string, cap = 5_000_000): Promise<{ text: string; truncated: boolean }> {
@@ -572,19 +569,37 @@ export function App() {
     return true;
   }, [replaceWorker]);
   workerPageLoaderRef.current = loadWorkerPage;
+  // Read the latest mapping without closing over the whole session list.
+  const previewMapping = useCallback((session: string | null) => {
+    const current = session ? sessionsRef.current.find(s => s.nickname === session) : assistantSessionRef.current;
+    return current?.mappingId ?? "";
+  }, []);
+  const rawUrl = useCallback((path: string, session: string | null) => {
+    const id = session ? "worker:" + encodeURIComponent(session) : "qiyan";
+    const query = new URLSearchParams({ path, mappingId: previewMapping(session) });
+    return `/api/v1/conversations/${id}/preview?${query}${TOKEN_Q}`;
+  }, [previewMapping]);
+  useEffect(() => {
+    if (preview?.mappingId !== undefined && preview.mappingId !== previewMapping(preview.session ?? null))
+      setPreview(null);
+  }, [preview, sessions, assistantSession, previewMapping]);
   const openPreview = useCallback((path: string, session: string | null) => {
     setSrcMode(false);
     const url = rawUrl(path, session);
-    if (IMG_EXT.test(path)) { setPreview({ kind: "image", title: path, path, session, url }); return; }
+    const file = { title: path, path, session, mappingId: previewMapping(session) };
+    if (IMG_EXT.test(path)) { setPreview({ kind: "image", ...file, url }); return; }
     // `noreferrer`, not just `noopener`. A previewed document runs scripts, and this tab's own URL
     // can carry ?token=; without this the browser puts that URL in the preview's `document.referrer`,
     // handing the access token to the very document the server stripped it from. `noopener` does
     // not suppress the referrer -- only `noreferrer` does (and it implies `noopener`).
     if (TAB_EXT.test(path)) { window.open(url, "_blank", "noopener,noreferrer"); return; }
-    setPreview({ kind: "loading", title: path, path, session });
-    void readTextStream(url).then(({ text, truncated }) => setPreview({ kind: "text", title: path, path, session, text, truncated }))
-      .catch((e) => setPreview({ kind: "error", title: path, path, session, error: (e as { error?: string }).error ?? "unavailable" }));
-  }, []);
+    const loading: Preview = { kind: "loading", ...file };
+    setPreview(loading);
+    const finish = (next: Preview) => setPreview(current => current === loading ? next : current);
+    void readTextStream(url)
+      .then(({ text, truncated }) => finish({ kind: "text", ...file, text, truncated }))
+      .catch(e => finish({ kind: "error", ...file, error: e?.error ?? "unavailable" }));
+  }, [rawUrl, previewMapping]);
   const loadDir = useCallback(async (nickname: string | null, path: string, replaceRoot = false) => {
     const route = nickname === null
       ? `/api/filesystem?path=${encodeURIComponent(path)}`
@@ -1189,7 +1204,10 @@ export function App() {
       explorerUploadTarget.current = null;
     }
   };
-  const download = (path: string, session: string | null) => window.open(`${rawUrl(path, session)}&download=1`, "_blank");
+  const download = (path: string, session: string | null, mappingId?: string) => {
+    if (mappingId !== undefined && mappingId !== previewMapping(session)) return;
+    window.open(`${rawUrl(path, session)}&download=1`, "_blank", "noopener,noreferrer");
+  };
   const insertPath = (path: string) => { const proj = sessions.find((s) => s.nickname === selected)?.projectDir; setText((t) => { const next = `${t ? t.replace(/\s*$/u, " ") : ""}${proj ? `${proj}/${path}` : path} `; writeDraft(key, next); return next; }); };
   const openFilesystemPath = (path: string) => { void loadDir(null, path.trim() || "~", true); };
 
@@ -1341,7 +1359,7 @@ export function App() {
   // -- are themselves stable.
   const mdComponentCache = useRef(new Map<string, Record<string, unknown>>());
   const mdComponentsFor = useCallback((session: string | null, baseDir = "") => {
-    const key = `${session ?? ""}\u0000${baseDir}`;
+    const key = `${session ?? ""}\u0000${previewMapping(session)}\u0000${baseDir}`;
     const cached = mdComponentCache.current.get(key);
     if (cached) return cached;
     const built = ({
@@ -1366,7 +1384,7 @@ export function App() {
     });
     mdComponentCache.current.set(key, built);
     return built;
-  }, [openMentioned, openPreview]);
+  }, [openMentioned, openPreview, previewMapping, rawUrl]);
 
   return (
     <div className="app">
@@ -1557,7 +1575,7 @@ export function App() {
                 <div className="head-actions">
                   {isMd && <button className="ghost sm" onClick={() => setSrcMode((s) => !s)}>{srcMode ? "Preview" : "Source"}</button>}
                   {preview.path !== undefined
-                    && <button className="ghost sm" title="Download" onClick={() => download(preview.path!, preview.session ?? null)}>Download</button>}
+                    && <button className="ghost sm" title="Download" onClick={() => download(preview.path!, preview.session ?? null, preview.mappingId)}>Download</button>}
                   <button className="ghost" onClick={() => setPreview(null)}>✕</button>
                 </div>
               </div>
