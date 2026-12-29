@@ -28,3 +28,17 @@ test("stale activity expires and one phone never silences a different pairing", 
   presence.update(web, "idle");
   assert.ok(!quiet());
 });
+
+test("browser reconnect preserves interaction order across socket replacement", () => {
+  const presence = new Presence();
+  const web = {} as WebSocket, phone = {} as WebSocket, replacement = {} as WebSocket;
+  const quiet = () => presence.suppress("one", "worker:mobile", undefined, false);
+  presence.update(web, "active");
+  presence.update(web, "idle");
+  presence.update(replacement, "heartbeat");
+  assert.ok(quiet());
+  presence.update(phone, "active", "one", "worker:other");
+  presence.update(replacement, "idle");
+  presence.update(web, "heartbeat");
+  assert.ok(!quiet());
+});

@@ -37,7 +37,7 @@ import { composeApp, type AppPhase, type BotApp } from "./app.ts";
 import type { BotConfig } from "./config.ts";
 import { parseDirective } from "./directives/parser.ts";
 import { deliverDirectTo } from "./assistant/direct-to.ts";
-import { WebBus, createWebAdapter, createWebUiPhase, WEB_ADAPTER_ID } from "./webui/index.ts";
+import { WebBus, createWebAdapter, createWebUiPhase, previousWebInput, WEB_ADAPTER_ID } from "./webui/index.ts";
 import { createWebGoalControl, type WebGoalControl } from "./webui/web-goal-control.ts";
 import { workerDeliveryNickname } from "./webui/web-reads.ts";
 import { webUiStatePath } from "./webui/webui-state.ts";
@@ -4843,6 +4843,7 @@ export async function buildProductionApp(
       defaultHost: config.webUi.host, defaultPort: config.webUi.port, token: webToken,
       staticDir: webuiStaticRoot, bus: webBus,
       reads: {
+        previousWebInput: (...args) => previousWebInput(conversations, ...args),
         registrySnapshot: () => registry.snapshot(),
         dashboardSnapshot: () => dashboard.snapshot(),
         readBatch: (action) => inReadTransaction(db, action),
@@ -4872,7 +4873,7 @@ export async function buildProductionApp(
             throw error;
           }
         },
-        listOwnerConversation: (before, limit) => conversations.listOwnerConversation(before, limit),
+        listOwnerConversation: (before, limit, beforeId) => conversations.listOwnerConversation(before, limit, beforeId),
         provider: (id) => providerRegistry.providerId(id),
         // Codex history is read from a rollout whose location the provider has to tell us. A
         // thread that resumes without one is only nominally available: its history cannot be
@@ -4937,19 +4938,24 @@ export async function buildProductionApp(
       // takes, minus the operation record: this is the owner acting directly, not QiYan
       // delegating. Queued messages survive and run next -- the SDK cancels them only when
       // asked, and nothing here asks.
-      interruptAssistant: async () => {
+      interruptAssistant: async (expectedTurnId) => {
         const active = assistant.current();
+        if (expectedTurnId !== undefined && expectedTurnId !== active?.turnId) return { ok: false, stale: true };
         if (!active?.turnId) return { ok: false };
         await pool.interrupt(assistantEndpoint.id, registry.snapshot().assistant.thread_id, active.turnId);
         return { ok: true };
       },
-      interruptSession: async (nickname) => {
+      interruptSession: async (nickname, expectedTurnId) => {
         try {
-          await sessions.interrupt(nickname);
+          await sessions.interrupt(nickname, expectedTurnId);
           dashboardStore.markDirty();
           await renderDashboardSafely();
           return { ok: true };
         } catch (error) {
+          if (expectedTurnId !== undefined && error instanceof AppError &&
+            ["OPERATION_CONFLICT", "SESSION_IDLE", "SESSION_DETACHED", "UNKNOWN_SESSION"].includes(error.code)) {
+            return { ok: false, stale: true };
+          }
           return { ok: false, error: error instanceof AppError ? error.message : String(error) };
         }
       },

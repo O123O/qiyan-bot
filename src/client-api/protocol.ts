@@ -4,6 +4,8 @@ export const protocol = 1;
 const id = z.string().min(1);
 const count = z.int().nonnegative();
 const uuid = z.uuid();
+// Owner input and goal receipts use the same canonical UUIDs as the Web UI.
+const requestId = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
 const conversation = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("qiyan") }),
   z.object({ kind: z.literal("worker"), nickname: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/) }),
@@ -130,13 +132,14 @@ export const event = z.discriminatedUnion("type", [
 ]);
 export type Event = z.infer<typeof event>;
 export const sendBody = z.object({
-  clientId: uuid,
+  clientId: requestId,
   mappingId: z.string().optional(),
   text: z.string().regex(/\S/),
 });
+const goalRequest = { requestId, mappingId: z.string().optional() };
 export const goalBody = z.discriminatedUnion("action", [
-  z.object({ requestId: uuid, action: z.literal("set"), objective: z.string().max(16000).regex(/\S/) }),
-  z.object({ requestId: uuid, action: z.enum(["pause", "resume", "cancel"]) }),
+  z.object({ ...goalRequest, action: z.literal("set"), objective: z.string().max(16000).regex(/\S/) }),
+  z.object({ ...goalRequest, action: z.enum(["pause", "resume", "cancel"]) }),
 ]);
 export const page = z.object({ ...paging, rows: z.array(row) });
 export type Page = z.infer<typeof page>;

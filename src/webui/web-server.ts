@@ -149,6 +149,8 @@ const CONTENT_TYPES: Record<string, string> = {
   ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".png": "image/png",
 };
 
+export interface WebInterruptResult { ok: boolean; stale?: boolean; error?: string }
+
 export interface WebServerOptions {
   host: string;
   port: number;
@@ -168,12 +170,10 @@ export interface WebServerOptions {
   remote?: () => RemoteDeps | undefined;
   submitInput(text: string, target: string | undefined, clientInputId?: string, echoInAssistant?: boolean): Promise<{ ok: boolean; error?: string; clientUserMessageId?: string }>;
   controlGoal(input: WebGoalControlInput): Promise<WebGoalControlResult>;
-  // Stop whatever the worker is doing now: the running turn, or -- when the session is busy
-  // with background work that belongs to no turn -- that work instead. Anything the user has
-  // queued behind it deliberately SURVIVES and runs next; the SDK cancels queued input only
-  // when explicitly asked, and QiYan never asks.
-  interruptAssistant?(): Promise<{ ok: boolean }>;
-  interruptSession(nickname: string): Promise<{ ok: boolean; error?: string }>;
+  // A supplied turn ID must still match at dispatch. An unguarded worker stop can also
+  // stop background work when there is no running turn. Queued input always survives.
+  interruptAssistant?(expectedTurnId?: string): Promise<WebInterruptResult>;
+  interruptSession(nickname: string, expectedTurnId?: string): Promise<WebInterruptResult>;
   openGoalAdmission(): void;
   closeGoalAdmission(): void;
   waitForGoalControls(): Promise<void>;

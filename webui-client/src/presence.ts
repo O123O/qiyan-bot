@@ -8,14 +8,21 @@ export function browserPresence() {
   const abort = new AbortController();
   const options = { signal: abort.signal, passive: true };
   const focused = () => document.visibilityState === "visible" && document.hasFocus();
+  // Opening a focused tab counts once. A reconnect only renews the lease,
+  // unless the user interacted while the socket was down.
+  let pendingInput = focused();
   const publish = (interaction = false) => {
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      if (interaction) pendingInput = focused();
+      return;
+    }
     const now = Date.now();
     const visible = focused() && now - lastInput < 120_000;
     if (!visible && !active) return;
     if (visible && interaction && active && now - sent < 1000) return;
-    const state = !visible ? "idle" : interaction || !active ? "active" : "heartbeat";
+    const state = !visible ? "idle" : interaction || pendingInput ? "active" : "heartbeat";
     socket.send(JSON.stringify({ type: "presence", state }));
+    pendingInput = false;
     active = visible;
     if (state === "active") sent = now;
   };

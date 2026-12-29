@@ -233,6 +233,61 @@ test("push registration is per device and only a random event reference reaches 
   api.bus.observer?.blocked("local", "thread", "revoked");
   assert.equal(sent.length, 1);
 });
+test("only a responsive device socket that completed hello suppresses push", { timeout: 8000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const sent: string[] = [];
+  const api = await fixture(0, undefined, {
+    async send(_, event) {
+      sent.push(event);
+      return "sent";
+    },
+  });
+  t.after(api.stop);
+  const { admin, claim, login, post } = deviceApi(api);
+  const { code } = (await admin({ action: "start", origin: api.base })).data;
+  const { id } = (await claim(code)).data;
+  await admin({ action: "approve", id, access: "read" });
+  const token = await login(id);
+  await post("device/push", { fid: "d".repeat(22) }, token);
+  const ws = new WebSocket(api.base.replace("http", "ws") + "/ws", {
+    headers: { Authorization: "Bearer " + token },
+  });
+  t.after(() => ws.terminate());
+  await once(ws, "open");
+  const alert = (id: string) => api.bus.observer?.blocked("local", "thread", id);
+  ws.ping();
+  await once(ws, "pong");
+  alert("before-hello");
+  assert.equal(sent.length, 1);
+  ws.send(JSON.stringify({ type: "hello", protocol: 1, alertsAfter: "" }));
+  await once(ws, "message");
+  alert("connected");
+  assert.equal(sent.length, 1);
+  // A background monitor has no foreground presence but OkHttp still sends pings.
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(20_000);
+    ws.ping();
+    await once(ws, "pong");
+  }
+  alert("monitoring");
+  assert.equal(sent.length, 1);
+  t.mock.timers.tick(60_000);
+  alert("lost-route");
+  assert.equal(sent.length, 2);
+  ws.send(JSON.stringify({ type: "presence", state: "heartbeat" }));
+  // Read the same cursor on the live stream to deduplicate the fallback push.
+  const frames: string[] = [];
+  ws.on("message", (raw) => {
+    const event = JSON.parse(String(raw));
+    if (event.type === "attention") frames.push(event.alertCursor);
+  });
+  ws.ping();
+  await once(ws, "pong");
+  assert.equal(frames.at(-1), sent.at(-1));
+  alert("recovered");
+  assert.equal(sent.length, 2);
+});
+
 test("FCM receives only the Firebase target and an opaque event reference", () => {
   const fid = "a".repeat(22),
     event = randomUUID();
@@ -550,6 +605,12 @@ test(
     }
     const initial = await open();
     await close(initial);
+    await post("device/push", { fid: "p".repeat(22), muted: ["worker:mobile"] }, token);
+    const muted = await open();
+    blocked("muted-live");
+    await close(muted);
+    blocked("muted-replay");
+    await post("device/push", { fid: "p".repeat(22), muted: [] }, token);
     await browser("active");
     blocked("desktop");
     assert.equal(sent.length, 0);

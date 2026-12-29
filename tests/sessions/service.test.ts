@@ -464,6 +464,27 @@ test("a poisoned persisted active turn cannot authorize interrupt", async () => 
   assert.equal(value.endpoint.calls.some((call) => call.method === "turn/interrupt"), false);
 });
 
+test("a guarded interrupt waiting for the gate cannot stop a successor turn or background work", async () => {
+  for (const successor of ["turn", "background"]) {
+    const value = await fixture();
+    value.observeNative("active", "original");
+    const transition = value.gate.run("local", "thread", async () => {
+      value.observeNative("idle");
+      if (successor === "turn") value.observeNative("active", "next");
+      else {
+        value.endpoint.backgroundStop = { stopped: 1, remaining: 0 };
+        value.native.observe("local", value.nativeGeneration, "thread/status/changed", {
+          threadId: "thread", status: { type: "active" }, nativeActivity: { backgroundTasks: 1, subagents: 0 },
+        });
+      }
+    });
+    const interrupt = value.service.interrupt("payments", "original");
+    await transition;
+    await assert.rejects(interrupt, { code: "OPERATION_CONFLICT" });
+    assert.ok(!value.endpoint.calls.some(({ method }) => method === "turn/interrupt" || method === "thread/tasks/stop"));
+  }
+});
+
 // A Claude worker whose turn ended while a subagent kept running is active with no turn to
 // name. Refusing here left it that way for good: nothing could interrupt it, so nothing could
 // archive or restart it either.

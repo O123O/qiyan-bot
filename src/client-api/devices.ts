@@ -84,6 +84,7 @@ export class DeviceAuth {
   private pending?: { device: Device; until: number } | undefined;
   private challenges = new Map<string, { id: string; until: number }>();
   private sessions = new Map<string, Session>();
+  private lastFrame = new WeakMap<WebSocket, number>();
   private timer: NodeJS.Timeout | undefined;
   private delivering = 0;
   constructor(
@@ -102,10 +103,10 @@ export class DeviceAuth {
     if (!device || (device.delivery?.mode === value.mode && device.delivery.urgent === value.urgent)) return;
     this.save(this.load().map((d) => (d.id === id ? { ...d, delivery: value } : d)));
   }
-  excluded(suppress: (id: string, settings?: Delivery) => boolean) {
+  excluded(key: string, suppress: (id: string, settings?: Delivery) => boolean) {
     return new Set(
       this.load()
-        .filter((d) => suppress(d.id, d.delivery))
+        .filter((d) => (d.fid && d.muted?.includes(key)) || suppress(d.id, d.delivery))
         .map((d) => d.id),
     );
   }
@@ -117,8 +118,7 @@ export class DeviceAuth {
       if (excluded?.has(d.id)) continue;
       if (d.senderId && d.senderId !== push.android?.senderId) continue;
       if (!fid || this.clock() - d.lastSeen >= idleLimit || d.muted?.includes(key) || this.delivering >= 64) continue;
-      if ([...this.sessions.values()].some((s) => s.id === d.id && [...s.sockets].some((w) => w.readyState === 1)))
-        continue;
+      if (this.connected(d.id)) continue;
       const box = d.previewKey
         ? sealAlert(d.previewKey, d.id, event, { key, kind, ...(preview ? { preview } : {}) })
         : undefined;
@@ -342,6 +342,27 @@ export class DeviceAuth {
       clearTimeout(expiry);
       session.sockets.delete(socket);
     });
+  }
+  ready(socket: WebSocket) {
+    // Begin only after hello. OkHttp already pings every 30s, including
+    // during background monitoring, so no extra wakeups are needed.
+    const renew = () => this.lastFrame.set(socket, this.clock());
+    renew();
+    socket.on("ping", renew);
+    socket.on("message", renew);
+  }
+  private connected(id: string) {
+    // A broken route can leave TCP open. Allow a missed ping plus
+    // jitter, then also send push with the same event ID for deduplication.
+    const now = this.clock();
+    for (const session of this.sessions.values()) {
+      if (session.id !== id || session.expires <= now) continue;
+      for (const socket of session.sockets) {
+        const last = this.lastFrame.get(socket);
+        if (socket.readyState === 1 && last !== undefined && now - last < 50_000) return true;
+      }
+    }
+    return false;
   }
   start() {
     this.timer = setInterval(() => this.clean(), minute);

@@ -14,7 +14,9 @@ import { createHistoryScanBudget, ThreadHistoryReader } from "../../src/app-serv
 import { NativeSessionState } from "../../src/sessions/native-session-state.ts";
 import { repairActiveTurnIdentity } from "../../src/sessions/native-session-probe.ts";
 import { createTestDatabase } from "../../src/storage/database.ts";
-import { normalize } from "../../src/webui/worker-stream.ts";
+import { createWorkerStream, normalize } from "../../src/webui/worker-stream.ts";
+import { WebBus } from "../../src/webui/web-bus.ts";
+import { Results } from "../../src/client-api/notification-policy.ts";
 import { workerConversationRows } from "../../src/webui/worker-conversation.ts";
 import { workerItemMessageId } from "../../webui-client/src/worker-chat-stream.ts";
 
@@ -581,6 +583,47 @@ test("a restarted local endpoint reopens the sessions its host dropped", async (
   assert.deepEqual(claude.opens.map((request) => request.mode), ["create", "resume"],
     "the reopened session resumes the native transcript rather than forking a new one");
   assert.deepEqual(claude.sends.map((send) => send.uuid), ["ctx:before", "ctx:after"]);
+});
+
+test("Claude failures alert immediately, while manual interrupts stay silent", async (t) => {
+  const claude = new FakeClaude();
+  const rt = makeRuntime(claude);
+  await rt.start();
+  t.after(() => rt.closeConnection());
+  const { thread } = await rt.request<{ thread: { id: string } }>("thread/start", { cwd: "/w" });
+  const alerts: [string, boolean][] = [];
+  const results = new Results(() => true, (_, id, failed) => alerts.push([id, failed]));
+  t.after(() => results.dispose());
+  const bus = new WebBus();
+  bus.observer = {
+    watching: true,
+    worker: (_, id, event) => results.worker(id, event, false),
+    blocked() {}, message() {}, discontinuity() {},
+  };
+  const stream = createWorkerStream({ bus, resolveSession: () => undefined });
+  const legacy: (string | undefined)[] = [];
+  rt.onNotification((method, params) => {
+    stream.handleNotification(rt.id, method, params);
+    const event = normalize(method, params as Record<string, unknown>);
+    if (event?.kind === "turn-completed") legacy.push(event.status);
+  });
+  const start = (id: string) => rt.request("turn/start", {
+    threadId: thread.id, clientUserMessageId: id, input: [{ type: "text", text: "work" }],
+  });
+  await start("ctx:stop");
+  await claude.interrupt(thread.id);
+  assert.deepEqual(alerts, []);
+  await start("ctx:failed");
+  claude.complete(thread.id, "failed");
+  assert.deepEqual(alerts, [["ctx:failed", true]]);
+  await start("ctx:parent");
+  claude.reply(thread.id, "Running in the background");
+  claude.complete(thread.id);
+  claude.emit({
+    type: "turn/completed", sessionId: thread.id, origin: "task-notification", status: "failed", at: 9,
+  });
+  assert.deepEqual(alerts, [["ctx:failed", true], ["ctx:parent", true]]);
+  assert.deepEqual(legacy, ["interrupted", "interrupted", "completed", "completed"]);
 });
 
 // A query can end without QiYan asking: the `claude` child is killed, the CLI is replaced.
@@ -2531,10 +2574,14 @@ test("a closed session does not stay active on the background work that died wit
   const claude = new FakeClaude();
   const rt = makeRuntime(claude);
   await rt.start();
+  const bus = new WebBus();
+  const stream = createWorkerStream({ bus, resolveSession: () => undefined });
+  rt.onNotification((method, params) => stream.handleNotification(rt.id, method, params));
   const { thread } = await rt.request<{ thread: any }>("thread/start", { cwd: "/w" });
   await rt.request("turn/start", { threadId: thread.id, clientUserMessageId: "ctx:a", input: [{ type: "text", text: "go" }] });
   claude.settleTurn(thread.id, "ctx:a", "completed");
   claude.emit({ type: "task/set", sessionId: thread.id, background: 2, subagents: 0, descriptions: [], unattributed: false, at: 1 });
+  assert.equal(bus.workerState(rt.id, thread.id).tasks?.kind, "tasks-updated");
   assert.equal(
     (await rt.request<{ thread: any }>("thread/read", { threadId: thread.id })).thread.status.type,
     "active",
@@ -2545,6 +2592,9 @@ test("a closed session does not stay active on the background work that died wit
   const after = await rt.request<{ thread: any }>("thread/read", { threadId: thread.id });
   assert.equal(after.thread.status.type, "idle", "the dead session's tasks do not pin it active");
   assert.equal(after.thread.nativeActivity, undefined, "and nothing is reported still running");
+  assert.deepEqual(bus.workerState(rt.id, thread.id).tasks, {
+    kind: "tasks-updated", background: 0, subagents: 0, descriptions: [],
+  }, "stale counts cannot silence later completion alerts");
 });
 
 // Interrupting a turn stops what that turn set running too — otherwise a subagent outlives

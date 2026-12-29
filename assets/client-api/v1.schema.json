@@ -570,7 +570,7 @@
       "type": "object",
       "properties": {
         "clientId": {
-          "$ref": "#/$defs/__schema0"
+          "$ref": "#/$defs/__schema10"
         },
         "mappingId": {
           "type": "string"
@@ -608,7 +608,10 @@
           "type": "object",
           "properties": {
             "requestId": {
-              "$ref": "#/$defs/__schema0"
+              "$ref": "#/$defs/__schema10"
+            },
+            "mappingId": {
+              "$ref": "#/$defs/__schema11"
             },
             "action": {
               "type": "string",
@@ -631,7 +634,10 @@
           "type": "object",
           "properties": {
             "requestId": {
-              "$ref": "#/$defs/__schema0"
+              "$ref": "#/$defs/__schema10"
+            },
+            "mappingId": {
+              "$ref": "#/$defs/__schema11"
             },
             "action": {
               "type": "string",
@@ -1011,6 +1017,13 @@
         "state"
       ],
       "additionalProperties": false
+    },
+    "__schema10": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "__schema11": {
+      "type": "string"
     }
   }
 }

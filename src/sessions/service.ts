@@ -282,6 +282,8 @@ export class SessionService {
       let active = current.status === "active" ? current.activeTurnId ?? undefined : undefined;
       if (!active && current.status === "active" && options.recoverExactTurn && turnId) active = turnId;
       if (current.status === "active" && !active && current.backgroundWork) {
+        // A turn-specific stop never authorizes stopping tasks left behind by that turn.
+        if (turnId !== undefined) throw new AppError("OPERATION_CONFLICT", `turn ${turnId} is no longer active`);
         // The session is busy with work that belongs to no turn of OURS: a Claude background
         // command or subagent still running after the turn that started it ended, or a turn
         // Claude started for itself answering a task notification. Stopping that is the only

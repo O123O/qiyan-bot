@@ -22,7 +22,7 @@ export class Presence {
       this.active.delete(socket);
       return;
     }
-    let order = this.active.get(socket)?.order ?? 0;
+    let order = this.active.get(socket)?.order ?? (device ? 0 : this.web);
     if (state === "active") {
       order = ++this.order;
       if (device) this.phones.set(device, order);

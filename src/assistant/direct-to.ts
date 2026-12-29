@@ -14,6 +14,12 @@ export interface DirectToDeps {
   report(event: OperationalEvent): void;
 }
 
+// Also identifies successful deliveries in existing audit rows. A failed attempt has
+// the same source ID, so marker presence alone cannot prove a successful web send.
+export function deliveredNote(target: string, payload: string, dropped = ""): string {
+  return `[direct message delivered to worker "${target}"]${dropped}\n${payload}`;
+}
+
 // Handle a `/to <worker> <text>` ingress directive: deliver the text DIRECTLY to that worker
 // (deterministic target + verbatim content, in parallel — not routed by the serialized
 // assistant). The ingress is recorded for idempotency and audit, but never wakes QiYan.
@@ -40,7 +46,7 @@ export async function deliverDirectTo(
   const dropped = source.attachmentIds.length > 0 ? ` (${source.attachmentIds.length} attachment(s) were NOT forwarded — /to is text-only for now)` : "";
   const note = failure
     ? `[direct message could NOT be delivered to worker "${target}" (${failure})]${dropped}\n${payload}`
-    : `[direct message delivered to worker "${target}"]${dropped}\n${payload}`;
+    : deliveredNote(target, payload, dropped);
   deps.recordAudit(
     { id: `direct-to-note:${source.id}`, kind: "direct_to", sourceId, rawText: note, attachmentIds: [], receivedAt: source.receivedAt },
     !failure && ownerDisplayText ? { ...source, rawText: ownerDisplayText, attachmentIds: [] } : undefined,

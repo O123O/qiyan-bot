@@ -99,6 +99,39 @@ test("a fresh controller repairs held awareness intents for source-only, termina
   }
 });
 
+test("legacy client UUIDs can be repaired exactly once but cannot start new goal commands", async () => {
+  const f = fixture({});
+  const ids = [
+    "4BF89450-3789-47C2-A6E7-2AFB8B25B657",
+    "00000000-0000-0000-0000-000000000000",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+  ];
+  const rawText = JSON.stringify({ nickname: "payments", action: "pause" });
+  for (const requestId of ids) {
+    const result = await f.controller.control({ requestId, nickname: "payments", action: "pause" });
+    assert.equal(result.ok, false);
+    assert.equal(f.operations.getSourceContext(`web-goal-operation:${requestId}`), undefined);
+    assert.equal(f.operations.createWebGoalIntent({
+      operation: { id: `web-goal-operation:${requestId}`, kind: "web_goal", sourceId: `operation:${requestId}`, rawText, attachmentIds: [] },
+      awareness: { id: `web-goal-awareness:${requestId}`, kind: "web_goal", sourceId: `awareness:${requestId}`, rawText, attachmentIds: [] },
+    }), true);
+    const operation = f.operations.prepare({
+      contextId: `web-goal-operation:${requestId}`, attemptId: `web-goal:${requestId}`, callId: "web-goal-control",
+      kind: "pause_goal", args: { nickname: "payments" },
+    });
+    f.operations.markDispatched(operation.id);
+    f.operations.succeed(operation.id, { goal: null });
+  }
+  assert.equal(f.controller.repairAwareness(), ids.length);
+  for (const id of ids) {
+    const awareness = f.operations.getSourceContext(`web-goal-awareness:${id}`);
+    assert.equal(awareness?.state, "pending");
+    assert.match(awareness?.rawText ?? "", /succeeded/u);
+  }
+  assert.equal(f.controller.repairAwareness(), 0);
+  assert.equal(f.wakes(), ids.length);
+});
+
 test("closing admission rejects new commands and draining waits for a held goal handler", async () => {
   let release!: () => void;
   let started!: () => void;

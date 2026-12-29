@@ -187,8 +187,10 @@ subscription for the 30 s resume window, so the client reconnects and resumes.
    - otherwise (range reset): remove every row whose `order >= from` that is not in `paged` and
      not in the reset; then upsert the reset's rows. Pending rows get no exception: the server puts
      every still-pending send for the worker into every reset, full or range, so one missing from
-     a reset was acknowledged while the client was away. Keep `olderCursor` if `paged`
-     is non-empty, else take the reset's.
+     a reset was acknowledged while the client was away. Preserve the older cursor for a paged
+     history only when the new window overlaps the loaded history. Android checks the oldest
+     durable row by ID and order. If that row is missing, replace the window and use the
+     new cursor so that paging can recover the gap. An empty deletion range keeps older pages.
 3. A `seq` that is not `lastSeq + 1` cannot happen on a working connection; if it does, the client
    reconnects and resumes, and the server answers with a reset.
 
@@ -228,17 +230,21 @@ HTTP, under `/api/v1/`, JSON, errors as `{ error: { code, message } }`:
   Requires the caller's subscription, checked against the current mapping before and after the
   read, as today. If the server's own read for that subscription is running, the request waits for
   it rather than failing `busy`. A cursor the record no longer honours fails `stale-cursor`; the
-  client then sends `refresh`.
+  client then sends `refresh`. Treat each cursor as opaque and URL-encode it. The QiYan
+  conversation now uses a timestamp and row ID to handle ties and accepts legacy timestamps.
+  WebSocket rows with very large bodies show a marked excerpt. HTTP paging retains full bodies.
 - `GET conversations/:id/turns/:turnId/trace?subscriptionId=`: same gate; one trace read per
-  subscription at a time, and a second waits for the first rather than failing.
-- `POST conversations/:id/messages { clientId, text }` → `{ ok }`. In the QiYan conversation the
+  subscription at a time. Each subscription admits up to eight outstanding history requests
+  and eight traces. Excess requests return HTTP 503. Concurrent refreshes share a follow-up read.
+- `POST conversations/:id/messages { clientId, text, mappingId? }` → `{ ok }`. In the QiYan conversation the
   server parses `@nickname text` and sends it to that worker if the nickname exists (otherwise it
   is a message to QiYan, as today), echoing it in the QiYan conversation. The Web UI's `!command`
   (exec) and `/goal …` commands stay client syntax mapped to `/api/exec` and the goal route. QiYan
   sends get a clientId stamped into the owner transcript, so they are acknowledged like worker
-  sends.
-- `POST conversations/:id/interrupt`.
-- `POST conversations/:id/goal { requestId, action, objective? }`.
+  sends. Use a canonical lowercase UUID for a new message or goal. A repeated v1 send with
+  the same ID and content shares the in-flight result or checks the stored delivery outcome.
+- `POST conversations/:id/interrupt { mappingId?, turnId? }`.
+- `POST conversations/:id/goal { requestId, action, objective?, mappingId? }`.
 
 Error codes: `unauthorized`, `protocol`, `unknown-conversation`, `stale` (mapping changed),
 `stale-cursor`, `invalid`, `too-large`.

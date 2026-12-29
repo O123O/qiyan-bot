@@ -93,7 +93,12 @@ test("an endpoint discontinuity reaches only its active worker panels", () => {
   const localSubscription = bus.subscribe(local as unknown as WebSocket, target("one", "t1"));
   bus.subscribe(remote as unknown as WebSocket, { ...target("two", "t2"), endpointId: "remote" });
 
+  const tasks = { kind: "tasks-updated" as const, background: 1, subagents: 2, descriptions: [] };
+  bus.recordWorkerTasks("local", "unwatched", tasks);
+  bus.recordWorkerTasks("remote", "unwatched", tasks);
   bus.publishWorkerDiscontinuity("local");
+  assert.equal(bus.workerState("local", "unwatched").tasks, undefined);
+  assert.deepEqual(bus.workerState("remote", "unwatched").tasks, tasks);
 
   assert.deepEqual(JSON.parse(local.sent[0]!), {
     type: "worker/event", nickname: "one", requestId: localSubscription.requestId,

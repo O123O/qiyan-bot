@@ -4,7 +4,11 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { WebSocket } from "ws";
 import { fixture } from "./fixture-server.ts";
-import { event } from "../../src/client-api/protocol.ts";
+import { event, page } from "../../src/client-api/protocol.ts";
+import { ClientApi } from "../../src/client-api/server.ts";
+import { ConversationStore } from "../../src/storage/conversation-store.ts";
+import { createTestDatabase } from "../../src/storage/database.ts";
+import { DeliveryStore } from "../../src/storage/delivery-store.ts";
 
 function gatePromise() {
   let resolve!: () => void;
@@ -128,6 +132,167 @@ test(
     assert.equal((await client.until("attention")).kind, "turn-failed");
   },
 );
+
+test("QiYan pages through rows sharing a millisecond without skips or repeats", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const db = createTestDatabase();
+  t.after(() => db.close());
+  const store = new ConversationStore(db, new DeliveryStore(db));
+  api.reads.listOwnerConversation = store.listOwnerConversation.bind(store);
+  const at = Date.now();
+  const ids = Array.from({ length: 23 }, (_, i) => "assistant-commentary:t:item:" + String(i).padStart(2, "0"));
+  for (const id of ids) store.recordOwnerTranscriptEntry({ id, turnId: "t", kind: "commentary", body: id, at });
+  const client = await connect(t, api);
+  await client.hello();
+  client.send({ type: "subscribe", conversation: { kind: "qiyan" } });
+  const { subscriptionId, olderCursor } = await client.until("reset-begin");
+  const seen: string[] = [];
+  for (;;) {
+    const e = await client.next();
+    if (e.type === "reset-end") break;
+    if (e.type === "upsert") seen.push(e.row.id);
+  }
+  let cursor = olderCursor;
+  for (let i = 0; i < 3 && cursor; i++) {
+    const query = new URLSearchParams({ subscriptionId, before: cursor, limit: "2" });
+    const response = await fetch(api.base + "/api/v1/conversations/qiyan/rows?" + query, {
+      headers: { Authorization: "Bearer " + api.token },
+    });
+    const older = page.parse(await response.json());
+    seen.unshift(...older.rows.map((row) => row.id));
+    cursor = older.olderCursor;
+  }
+  assert.equal(cursor, null);
+  assert.deepEqual(seen, ids);
+});
+
+test("QiYan replaces live finals with panel entries and then a joined delivery", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const client = await connect(t, api);
+  await client.hello();
+  const entries = ["one", "two"].map((body, i) => ({
+    id: "assistant-final:t:i" + i, role: "assistant" as const, at: 100 + i, body,
+  }));
+  api.reads.listOwnerConversation = () => [];
+  client.send({ type: "subscribe", conversation: { kind: "qiyan" } });
+  await client.until("reset-end");
+  const visible = new Set<string>();
+  async function through(last: string) {
+    for (;;) {
+      const e = await client.next();
+      if (e.type === "remove") visible.delete(e.id);
+      if (e.type === "upsert") {
+        visible.add(e.row.id);
+        if (e.row.id === last) break;
+      }
+    }
+  }
+  for (const [i, entry] of entries.entries()) {
+    api.stream.handleNotification("local", "item/completed", {
+      threadId: "owner", turnId: "t",
+      item: { type: "agentMessage", id: "i" + i, text: entry.body, phase: i ? "final_answer" : null },
+    });
+  }
+  api.reads.listOwnerConversation = () => entries;
+  api.stream.handleNotification("local", "turn/completed", { threadId: "owner", turn: { id: "t", status: "completed" } });
+  await through(entries[1]!.id);
+  assert.deepEqual([...visible], entries.map((e) => e.id));
+  api.bus.broadcast({ type: "message", body: "one\ntwo", at: 102, id: "assistant:t" });
+  await through("assistant:t");
+  assert.deepEqual([...visible], ["assistant:t"]);
+});
+
+test("oversized history and delivered bodies fit WebSocket frames while HTTP retains the full text", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const client = await connect(t, api);
+  await client.hello();
+  const body = "界".repeat(400_000) + "end!";
+  const original = api.reads.readWorkerTurns;
+  api.reads.readWorkerTurns = async (...args) => {
+    const history = await original(...args);
+    history.messages = [{ ...history.messages[0]!, body }];
+    return history;
+  };
+  client.send({ type: "subscribe", conversation });
+  const { subscriptionId, olderCursor } = await client.until("reset-begin");
+  const closed = once(client.socket, "close").then(([code]) => "closed " + code);
+  const tail = await Promise.race([client.until("upsert").then((e) => e.row.body), closed]);
+  assert.match(tail, /^\[Earlier output truncated\]\n界+end!$/u);
+  await client.until("reset-end");
+  const query = new URLSearchParams({ subscriptionId, before: olderCursor! });
+  const response = await fetch(api.base + "/api/v1/conversations/worker:mobile/rows?" + query, {
+    headers: { Authorization: "Bearer " + api.token },
+  });
+  assert.equal(page.parse(await response.json()).rows[0]!.body, body);
+  api.stream.handleNotification("local", "turn/completed", { ...params, turn: { id: "t", status: "completed" } });
+  assert.equal((await client.until("upsert")).row.body, tail);
+  client.send({ type: "subscribe", conversation: { kind: "qiyan" } });
+  await client.until("reset-end");
+  // Control characters expand to six bytes each in JSON.
+  api.bus.broadcast({ type: "message", id: "large", at: 100, body: "\0".repeat(190_000) + "end!" });
+  const delivered = await Promise.race([client.until("upsert").then((e) => e.row.body), closed]);
+  assert.match(delivered, /^\[Earlier output truncated\]\n\0+end!$/u);
+});
+
+test("a slow page coalesces queued refreshes and a full reset takes precedence over merges", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const gate = gatePromise();
+  const started = gatePromise();
+  const original = api.reads.readWorkerTurns;
+  let reads = 0;
+  api.reads.readWorkerTurns = async (...args) => {
+    reads++;
+    started.resolve();
+    await gate.promise;
+    return original(...args);
+  };
+  const client = await connect(t, api);
+  await client.hello();
+  client.send({ type: "subscribe", conversation });
+  await started.promise;
+  const complete = () => api.stream.handleNotification("local", "turn/completed", {
+    ...params, turn: { id: "t", status: "completed" },
+  });
+  complete();
+  for (let i = 0; i < 25; i++) client.send({ type: "refresh" });
+  client.send({ type: "invalid" });
+  await client.until("error");
+  complete();
+  gate.resolve();
+  await client.until("reset-end");
+  assert.equal((await client.until("reset-begin")).from, null);
+  await client.until("reset-end");
+  client.send({ type: "invalid" });
+  await client.until("error");
+  assert.equal(reads, 2);
+});
+
+test("history and trace queues bound independent bursts and recover after draining", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const client = await connect(t, api);
+  await client.hello();
+  client.send({ type: "subscribe", conversation });
+  const { subscriptionId, olderCursor } = await client.until("reset-begin");
+  await client.until("reset-end");
+  const handler = api.bus.observer;
+  assert.ok(handler instanceof ClientApi);
+  const get = (path: string) => handler.http("GET", new URL(
+    api.base + "/api/v1/conversations/worker:mobile/" + path + "?subscriptionId=" + subscriptionId + "&before=" + olderCursor,
+  ), undefined);
+  const burst = (path: string) => Promise.all(Array.from({ length: 12 }, () => get(path)));
+  const results = await Promise.all([burst("rows"), burst("turns/t/trace")]);
+  for (const responses of results) {
+    assert.equal(responses.filter((r) => r.status === 200).length, 8);
+    assert.equal(responses.filter((r) => r.status === 503).length, 4);
+  }
+  assert.equal((await get("rows")).status, 200);
+  assert.equal((await get("turns/t/trace")).status, 200);
+});
 
 test("a remap invalidates a trace already in flight and a queued trace never starts", { timeout: 5000 }, async (t) => {
   const api = await fixture();
