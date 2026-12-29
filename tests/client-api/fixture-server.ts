@@ -9,7 +9,11 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
 // The production HTTP and WebSocket server with synthetic native records and ingress only.
-export async function fixture(port = 0, token: string = randomUUID()) {
+export async function fixture(
+  port = 0,
+  token: string = randomUUID(),
+  push?: import("../../src/client-api/push.ts").PushSender,
+) {
   const bus = new WebBus();
   const stream = createWorkerStream({
     bus,
@@ -92,6 +96,8 @@ export async function fixture(port = 0, token: string = randomUUID()) {
   };
   const dir = await mkdtemp(join(tmpdir(), "qiyan-fixture-"));
   const server = createWebServer({
+    deviceFile: join(dir, "linked-devices.json"),
+    ...(push ? { push } : {}),
     uploads: { dir, maxBytes: 1024 * 1024, ttlMs: 60000 },
     token,
     port,

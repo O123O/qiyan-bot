@@ -16,3 +16,9 @@ report.*.json
 webui-client/node_modules/
 webui-client/dist/
 *.tgz
+
+# Local Firebase configuration and device registry
+**/google-services.json
+**/*firebase-adminsdk*.json
+**/service-account*.json
+**/linked-devices.json

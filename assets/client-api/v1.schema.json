@@ -751,6 +751,7 @@
       "type": "string",
       "enum": [
         "unauthorized",
+        "forbidden",
         "protocol",
         "unknown-conversation",
         "stale",

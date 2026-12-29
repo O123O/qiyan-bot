@@ -1,3 +1,5 @@
+import {firebaseSender,type PushSender} from "../client-api/push.ts";
+import { DeviceAuth } from "../client-api/devices.ts";
 import { ClientApi } from "../client-api/server.ts";
 import { APP_VERSION } from "../version.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -151,6 +153,10 @@ export interface WebServerOptions {
   host: string;
   port: number;
   token: string;
+  deviceFile?: string;
+  push?: PushSender;
+  pushKeyPath?: string;
+  pushProject?: string;
   staticDir: string;
   bus: WebBus;
   reads: WebReadsDeps;
@@ -247,7 +253,13 @@ function tokenFromRequest(request: IncomingMessage, url: URL): string | undefine
 }
 
 export function createWebServer(options: WebServerOptions): WebServer {
-  const api = new ClientApi(options);
+  let push = options.push;
+  if (options.pushKeyPath) {
+    try { push = firebaseSender(options.pushKeyPath, options.pushProject); }
+    catch { options.report({level:"warn", code:"background_task_failed", component:"client_api",reason:"push_configuration"}); }
+  }
+  const devices = options.deviceFile ? new DeviceAuth(options.deviceFile,Date.now,push) : undefined;
+  const api = new ClientApi(options,devices);
   const host = options.host; // WEB_HOST/--host directly; a non-loopback bind prints the warning below
   // Recreated on each start() (and closed+cleared on stop()) so the handle is re-startable for the
   // manual web-UI toggle — a closed ws.Server rejects later handleUpgrade calls.
@@ -367,12 +379,35 @@ export function createWebServer(options: WebServerOptions): WebServer {
     const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
     const token = tokenFromRequest(request, url);
     const v1 = url.pathname.startsWith("/api/v1/");
-    if (!tokenValid(options.token, token)) {
+    const owner = tokenValid(options.token, token);
+    const admin = url.pathname === "/api/devices";
+    if (devices && (admin || url.pathname.startsWith("/api/device/"))) {
+      response.setHeader("cache-control", "no-store");
+      if (admin && !owner) { json(response, 401, { error: "Unauthorized" }); return; }
+      if (request.method !== "POST" || request.headers["x-qiyan-device"] !== "1" ||
+          (admin && request.headers["sec-fetch-site"] && request.headers["sec-fetch-site"] !== "same-origin")) {
+        json(response, 403, { error: "Forbidden" }); return;
+      }
+      const bytes = await readBytes(request, 4096);
+      let body: unknown;
+      try { body = JSON.parse(bytes?.toString() ?? ""); }
+      catch { json(response, 400, {error:"Invalid request"}); return; }
+      const result = devices.handle(url.pathname, body, request.headers.authorization);
+      json(response, result.status, result.data);
+      return;
+    }
+    const device = devices?.authorize(request.headers.authorization);
+    const mobileRoute = url.pathname === "/api/v1/conversations" || url.pathname.startsWith("/api/v1/conversations/") ||
+      (request.method === "POST" && url.pathname === "/api/upload");
+    if (!owner && !(device && mobileRoute)) {
       if (v1) { json(response, 401, { error: { code: "unauthorized", message: "Invalid access token." } }); return; }
       // A correct ?token= sets the cookie so later same-origin requests (and the WS) authenticate.
       response.writeHead(401, { "content-type": "text/plain" });
       response.end("unauthorized");
       return;
+    }
+    if (device && device.access === "read" && request.method !== "GET") {
+      json(response, 403, {error:{code:"forbidden",message:"This device is read-only."}}); return;
     }
     if (!request.headers.authorization && url.searchParams.has("token")) {
       response.setHeader("set-cookie", `${AUTH_COOKIE}=${encodeURIComponent(options.token)}; HttpOnly; SameSite=Lax; Path=/`);
@@ -385,6 +420,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
         try { body = JSON.parse(bytes.toString() || "{}"); }
         catch { json(response, 400, { error: { code: "invalid", message: "Invalid JSON." } }); return; }
       }
+      if (device && !devices?.authorize(request.headers.authorization)) { json(response, 401, {error:{code:"unauthorized",message:"Device session ended."}}); return; }
       const result = await api.http(request.method ?? "", url, body);
       json(response, result.status, result.body);
       return;
@@ -544,6 +580,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
       if (!options.uploads) { json(response, 501, { error: "uploads are disabled" }); return; }
       const chunks: Buffer[] = []; let size = 0;
       for await (const chunk of request) { size += chunk.length; if (size > options.uploads.maxBytes) { json(response, 413, { error: "file exceeds the size limit" }); return; } chunks.push(chunk as Buffer); }
+      if (device && !devices?.authorize(request.headers.authorization)) { json(response, 401, { error: "Device session ended." }); return; }
       const result = await storeUpload(options.uploads, url.searchParams.get("name") ?? "file", Buffer.concat(chunks), Date.now());
       json(response, "error" in result ? 400 : 200, result);
       return;
@@ -697,7 +734,8 @@ export function createWebServer(options: WebServerOptions): WebServer {
       server.on("upgrade", (request, socket, head) => {
         const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
         if (url.pathname !== "/ws" || !wss) { socket.destroy(); return; }
-        if (!tokenValid(options.token, tokenFromRequest(request, url))) {
+        const device = devices?.authorize(request.headers.authorization);
+        if (!device && !tokenValid(options.token, tokenFromRequest(request, url))) {
           socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
           return;
         }
@@ -705,6 +743,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
           // Legacy tabs require an immediate sessions push. Decide at upgrade so that
           // even a slow native client receives no frames before its hello.
           if (request.headers.authorization || url.searchParams.get("protocol") === "1") {
+            if (device) devices?.bind(device, ws);
             api.attach(ws);
             return;
           }
@@ -722,6 +761,8 @@ export function createWebServer(options: WebServerOptions): WebServer {
         server!.once("error", reject);
         server!.listen(options.port, host, () => { server!.off("error", reject); resolve(); });
       });
+      devices?.start();
+      if (push) { try { api.changed(); } catch { /* session reads may still be starting */ } }
       options.openGoalAdmission();
       // Expire uploaded files past their TTL: once now, then periodically.
       if (options.uploads) {
@@ -745,6 +786,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
     },
     async stop() {
       options.bus.observer = undefined;
+      devices?.stop();
       api.dispose();
       options.closeGoalAdmission();
       unsubscribeSessions?.();

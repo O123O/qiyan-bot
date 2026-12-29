@@ -24,6 +24,25 @@ body { margin:0; }
 .right { display:flex; align-items:center; gap:10px; }
 .live { font-size:12px; color:var(--muted); } .live.on { color:#3fd68a; }
 .ghost { background:transparent; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:5px 9px; cursor:pointer; }
+.devices-open { display:grid; place-items:center; }
+.devices { color:var(--text); background:var(--panel); padding:0; border:1px solid var(--line); width:min(460px,94vw); border-radius:20px; max-height:90vh; box-shadow:0 24px 90px #0005; }
+.devices::backdrop { background:#07131eb0; }
+.devices-inner { padding:24px; }
+.devices header,.devices footer,.device-item { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.devices h2 { margin:0; font-size:21px; }
+.devices p,.devices small { display:block; color:var(--muted); overflow-wrap:anywhere; }
+.devices [role=alert] { color:#ef6b73; }
+.devices section { background:var(--bg); padding:18px; border-radius:14px; margin:12px 0; overflow-wrap:anywhere; }
+.devices button,.devices select { font:inherit; border-radius:10px; cursor:pointer; padding:8px 13px; }
+.devices select { color:var(--text); background:var(--panel); border:1px solid var(--line); }
+.devices .primary { background:var(--accent); color:var(--accent-fg); font-weight:600; border:0; }
+.devices .danger { background:#b02b41; color:white; border:0; }
+.devices button:disabled { opacity:.6; }
+.pairing { text-align:center; }
+.devices .pairing svg { display:block; margin:14px auto; border-radius:10px; }
+.device-code { font:600 20px/2 monospace; color:var(--accent); text-align:center; margin-bottom:14px; }
+.device-list { border-top:1px solid var(--line); margin-top:18px; }
+.device-item { padding:14px 0; border-bottom:1px solid var(--line); margin-bottom:10px; overflow-wrap:anywhere; }
 
 .body { flex:1; display:flex; min-height:0; }
 .files { flex:0 0 auto; border-right:1px solid var(--line); background:var(--panel); display:flex; flex-direction:column; min-height:0; overflow:hidden; }

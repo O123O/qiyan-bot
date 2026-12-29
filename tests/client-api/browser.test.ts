@@ -83,3 +83,65 @@ test(
     assert.deepEqual(errors, []);
   },
 );
+
+test(
+  "the Web UI pairs and revokes a phone without disclosing the owner token",
+  { skip: !executablePath || !!process.env.QIYAN_TEST_WEBUI_DIR, timeout: 20000 },
+  async (t) => {
+    if (!executablePath) return;
+    const api = await fixture();
+    t.after(api.stop);
+    const browser = await chromium.launch({ executablePath });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    page.setDefaultTimeout(3500);
+    await page.goto(api.base + "/?token=" + api.token);
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    await button("Linked devices").click();
+    const start = page.waitForResponse(
+      async (r) => r.url().endsWith("/api/devices") && r.request().postDataJSON().action === "start",
+    );
+    await button("Link a phone").click();
+    await start;
+    await page.locator("svg[aria-label='Pairing QR code']").waitFor();
+    // A second owner tab replaces the one-use invitation. Hide the stale QR.
+    const replacement = await fetch(api.base + "/api/devices", {
+      method: "POST",
+      headers: { "x-qiyan-device": "1", authorization: "Bearer " + api.token },
+      body: JSON.stringify({ action: "start", origin: api.base }),
+    });
+    assert.equal(replacement.status, 200);
+    await button("Link a phone").waitFor();
+    const newStart = page.waitForResponse(
+      (r) => r.url().endsWith("/api/devices") && r.request().postDataJSON().action === "start",
+    );
+    await button("Link a phone").click();
+    const { code } = await (await newStart).json();
+    await page.locator("svg[aria-label='Pairing QR code']").waitFor();
+    assert.equal((await page.locator("dialog").innerText()).includes(api.token), false);
+    const { generateKeyPairSync, sign } = await import("node:crypto");
+    const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const signature = sign("sha256", Buffer.from(["qiyan-link-v1", api.base, code].join("\n")), privateKey).toString(
+      "base64url",
+    );
+    const claim = await fetch(api.base + "/api/device/claim", {
+      method: "POST",
+      headers: { "x-qiyan-device": "1" },
+      body: JSON.stringify({
+        code,
+        origin: api.base,
+        publicKey: publicKey.export({ format: "der", type: "spki" }).toString("base64url"),
+        name: "Test phone",
+        signature,
+      }),
+    });
+    assert.equal(claim.status, 200);
+    await page.getByText("Test phone", { exact: true }).waitFor();
+    await button("Approve").click();
+    await button("Revoke").click();
+    await button("Confirm revocation").click();
+    await page.getByText("No linked devices").waitFor();
+    await button("Close").click();
+    await page.locator(".composer textarea").waitFor();
+  },
+);

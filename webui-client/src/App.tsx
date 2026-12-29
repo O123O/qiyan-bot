@@ -1,3 +1,4 @@
+import { LinkedDevices } from "./LinkedDevices";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
@@ -1387,6 +1388,7 @@ export function App() {
         </nav>
         <div className="right">
           <span className={`live ${live ? "on" : ""}`}>{live ? "live" : "offline"}</span>
+          <LinkedDevices />
           <button className="ghost" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? "☀" : "☾"}</button>
         </div>
       </header>
