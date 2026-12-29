@@ -13,6 +13,7 @@ export async function fixture(
   port = 0,
   token: string = randomUUID(),
   push?: import("../../src/client-api/push.ts").PushSender,
+  mobileHome?: string,
 ) {
   const bus = new WebBus();
   const stream = createWorkerStream({
@@ -106,6 +107,7 @@ export async function fixture(
   await writeFile(join(project, "report.pdf"), samplePdf());
   worker.project_dir = project;
   const server = createWebServer({
+    ...(mobileHome ? { mobileHome } : {}),
     deviceFile: join(project, "private-data", "linked-devices.json"),
     pushAndroidPath: join(project, "android-settings.json"),
     ...(push ? { push } : {}),

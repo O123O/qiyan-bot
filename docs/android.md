@@ -5,11 +5,39 @@ Use [QiYan server 1.12.0 or later](https://github.com/O123O/qiyan-bot/releases) 
 ## Pair a phone
 
 1. [Configure and start QiYan](setup.md). Open the private Web UI. For a managed service, `qiyan-bot web-ui start` enables the listener and `qiyan-bot web-ui status` shows the sign-in URL. Treat that URL as an owner credential. Keep it out of screenshots, support tickets and proxy logs.
-2. Use a private HTTPS origin the phone can reach. Keep the default listener on loopback behind your private tunnel or reverse proxy. Forward HTTP and WebSocket upgrades on the same origin. For a USB test, run `adb reverse tcp:9520 tcp:9520` and use the loopback Web UI on the computer. USB forwarding stops when you disconnect the cable.
+2. For a private Wi-Fi or VPN hostname, enable [phone-only HTTPS](#phone-only-https) below. Alternatively, use an Android-trusted HTTPS origin the phone can reach. Keep the default listener on loopback behind your private tunnel or reverse proxy. Forward HTTP and WebSocket upgrades on the same origin. For a USB test, run `adb reverse tcp:9520 tcp:9520` and use the loopback Web UI on the computer. USB forwarding stops when you disconnect the cable.
 3. Open **Linked devices → Link a phone** in the browser. In the Android app, scan the QR code within 60 seconds. Check the address and compare the codes on both screens before approving.
 4. Choose **Read only** for conversations and traces. **Chat & worker controls** also permits agent instructions, interrupts, goal changes, uploads and previews of project files and recent uploads. A control device can request a project file even without a link in chat. Approve only trusted devices.
 
 The app uses its own key and short-lived credentials. Revoke a lost phone in **Linked devices**. A phone needs a connection to the server to load conversations, even when FCM can deliver alerts.
+
+## Phone-only HTTPS
+
+QiYan 1.13 and [Android 0.7.2](https://github.com/O123O/qiyan-android/releases/tag/v0.7.2) support a private hostname without a registered domain, public port, separate proxy or phone-wide certificate installation. The phone and owner Web UI run through the same QiYan process. The HTTPS port accepts device pairing, authenticated mobile API calls and device WebSockets. It refuses the browser UI, owner tokens and device administration.
+
+1. Keep the Web UI on loopback with `qiyan-bot web-ui start --host 127.0.0.1`. Use a local browser or a private SSH tunnel to reach it. The optional phone listener does not change an existing Web UI bind address.
+2. Choose a stable DNS name the phone can resolve, such as a VPN hostname or a computer's advertised `.local` name on Wi-Fi. Use a lowercase hostname without a scheme or port. Install OpenSSL 1.1.1 or newer for initial certificate generation.
+3. Create `~/.qiyan-bot/mobile-https.json` with permissions 0600. Replace the example hostname, server interface IPv4 address and allowed client subnet. If using a custom QiYan home, use that directory instead.
+
+```json
+{
+  "hostname": "worker.vpn.example",
+  "address": "192.0.2.10",
+  "clients": "192.0.2.0/24",
+  "port": 9443
+}
+```
+
+4. Allow TCP 9443 only from the intended interface and client network in the firewall. Avoid port forwarding. Apply changes with `qiyan-bot web-ui stop` followed by `qiyan-bot web-ui start` on a managed service. Restart a foreground process. Both endpoints follow the Web UI lifecycle.
+5. Reload the local Web UI. In **Linked devices**, check the private HTTPS hostname, select **Link a phone** and follow the pairing instructions above. Confirm the phone connects after disconnecting USB.
+
+**Laptops with NetworkManager.** Replace `address` with both `"interface": "wlan0"` and `"connection": "YOUR-CONNECTION-UUID"`. Get the active profile UUID with `nmcli -g GENERAL.CON-UUID device show wlan0` using the correct interface name. QiYan checks the profile and IPv4 address approximately every ten seconds and closes phone sockets when it detects a change. Keep firewall restrictions in place. Update the subnet if your network changes.
+
+**Identity and renewal.** On first use QiYan generates a two-year self-signed leaf certificate in `mobile-https/server.crt` and a private key in `mobile-https/server.key` inside QiYan home. Keep that directory private and outside workspaces. Only the public certificate appears in the one-time QR code. Android checks the hostname, validity and exact certificate on each new connection. A new IP under the same name and certificate does not require a new pairing. For a static bind, update the address and restart the listeners.
+
+To migrate from the Android repository's helper, stop the helper and copy its matching `server.key` and `server.crt` into the private directory before enabling this feature. Use permissions 0700 for the directory and 0600 for both files. Keep the original hostname and port to preserve pairings. Do not run both listeners on the same address and port.
+
+**Troubleshooting.** If the Web UI reports that phone HTTPS is unavailable, check the network profile, firewall, port conflicts, hostname and certificate expiry. Use `openssl x509 -in ~/.qiyan-bot/mobile-https/server.crt -noout -enddate`. A broken or expired identity is never silently replaced. To rotate it, stop the Web UI, securely move the old identity directory aside, start the Web UI, revoke old devices and pair again. To disable phone HTTPS, remove the configuration file and restart the listeners. Keep the existing identity for future use.
 
 ## Set up FCM on the server
 

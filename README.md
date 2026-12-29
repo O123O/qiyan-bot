@@ -103,7 +103,9 @@ After starting QiYan, run `qiyan-bot web-ui start` and open the private sign-in 
 
 [Download QiYan for Android](https://github.com/O123O/qiyan-android/releases) and use **Linked devices → Link a phone** in the Web UI. Compare the pairing codes and choose read-only or control access. One APK supports several servers. Chat and live notifications work without Firebase.
 
-For alerts while the phone is disconnected, follow the [Android and Firebase Cloud Messaging setup guide](https://github.com/O123O/qiyan-bot/blob/main/docs/android.md). It covers the two JSON files, systemd settings, delivery tests and troubleshooting. QiYan 1.12 reads the FCM file paths from the process environment. Adding them to QiYan's managed `.env` prevents startup.
+For Wi-Fi or VPN access without a domain, [enable phone-only HTTPS](https://github.com/O123O/qiyan-bot/blob/main/docs/android.md#phone-only-https). QiYan generates a private certificate and includes it in the pairing QR code. Keep the owner Web UI on loopback. Requires QiYan 1.13 and Android app 0.7.2 or later.
+
+For alerts while the phone is disconnected, follow the [Android and Firebase Cloud Messaging setup guide](https://github.com/O123O/qiyan-bot/blob/main/docs/android.md). It covers the two JSON files, systemd settings, delivery tests and troubleshooting. QiYan reads the FCM file paths from the process environment. Adding them to QiYan's managed `.env` prevents startup.
 
 ## Configure and run
 

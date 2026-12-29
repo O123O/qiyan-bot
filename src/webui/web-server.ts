@@ -1,3 +1,5 @@
+import { startMobileHttps, type MobileHttps } from "./mobile-https.ts";
+import type { Duplex } from "node:stream";
 import {firebaseSender,type PushSender} from "../client-api/push.ts";
 import { DeviceAuth } from "../client-api/devices.ts";
 import { previewKind, previewTarget } from "../client-api/file-preview.ts";
@@ -201,6 +203,7 @@ export interface WebServerOptions {
   port: number;
   token: string;
   deviceFile?: string;
+  mobileHome?: string;
   push?: PushSender;
   pushKeyPath?: string;
   pushAndroidPath?: string;
@@ -311,6 +314,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
   // manual web-UI toggle — a closed ws.Server rejects later handleUpgrade calls.
   let wss: WebSocketServer | undefined;
   let server: Server | undefined;
+  let mobile: MobileHttps | undefined;
   let unsubscribeSessions: (() => void) | undefined;
   let uploadSweep: ReturnType<typeof setInterval> | undefined;
   let lastSessions = "";
@@ -421,9 +425,13 @@ export function createWebServer(options: WebServerOptions): WebServer {
     response.end("not found");
   };
 
-  const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+  const handle = async (request: IncomingMessage, response: ServerResponse, phone: boolean): Promise<void> => {
     const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
-    const token = tokenFromRequest(request, url);
+    if (phone && (url.searchParams.has("token") || url.pathname === "/api/devices")) {
+      response.writeHead(403).end();
+      return;
+    }
+    const token = phone ? undefined : tokenFromRequest(request, url);
     const v1 = url.pathname.startsWith("/api/v1/");
     const owner = tokenValid(options.token, token);
     const admin = url.pathname === "/api/devices";
@@ -438,7 +446,17 @@ export function createWebServer(options: WebServerOptions): WebServer {
       let body: unknown;
       try { body = JSON.parse(bytes?.toString() ?? ""); }
       catch { json(response, 400, {error:"Invalid request"}); return; }
+      const action = admin && body && typeof body === "object" && "action" in body ? body.action : undefined;
+      if (mobile && action === "start") {
+        if (!mobile.pairing) { json(response, 503, { error: "Mobile HTTPS unavailable" }); return; }
+        body = { action, origin: mobile.pairing.origin };
+      }
       const result = devices.handle(url.pathname, body, request.headers.authorization);
+      if (mobile && result.status === 200 && (action === "list" || action === "start")) {
+        const extra = action === "start" ? { certificate: mobile.pairing?.certificate } : { mobileOrigin: mobile.pairing?.origin ?? null };
+        json(response, 200, { ...result.data, ...extra });
+        return;
+      }
       if (url.pathname === "/api/device/push" && result.status === 200) options.bus.observe(() => api.changed());
       json(response, result.status, result.data);
       return;
@@ -780,12 +798,21 @@ export function createWebServer(options: WebServerOptions): WebServer {
         try { api.changed(); }
         catch { options.report({ level: "warn", code: "background_task_failed", component: "client_api", reason: "snapshot" }); }
       });
-      server = createServer((request, response) => { void handle(request, response).catch(() => { try { response.writeHead(500); response.end("error"); } catch { /* already sent */ } }); });
-      server.on("upgrade", (request, socket, head) => {
-        const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
+      const serve = (phone: boolean) => (request: IncomingMessage, response: ServerResponse) => {
+        void handle(request, response, phone).catch(() => {
+          if (response.headersSent) response.destroy();
+          else response.writeHead(500).end("error");
+        });
+      };
+      server = createServer(serve(false));
+      const upgrade = (phone: boolean) => (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+        let url: URL;
+        try { url = new URL(request.url ?? "/", "http://localhost"); }
+        catch { socket.destroy(); return; }
+        if (phone && url.searchParams.has("token")) { socket.destroy(); return; }
         if (url.pathname !== "/ws" || !wss) { socket.destroy(); return; }
         const device = devices?.authorize(request.headers.authorization);
-        if (!device && !tokenValid(options.token, tokenFromRequest(request, url))) {
+        if (!device && (phone || !tokenValid(options.token, tokenFromRequest(request, url)))) {
           socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
           return;
         }
@@ -807,11 +834,22 @@ export function createWebServer(options: WebServerOptions): WebServer {
           ws.on("close", remove);
           ws.on("error", remove);
         });
-      });
+      };
+      server.on("upgrade", upgrade(false));
+      // Do not mint a loopback invitation while the private identity is being loaded.
+      if (options.mobileHome && devices) mobile = { async stop() {} };
       await new Promise<void>((resolve, reject) => {
         server!.once("error", reject);
         server!.listen(options.port, host, () => { server!.off("error", reject); resolve(); });
       });
+      if (options.mobileHome && devices) {
+        const warn = () => options.report({ level: "warn", code: "background_task_failed", component: "web_ui", reason: "mobile_https" });
+        try { mobile = await startMobileHttps(options.mobileHome, serve(true), upgrade(true), warn); }
+        catch {
+          warn();
+          mobile = { async stop() {} };
+        }
+      }
       devices?.start();
       if (push) { try { api.changed(); } catch { /* session reads may still be starting */ } }
       options.openGoalAdmission();
@@ -837,6 +875,8 @@ export function createWebServer(options: WebServerOptions): WebServer {
     },
     async stop() {
       options.bus.observer = undefined;
+      await mobile?.stop();
+      mobile = undefined;
       devices?.stop();
       api.dispose();
       options.closeGoalAdmission();

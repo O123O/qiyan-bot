@@ -10,8 +10,8 @@ type Device = {
   lastSeen: number;
   expired: boolean;
 };
-type Snapshot = { devices: Device[]; pending: Device | null; until: number | null };
-type Invite = { code: string; origin: string; until: number };
+type Snapshot = { mobileOrigin?: string | null; devices: Device[]; pending: Device | null; until: number | null };
+type Invite = { certificate?: string; code: string; origin: string; until: number };
 const fingerprint = (s: string) => s.match(/.{4}/g)?.join(" · ");
 async function request(action: string, data: object = {}) {
   const r = await fetch("/api/devices", {
@@ -128,7 +128,11 @@ function Manager({ close }: { close: () => void }) {
       setBusy(false);
     }
   }
-  const payload = invite ? ["qiyan-pair-v1", invite.origin, invite.code].join("|") : "";
+  const payload = !invite
+    ? ""
+    : invite.certificate
+      ? ["qiyan-pair-v2", invite.origin, invite.code, invite.certificate].join("|")
+      : ["qiyan-pair-v1", invite.origin, invite.code].join("|");
   const pending = state?.pending;
   const secure = location.protocol === "https:" || ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
   return (
@@ -183,7 +187,7 @@ function Manager({ close }: { close: () => void }) {
         ) : invite ? (
           <section className="pairing">
             <strong>Scan with QiYan for Android</strong>
-            <QRCodeSVG aria-label="Pairing QR code" size={225} value={payload} level="M" marginSize={4} />
+            <QRCodeSVG aria-label="Pairing QR code" size={invite.certificate ? 360 : 225} value={payload} level="M" marginSize={4} />
             <small>{invite.origin}</small>
             <p>Single use · Expires in {remaining}s</p>
             <footer>
@@ -197,8 +201,11 @@ function Manager({ close }: { close: () => void }) {
           </section>
         ) : !secure ? (
           <p>Open the Web UI over HTTPS or a loopback tunnel to pair a phone.</p>
+        ) : state?.mobileOrigin === null ? (
+          <p role="alert">Phone HTTPS is unavailable. Check the server’s private network and certificate.</p>
         ) : (
           <>
+            {state?.mobileOrigin && <p>Private HTTPS · {state.mobileOrigin}</p>}
             <button
               className="primary"
               disabled={!state || busy}
@@ -206,7 +213,7 @@ function Manager({ close }: { close: () => void }) {
             >
               Link a phone
             </button>
-            {location.protocol === "http:" && <p>Loopback requires a tunnel from the phone to this port.</p>}
+            {!state?.mobileOrigin && location.protocol === "http:" && <p>Loopback requires a tunnel from the phone to this port.</p>}
           </>
         )}
         {state && (

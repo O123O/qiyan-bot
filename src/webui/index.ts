@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AppPhase } from "../app.ts";
 import type { CanonicalChatSource } from "../core/types.ts";
@@ -154,7 +155,7 @@ export function createWebUiPhase(deps: WebUiPhaseDeps): AppPhase {
   };
 
   const createServer = (host: string, port: number, token: string): WebServerHandle => createWebServer({
-    host, port, token, staticDir: deps.staticDir,
+    host, port, token, staticDir: deps.staticDir, mobileHome: dirname(deps.statePath),
     ...(deps.pushProject ? { pushProject: deps.pushProject } : {}),
     ...(deps.pushAndroidPath ? { pushAndroidPath: deps.pushAndroidPath } : {}),
     ...(deps.pushKeyPath ? { pushKeyPath: deps.pushKeyPath } : {}),

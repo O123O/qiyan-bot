@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { existsSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
@@ -214,3 +215,42 @@ test("browser loads Markdown, images and downloads through conversation previews
     await page.locator(".modal").waitFor({state:"detached"});
   }
 });
+
+test(
+  "the local Web UI offers the private certificate and HTTPS origin to Android",
+  { skip: !executablePath || !!process.env.QIYAN_TEST_WEBUI_DIR, timeout: 20000 },
+  async (t) => {
+    if (!executablePath) return;
+    const home = await mkdtemp(join(tmpdir(), "qiyan-https-ui-"));
+    await writeFile(join(home, "mobile-https.json"), JSON.stringify({
+      hostname: "phone.vpn.example", address: "127.0.0.1", clients: "127.0.0.0/8", port: 0,
+    }));
+    const api = await fixture(0, undefined, undefined, home);
+    t.after(async () => { await api.stop(); await rm(home, { recursive: true, force: true }); });
+    const browser = await chromium.launch({ executablePath });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.addInitScript({ content: `
+      Object.defineProperty(navigator, "clipboard", { value: {
+        writeText: async (text) => { document.body.dataset.copied = text; },
+      }});
+    ` });
+    await page.goto(api.base + "/?token=" + api.token);
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    await button("Linked devices").click();
+    await page.getByText(/Private HTTPS/).waitFor();
+    const started = page.waitForResponse(
+      (r) => r.url().endsWith("/api/devices") && r.request().postDataJSON().action === "start",
+    );
+    await button("Link a phone").click();
+    const invite = await (await started).json();
+    await page.locator("svg[aria-label='Pairing QR code']").waitFor();
+    await button("Copy pairing code").click();
+    await button("Copied").waitFor();
+    const payload = await page.locator("body").getAttribute("data-copied");
+    assert.equal(payload, ["qiyan-pair-v2", invite.origin, invite.code, invite.certificate].join("|"));
+    assert.ok(!payload?.includes(api.token));
+    assert.equal(new URL(invite.origin).hostname, "phone.vpn.example");
+  },
+);

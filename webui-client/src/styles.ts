@@ -39,7 +39,7 @@ body { margin:0; }
 .devices .danger { background:#b02b41; color:white; border:0; }
 .devices button:disabled { opacity:.6; }
 .pairing { text-align:center; }
-.devices .pairing svg { display:block; margin:14px auto; border-radius:10px; }
+.devices .pairing svg { display:block; max-width:100%; height:auto; margin:14px auto; border-radius:10px; }
 .device-code { font:600 20px/2 monospace; color:var(--accent); text-align:center; margin-bottom:14px; }
 .device-list { border-top:1px solid var(--line); margin-top:18px; }
 .device-item { padding:14px 0; border-bottom:1px solid var(--line); margin-bottom:10px; overflow-wrap:anywhere; }
