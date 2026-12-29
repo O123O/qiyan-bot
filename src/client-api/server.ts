@@ -19,6 +19,16 @@ import { Timeline, keyOf, ownerOrder, transmit, type Target, type Pending } from
 import { workerStatus } from "./worker-status.ts";
 
 type Alert = Extract<Event, { type: "attention" }>;
+function excerpt(text: string) {
+  // Avoid copying a long reply or retaining a slice of its backing string.
+  const points = Array.from(
+    text
+      .slice(0, 4096)
+      .replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, " ")
+      .trim(),
+  );
+  return points.length > 160 ? points.slice(0, 159).join("") + "…" : points.join("");
+}
 const retention = 30 * 60 * 1000;
 const qiyan: Conversation = { kind: "qiyan" };
 const worker = (nickname: string): Conversation => ({ kind: "worker", nickname });
@@ -40,6 +50,8 @@ export class ClientApi implements ConversationObserver {
   private targets = new Map<string, Target>();
   private activity = new Map<string, number>();
   private alertClients = new Set<WebSocket>();
+  private previewClients = new Set<WebSocket>();
+  private previews = new Map<string, { turn: string; text: string }>();
   private retainUntil = 0;
   private cursor: string = crypto.randomUUID();
   private alerts: { before: string; target: string; event: Alert }[] = [];
@@ -56,6 +68,8 @@ export class ClientApi implements ConversationObserver {
     this.targets.clear();
     this.activity.clear();
     this.alertClients.clear();
+    this.previewClients.clear();
+    this.previews.clear();
     this.alerts = [];
     this.retainUntil = 0;
     this.cursor = crypto.randomUUID();
@@ -121,6 +135,7 @@ export class ClientApi implements ConversationObserver {
         this.drop(t);
       }
     for (const k of this.pending.keys()) if (!keys.has(k)) this.pending.delete(k);
+    for (const k of this.previews.keys()) if (!keys.has(k)) this.previews.delete(k);
     for (const k of this.activity.keys()) if (!keys.has(k)) this.activity.delete(k);
     const data = JSON.stringify(conversations.map(({ lastActivityAt: _, ...rest }) => rest));
     if (data !== this.lastList) this.publish({ type: "conversations", conversations });
@@ -155,6 +170,7 @@ export class ClientApi implements ConversationObserver {
     socket.on("error", () => socket.terminate());
     socket.on("close", () => {
       this.sockets.delete(socket);
+      this.previewClients.delete(socket);
       if (this.alertClients.delete(socket)) this.retainUntil = Date.now() + retention;
       const t = this.current(socket);
       if (t) {
@@ -173,6 +189,7 @@ export class ClientApi implements ConversationObserver {
           const conversations = this.list();
           const replay = cmd.alertsAfter !== undefined;
           if (replay) this.alertClients.add(socket);
+          if (cmd.previews) this.previewClients.add(socket);
           const start = replay ? this.alerts.findIndex((a) => a.before === cmd.alertsAfter) : -1;
           const missed =
             start < 0
@@ -248,18 +265,26 @@ export class ClientApi implements ConversationObserver {
   }
   // A separate cursor covers every conversation, including those with no open panel.
   // Keep only event metadata. Old clients still receive their original unsequenced events.
-  private attention(target: Target, event: Alert) {
-    if (!this.devices?.watching && !this.alertClients.size && Date.now() >= this.retainUntil) {
+  private attention(target: Target, event: Alert, preview?: string) {
+    if (
+      !this.devices?.watching &&
+      !this.previewClients.size &&
+      !this.alertClients.size &&
+      Date.now() >= this.retainUntil
+    ) {
       this.publish(event);
       return;
     }
     const before = this.cursor;
     this.cursor = crypto.randomUUID();
     const tagged = { ...event, alertCursor: this.cursor };
-    this.devices?.notify(keyOf(event.conversation), this.cursor);
+    this.devices?.notify(keyOf(event.conversation), this.cursor, event.kind, preview);
     this.alerts.push({ before, target: key(target), event: tagged });
     if (this.alerts.length > 128) this.alerts.shift();
-    for (const socket of this.sockets) transmit(socket, this.alertClients.has(socket) ? tagged : event);
+    for (const socket of this.sockets) {
+      const frame = this.alertClients.has(socket) ? tagged : event;
+      transmit(socket, preview && this.previewClients.has(socket) ? { ...frame, preview } : frame);
+    }
   }
   blocked(endpoint: string, thread: string, turnId?: string) {
     for (const target of this.match(endpoint, thread))
@@ -283,14 +308,32 @@ export class ClientApi implements ConversationObserver {
           this.publish({ type: "activity", conversation, at });
         }
       }
-      if (event.kind === "turn-completed")
-        this.attention(target, {
-          type: "attention",
-          conversation,
-          kind: event.status === "failed" ? "turn-failed" : "turn-finished",
-          turnId: event.turnId,
-          at: Date.now(),
-        });
+      const id = key(target);
+      if (event.kind === "turn-started" || event.kind === "stream-discontinuity") this.previews.delete(id);
+      if (
+        event.kind === "item-completed" &&
+        event.item.type === "agent-message" &&
+        (!event.item.phase || event.item.phase === "final_answer") &&
+        (this.previewClients.size || this.devices?.wantsPreviews)
+      ) {
+        this.previews.set(id, { turn: event.turnId, text: excerpt(event.item.text) });
+      }
+      if (event.kind === "turn-completed") {
+        const pending = this.previews.get(id);
+        const preview = pending?.turn === event.turnId ? pending.text : undefined;
+        if (preview !== undefined) this.previews.delete(id);
+        this.attention(
+          target,
+          {
+            type: "attention",
+            conversation,
+            kind: event.status === "failed" ? "turn-failed" : "turn-finished",
+            turnId: event.turnId,
+            at: Date.now(),
+          },
+          preview,
+        );
+      }
     }
     for (const t of this.timelines.values())
       if (t.target.endpoint === endpoint && t.target.thread === thread) {
@@ -302,6 +345,7 @@ export class ClientApi implements ConversationObserver {
       }
   }
   discontinuity(endpoint: string) {
+    for (const target of this.targets.values()) if (target.endpoint === endpoint) this.previews.delete(key(target));
     for (const t of this.timelines.values())
       if (t.target.endpoint === endpoint) t.worker({ kind: "stream-discontinuity" });
   }

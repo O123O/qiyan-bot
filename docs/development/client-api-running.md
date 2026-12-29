@@ -23,7 +23,7 @@ Open the authenticated Web UI using an HTTPS origin reachable from the phone. Fo
 
 Device endpoints accept JSON POSTs with `X-QiYan-Device: 1`. The owner uses `/api/devices` with actions `list`, `start`, `approve`, `cancel`, `revoke` or `revokeAll`. The invitation contains only the origin and a single-use random code with a format marker. The phone signs the claim using a P-256 key and sends its public key to `/api/device/claim`. After approval it signs a fresh one-minute nonce from `/api/device/challenge` and exchanges it at `/api/device/access` for a 15-minute bearer token. Pairing codes, challenges and bearer tokens are memory-only. Expiry closes the socket and the app reconnects with a new challenge. Signing in renews a 90-day inactivity window. An authenticated device can update its own delivery settings at `/api/device/push` or revoke itself at `/api/device/unlink`.
 
-Keep `<QIYAN_HOME>/data/linked-devices.json` private. It contains public keys, device names, origins, permissions, timestamps and optional push identifiers and mute settings. The server writes it with mode 0600.
+Keep `<QIYAN_HOME>/data/linked-devices.json` private. It contains public keys, device names, origins, permissions, timestamps and optional push identifiers, mute settings and symmetric preview keys. The server writes it with mode 0600.
 
 ## Transport
 
@@ -70,7 +70,13 @@ By default notifications use the private connection. To enable FCM for disconnec
 
 Set `QIYAN_FCM_CREDENTIALS` in the bot process environment to the absolute path of its private service account JSON. Store the file outside source control, readable only by the service user. Set `QIYAN_FCM_PROJECT_ID` to the Android Firebase project ID if the projects differ. Restart the bot with those settings. The Android build needs its own client configuration and the user must enable **Google push alerts**. Never give the service account key to the app.
 
-The server sends an installation ID and random event ID to FCM with a five-minute TTL. Google can observe project, network and timing metadata. Chat content, session names, server URLs and QiYan credentials stay out of the payload. Delivery is best effort. Use a test instance and verify a generic alert after closing the app with background monitoring off. Tap it to reconnect privately.
+One operator configures FCM for the server and distributes an Android build configured for the same target Firebase project. Anyone linking that build can enable push without a Firebase console account. Independent installations should use their own projects and builds. Keep the service account private even if distributing the app publicly. The app can use the direct connection and background monitoring without FCM.
+
+FCM receives the installation ID and a random event ID with a five-minute TTL. With **Rich notifications** enabled the data also includes a padded, encrypted `box`. Google can observe project, network and timing metadata. The server keeps QiYan credentials and server URLs out of the envelope. The encrypted fields contain the conversation key, task status and an optional excerpt of the last completed agent reply for the same turn. The excerpt is limited to 160 Unicode code points including an ellipsis. It may contain sensitive information from the reply. Delivery is best effort.
+
+With `previews: true` and a registered installation ID, `/api/device/push` returns a random 256-bit `previewKey` over the authenticated connection. Treat the response and the device registry as secrets. The key is specific to that pairing and installation. Disabling previews on the server drops the key. For AES-256-GCM, the server pads UTF-8 JSON with spaces to 1152 bytes and authenticates the newline-separated strings `qiyan-alert-v1`, device ID and event ID as associated data. The unpadded base64url box contains the 12-byte random IV, ciphertext and 16-byte authentication tag in that order.
+
+Live clients request the optional `preview` field on attention events by setting `previews: true` in hello. Replay remains metadata-only. To verify push on a test instance, close the app with background monitoring off and complete a task while the phone is unlocked. Check the preview or generic alert according to the settings.
 
 ## Browser compatibility
 

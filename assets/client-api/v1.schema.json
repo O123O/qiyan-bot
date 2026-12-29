@@ -14,6 +14,9 @@
               "type": "number",
               "const": 1
             },
+            "previews": {
+              "type": "boolean"
+            },
             "alertsAfter": {
               "anyOf": [
                 {
@@ -191,6 +194,10 @@
             },
             "alertCursor": {
               "$ref": "#/$defs/__schema0"
+            },
+            "preview": {
+              "type": "string",
+              "maxLength": 320
             },
             "conversation": {
               "$ref": "#/$defs/__schema1"

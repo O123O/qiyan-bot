@@ -240,3 +240,63 @@ test("cross-project push uses the target Firebase project and rejects malformed 
   assert.equal(pushEndpoint("sender-demo"), "https://fcm.googleapis.com/v1/projects/sender-demo/messages:send");
   assert.throws(() => pushEndpoint("sender-demo", "untrusted/url"));
 });
+
+test("opt-in alerts encrypt a bounded final reply for that phone and keep plaintext out of FCM", async (t) => {
+  const { createDecipheriv } = await import("node:crypto");
+  const sent: { event: string; box?: string }[] = [];
+  const api = await fixture(0, undefined, {
+    async send(fid, event, box) {
+      sent.push(pushPayload(fid, event, box).message.data);
+      return "sent";
+    },
+  });
+  t.after(api.stop);
+  const { admin, claim, login, post } = deviceApi(api);
+  const { code } = (await admin({ action: "start", origin: api.base })).data;
+  const { id } = (await claim(code)).data;
+  await admin({ action: "approve", id, access: "read" });
+  const token = await login(id);
+  await fetch(api.base + "/api/v1/conversations", { headers: { Authorization: "Bearer " + token } });
+  const fid = "b".repeat(22);
+  const register = async (previews: boolean) => (await post("device/push", { fid, previews }, token)).data;
+  const { previewKey } = await register(true);
+  assert.ok(typeof previewKey === "string");
+  assert.equal((await register(true)).previewKey, previewKey);
+  assert.ok(!JSON.stringify((await admin({ action: "list" })).data).includes(previewKey));
+  const emit = (method: string, params: object) =>
+    api.stream.handleNotification("local", method, { threadId: "thread", turnId: "one", ...params });
+  const item = (text: string, phase: string) =>
+    emit("item/completed", { item: { id: randomUUID(), type: "agentMessage", phase, text } });
+  const finish = (id: string, status = "completed") => emit("turn/completed", { turn: { id, status } });
+  item("Private\n  result " + "🌈".repeat(500), "final_answer");
+  finish("different", "failed");
+  finish("one");
+  item("hidden", "commentary");
+  finish("one");
+  api.bus.observer?.blocked("local", "thread", "one");
+  const read = (i: number, event = sent[i]!.event) => {
+    const bytes = Buffer.from(sent[i]!.box!, "base64url");
+    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(previewKey, "base64url"), bytes.subarray(0, 12));
+    decipher.setAAD(Buffer.from("qiyan-alert-v1\n" + id + "\n" + event));
+    decipher.setAuthTag(bytes.subarray(-16));
+    return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(12, -16)), decipher.final()]).toString());
+  };
+  assert.deepEqual(read(0), { key: "worker:mobile", kind: "turn-failed" });
+  assert.deepEqual(read(1), {
+    key: "worker:mobile",
+    kind: "turn-finished",
+    preview: "Private result " + "🌈".repeat(144) + "…",
+  });
+  assert.deepEqual(read(2), { key: "worker:mobile", kind: "turn-finished" });
+  assert.deepEqual(read(3), { key: "worker:mobile", kind: "blocked" });
+  assert.throws(() => read(1, sent[0]!.event));
+  for (const data of sent) {
+    assert.deepEqual(Object.keys(data).sort(), ["box", "event"]);
+    assert.ok(JSON.stringify(data).length < 3500);
+    assert.doesNotMatch(JSON.stringify(data), /worker:mobile|Private result|turn-failed/);
+  }
+  await register(false);
+  finish("new");
+  assert.deepEqual(Object.keys(sent.at(-1)!), ["event"]);
+  assert.notEqual((await register(true)).previewKey, previewKey);
+});

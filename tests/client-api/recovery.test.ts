@@ -312,8 +312,8 @@ test("quick actions refuse replaced sessions and obsolete turns", async (t) => {
   assert.equal((await request("messages", { mappingId: "old", clientId: randomUUID(), text: "no" })).status, 409);
   assert.equal((await request("interrupt", { mappingId: "mapping", turnId: "ended" })).status, 409);
   assert.deepEqual(api.calls, []);
-  api.reads.nativeSession = () => ({availability:"ready",status:"active",activeTurnId:"fresh"}) as never;
-  assert.equal((await request("interrupt", {mappingId:"mapping",turnId:"fresh"})).status, 200);
+  api.reads.nativeSession = () => ({ availability: "ready", status: "active", activeTurnId: "fresh" }) as never;
+  assert.equal((await request("interrupt", { mappingId: "mapping", turnId: "fresh" })).status, 200);
   assert.deepEqual(api.calls, ["stop mobile"]);
 });
 
@@ -337,3 +337,28 @@ test("a failing native observer cannot block legacy web delivery", async (t) => 
   assert.equal(JSON.parse(String((await frames.next()).value![0])).id, "still-live");
   api.stream.handleNotification("local", "item/agentMessage/delta", { ...params, delta: "part" });
 });
+
+test(
+  "only opted-in live sockets receive reply previews and replay stays metadata-only",
+  { timeout: 5000 },
+  async (t) => {
+    const api = await fixture();
+    t.after(api.stop);
+    const plain = await connect(t, api);
+    await plain.hello();
+    const rich = await connect(t, api);
+    rich.send({ type: "hello", protocol: 1, alertsAfter: "", previews: true });
+    const cursor = (await rich.until("welcome")).alertCursor;
+    await rich.until("conversations");
+    api.stream.handleNotification("local", "item/completed", {
+      ...params,
+      item: { id: "a", type: "agentMessage", text: "All done." },
+    });
+    api.stream.handleNotification("local", "turn/completed", { ...params, turn: { id: "t", status: "completed" } });
+    assert.equal((await rich.until("attention")).preview, "All done.");
+    assert.equal((await plain.until("attention")).preview, undefined);
+    const replay = await connect(t, api);
+    replay.send({ type: "hello", protocol: 1, alertsAfter: cursor, previews: true });
+    assert.equal((await replay.until("attention")).preview, undefined);
+  },
+);
