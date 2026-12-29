@@ -122,6 +122,9 @@ export interface CursorSessionOptions {
   // subagent of it is open, before QiYan stops that run and sends the message as the turn's next
   // run; see `STEER_HANDOFF_MS`. Zero turns it off.
   readonly steerHandoffMs?: number;
+  // How long a run must have been silent, with nothing of its own open, when its connection drops
+  // for the turn to be continued with `LOST_WAIT_NOTE` rather than resumed; see `LOST_WAIT_MS`.
+  readonly lostWaitMs?: number;
   // Told the text of each message that started a run, with the run's id, once Cursor accepts it.
   // Cursor's store keeps the run but not the prompt; see `prompt-log.ts`.
   readonly recordPrompt?: (record: { agentId: string; runId: string; text: string; atMs: number }) => void;
@@ -141,7 +144,13 @@ const MAX_RESUMES = 20;
 // measured on omniml-a5, about 25 resets a day, `Stream closed with error code
 // NGHTTP2_INTERNAL_ERROR`. Anything else (a model error, a usage limit, a bad request) fails the
 // turn as before: resuming would only repeat it.
-const DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|repeated resume attempts|connection was interrupted/iu;
+//
+// `[aborted] aborted` and "Connection failed repeatedly" are the same failure seen from the other
+// end: a stream the far side closed mid-run ("Stream ended without turnEnded"), retried by the SDK
+// until its transport budget ran out (`transport_cap`, 10 retries that saved no step). Measured on
+// omniml-a5 (2026-12-29), a run waiting in `AwaitShell` was closed 11 times in 7 hours and failed
+// with exactly that message.
+const DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|repeated resume attempts|connection was interrupted|\[aborted\]|connection failed repeatedly/iu;
 // A run can wait in silence, and an owner's message waits with it. Cursor's `AwaitShell` tool
 // (the model calls it to wait on a background command, or simply to wait) blocks for as long as
 // the model asks -- measured on omniml-a5 (2026-12-28), `block_until_ms: 4500000`, 75 minutes --
@@ -157,6 +166,20 @@ const DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|rep
 // message as the turn's next run -- what the owner did by hand, and what worked. An open tool
 // call is a visible wait (a long command, a subagent) and is left to the steer's usual handling.
 const STEER_HANDOFF_MS = 5 * 60_000;
+// A run whose connection dropped after it had been this silent, with no tool call or subagent of it
+// open, was in a wait Cursor does not report (see above), and resuming it starts that wait over:
+// the resumed run re-executes the pending `AwaitShell` from zero. Measured on omniml-a5
+// (2026-12-29): a 110-minute `AwaitShell` whose stream was closed every 14-73 minutes never
+// finished; the SDK reconnected 10 times in 7 hours, each time back into the same wait, and then
+// gave up, failing the turn. The silence counts up to the run's first reported reconnect, not its
+// end, so a busy run whose network went away for a while is resumed as before. A lost wait is
+// continued instead as a new run with `LOST_WAIT_NOTE`,
+// which tells the model the wait was lost -- what the owner would otherwise have to do by hand.
+const LOST_WAIT_MS = 10 * 60_000;
+const LOST_WAIT_NOTE = "[QiYan] The connection to Cursor kept dropping while you waited without output "
+  + "(for example in AwaitShell), and each reconnect started that wait over, so the wait was lost. "
+  + "Check the state of whatever you were waiting on and continue. Keep each wait under 10 minutes "
+  + "and check again as often as needed: a longer wait does not survive a dropped connection.";
 // How often a run with an owner's message waiting on it is checked for that silence.
 const STEER_HANDOFF_POLL_MS = 15_000;
 
@@ -177,6 +200,9 @@ type HandoffOutcome = CursorSteerResult | AppError;
 interface Handoff {
   readonly texts: readonly string[];
   readonly silentMs: number;
+  // Why the run is being replaced: an owner's message waiting on it (`steer`), or a silent wait
+  // the connection kept dropping under (`lost-wait`), whose text is `LOST_WAIT_NOTE`.
+  readonly reason: "steer" | "lost-wait";
   readonly settle: (outcome: HandoffOutcome) => void;
 }
 
@@ -220,6 +246,13 @@ export class CursorSession {
   private abandonRun: { run: CursorRun; abandon: () => void } | undefined;
   // Owner messages steered into a run that has not answered them yet; see `STEER_HANDOFF_MS`.
   private readonly waitingSteers = new Set<WaitingSteer>();
+  // How long the run `drain` last read had been silent when it ended, with no tool call or
+  // subagent of it open; zero when one was. See `LOST_WAIT_MS`.
+  private lastRunQuietMs = 0;
+  // When the run being drained started the reconnect it has not recovered from, if any. Silence
+  // is measured up to here, not to the run's end: a run that was busy when its network went away
+  // was not waiting, however long the SDK then spent retrying before it gave up.
+  private reconnectingSince: number | undefined;
   // Settles when the CURRENT run's stream ends -- which, for a turn that is then resumed, is
   // well before the turn does. What a steer's "the turn ended" grace counts from.
   private runEnded: Promise<void> | undefined;
@@ -241,7 +274,16 @@ export class CursorSession {
     // ("Not persisted. Pass it again on `Agent.resume`"), so a resume that omitted them would
     // reopen the conversation with different ambient context and different tools than the turn
     // that created it — a difference nothing downstream could observe.
-    const local = { cwd: this.options.cwd, settingSources: CURSOR_SETTING_SOURCES };
+    // The reconnects of whatever run is being drained; see `reconnectingSince`.
+    const local = {
+      cwd: this.options.cwd, settingSources: CURSOR_SETTING_SOURCES,
+      onConnectionStateChange: (state: { state: string }) => {
+        // A reconnect the run recovered from is not where it stopped: a run in a silent wait goes
+        // on waiting through it, and the silence runs on to the reconnect it never recovered from.
+        if (state.state === "reconnecting") this.reconnectingSince ??= this.now;
+        else if (state.state === "connected") this.reconnectingSince = undefined;
+      },
+    };
     // Inline, per session. The alternative is writing `.cursor/mcp.json` into the user's own
     // repository, which is not QiYan's file to create.
     const mcp = this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {};
@@ -536,6 +578,22 @@ export class CursorSession {
           thrown = error instanceof Error ? error.message : String(error);
           if (DROPPED_CONNECTION.test(thrown)) dropped = thrown;
         }
+        // Decided before `endRun`: a steer still waiting on this run looks for its handoff the
+        // moment the run ends, and must find it.
+        if (dropped !== undefined && this.lastRunQuietMs >= (this.options.lostWaitMs ?? LOST_WAIT_MS) && total < MAX_RESUMES
+          && !this.closed && !this.stopRequested) {
+          // Not resumed: that would start the lost wait over. See `LOST_WAIT_MS`. An owner's
+          // message still waiting on the run goes with the note, as a steer handoff's would.
+          total += 1;
+          const waiting = [...this.waitingSteers].filter((steer) => steer.run === run && steer.handoff === undefined);
+          let settle!: (outcome: HandoffOutcome) => void;
+          const decided = new Promise<HandoffOutcome>((done) => { settle = done; });
+          for (const steer of waiting) steer.handoff = decided;
+          handoff = {
+            texts: [LOST_WAIT_NOTE, ...waiting.map((steer) => steer.text)],
+            silentMs: this.lastRunQuietMs, reason: "lost-wait", settle,
+          };
+        }
         endRun();
         if (streamed && run !== first) inARow = 0;
         let next: { run: CursorRun; inARow: number; total: number } | undefined;
@@ -563,7 +621,11 @@ export class CursorSession {
             failure = undefined;
           } else if (handoff !== undefined) {
             status = "failed";
-            failure = { reason: "Cursor did not confirm a run with the owner's message after QiYan stopped a silent wait" };
+            failure = {
+              reason: handoff.reason === "steer"
+                ? "Cursor did not confirm a run with the owner's message after QiYan stopped a silent wait"
+                : `Cursor did not start a run to continue the turn after its connection kept dropping during a silent wait (${dropped})`,
+            };
           } else if (thrown !== undefined) {
             this.emit({ type: "session/error", sessionId: this.options.sessionId, at: this.now, message: thrown });
           }
@@ -618,8 +680,11 @@ export class CursorSession {
     try {
       this.emit({
         type: "session/notice", sessionId: this.options.sessionId, at: this.now,
-        message: `turn ${uuid}: Cursor sent nothing for ${minutes} min while your message waited (a wait it does not report, `
-          + "such as AwaitShell); stopping that wait and sending your message",
+        message: handoff.reason === "steer"
+          ? `turn ${uuid}: Cursor sent nothing for ${minutes} min while your message waited (a wait it does not report, `
+            + "such as AwaitShell); stopping that wait and sending your message"
+          : `turn ${uuid}: the connection to Cursor kept dropping during a silent wait of ${minutes} min (such as AwaitShell), `
+            + "and resuming would only start that wait over; continuing the turn with a note that the wait was lost",
       });
       await within(Promise.race([stoppedRun.cancel().catch(() => undefined), stopped]), startWait);
       if (!agent) return undefined;
@@ -655,7 +720,9 @@ export class CursorSession {
       }
       this.emit({
         type: "session/notice", sessionId: this.options.sessionId, at: this.now,
-        message: `turn ${uuid}: Cursor did not start a run with your message after its silent wait was stopped`,
+        message: handoff.reason === "steer"
+          ? `turn ${uuid}: Cursor did not start a run with your message after its silent wait was stopped`
+          : `turn ${uuid}: Cursor did not start a run to continue the turn after its silent wait was lost`,
       });
       return undefined;
     } finally {
@@ -740,6 +807,9 @@ export class CursorSession {
   private async drain(run: CursorRun, onEvent: () => void):
     Promise<{ outcome: Awaited<ReturnType<CursorRun["wait"]>> } | { abandoned: true } | { handoff: Handoff }> {
     const limit = this.options.steerHandoffMs ?? STEER_HANDOFF_MS;
+    // Reset first, so a run whose stream cannot even be opened is never judged by the last one.
+    this.lastRunQuietMs = 0;
+    this.reconnectingSince = undefined;
     const openCalls = new Set<string>();
     let lastEventAt = this.now;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -764,7 +834,7 @@ export class CursorSession {
         let settle!: (outcome: HandoffOutcome) => void;
         const decided = new Promise<HandoffOutcome>((done) => { settle = done; });
         for (const steer of waiting) steer.handoff = decided;
-        resolve({ handoff: { texts: waiting.map((steer) => steer.text), silentMs: this.now - lastEventAt, settle } });
+        resolve({ handoff: { texts: waiting.map((steer) => steer.text), silentMs: this.now - lastEventAt, reason: "steer", settle } });
       };
       arm(check, poll);
     });
@@ -783,6 +853,7 @@ export class CursorSession {
         if ("handoff" in next || "abandoned" in next) return next;
         if (next.done) { streamDone = true; break; }
         lastEventAt = this.now;
+        this.reconnectingSince = undefined;
         const event = next.value;
         if (event.type === "tool_call" && typeof event.call_id === "string") {
           const status = typeof event.status === "string" ? event.status : "running";
@@ -796,6 +867,8 @@ export class CursorSession {
     } finally {
       clearTimeout(timer);
       this.abandonRun = undefined;
+      this.lastRunQuietMs = openCalls.size === 0 && this.tasks.size === 0
+        ? Math.max(0, (this.reconnectingSince ?? this.now) - lastEventAt) : 0;
       if (!streamDone) void Promise.resolve(events.return?.()).catch(() => undefined);
     }
   }

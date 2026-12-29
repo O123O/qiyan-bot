@@ -146,6 +146,9 @@ export interface CursorHostOptions {
   readonly steerGraceMs?: number;
   readonly resumeDelaysMs?: readonly number[];
   readonly steerHandoffMs?: number;
+  // How long a run must have been silent when its connection drops for QiYan to continue the turn
+  // with a note instead of resuming it; see `LOST_WAIT_MS` in session.ts. For tests.
+  readonly lostWaitMs?: number;
   // Where the per-agent prompt logs live (`prompt-log.ts`). Unset, no log is written or read --
   // which is what keeps a test's host from writing into the real `~/.cursor/projects`.
   readonly promptLogRoot?: string;
@@ -209,6 +212,7 @@ export class LocalCursorHost {
       ...(this.options.steerGraceMs === undefined ? {} : { steerGraceMs: this.options.steerGraceMs }),
       ...(this.options.resumeDelaysMs === undefined ? {} : { resumeDelaysMs: this.options.resumeDelaysMs }),
       ...(this.options.steerHandoffMs === undefined ? {} : { steerHandoffMs: this.options.steerHandoffMs }),
+      ...(this.options.lostWaitMs === undefined ? {} : { lostWaitMs: this.options.lostWaitMs }),
       recordPrompt: (record) => {
         const path = this.promptLogPath(record.agentId, request.cwd);
         if (path === undefined) return;
