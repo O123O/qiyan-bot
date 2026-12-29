@@ -178,6 +178,9 @@ export async function fixture(
 }
 
 if (import.meta.main) {
-  const api = await fixture(18765, "fixture-only");
-  for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => void api.stop());
+  const ports = process.env.QIYAN_TEST_SECOND_SERVER === "1" ? [18765, 18766] : [18765];
+  const servers = await Promise.all(ports.map((port) => fixture(port, "fixture-only")));
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.once(signal, () => void Promise.all(servers.map((server) => server.stop())));
+  }
 }
