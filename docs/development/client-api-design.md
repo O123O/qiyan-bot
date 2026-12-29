@@ -42,7 +42,9 @@ a thin view.
 6. The Web UI moves to v1 and the old conversation protocol is deleted, so there is one protocol
    to maintain, proven by the existing client before any native code exists.
 
-## Non-goals
+## Original non-goals
+
+The deployed API has since added device pairing, optional push and [scoped conversation previews](client-api-running.md#file-previews). Control devices can upload and preview files. General browsing, raw file access, Git and execution remain owner tools.
 
 - Files, git, exec, uploads and file preview (`/api/files`, `/api/filesystem`, `/api/fs`,
   `/api/git/*`, `/api/exec`, `/api/raw`, `/api/upload`) stay as they are: Web UI tools,

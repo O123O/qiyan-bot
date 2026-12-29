@@ -165,7 +165,7 @@ function Manager({ close }: { close: () => void }) {
             <p>
               {readOnly
                 ? "Can view conversations and traces."
-                : "Can send instructions to agents, upload files, change goals and interrupt work."}
+                : "Can send instructions to agents, upload files, preview project files and recent uploads, change goals and interrupt work."}
             </p>
             <footer>
               <button className="ghost" disabled={busy} onClick={() => act("cancel")}>

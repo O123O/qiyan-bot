@@ -201,3 +201,17 @@ test("remoteDiscover finds subdir repos when the root isn't a repo", async () =>
 });
 
 void chmod; // (kept for potential symlink-perm tests)
+
+test("mobile remote previews preserve binary data and refuse non-project files", async (t) => {
+  const { remotePreview } = await import("../../src/webui/web-remote.ts");
+  const { symlink, rm } = await import("node:fs/promises");
+  const d = await deps();
+  const root = await mkdtemp(join(tmpdir(), "qiyan-preview-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = "spaces and 'quote.png";
+  await writeFile(join(root, file), Buffer.from([0, 1, 200, 254, 255]));
+  await symlink("..", join(root, "outside"));
+  assert.deepEqual(await remotePreview(d, "preview-test", root, file, 4), Buffer.from([0, 1, 200, 254]));
+  assert.equal(await remotePreview(d, "preview-test", root, "outside/other", 10), undefined);
+  assert.equal(await remotePreview(d, "preview-test", root, ".", 10), undefined);
+});

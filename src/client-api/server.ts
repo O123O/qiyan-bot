@@ -1,3 +1,4 @@
+import { filePreview } from "./file-preview.ts";
 import { Presence, Results } from "./notification-policy.ts";
 import type { DeviceAuth } from "./devices.ts";
 import type { WebSocket } from "ws";
@@ -9,6 +10,7 @@ import type { WorkerChatEvent } from "../webui/worker-stream.ts";
 import {
   command,
   goalBody,
+  previewBody,
   sendBody,
   type ApiError,
   type Conversation,
@@ -35,6 +37,7 @@ const invalid = () => fail(400, "invalid", "Invalid request.");
 const unknown = () => fail(404, "unknown-conversation", "Conversation not found.");
 
 export class ClientApi implements ConversationObserver {
+  private previewReads = 0;
   private sockets = new Set<WebSocket>();
   private timelines = new Map<string, Timeline>();
   private pending = new Map<string, Pending>();
@@ -509,6 +512,25 @@ export class ClientApi implements ConversationObserver {
       if (method === "POST") {
         if (body && typeof body === "object" && "mappingId" in body && body.mappingId !== current.mapping)
           return stale();
+        if (action === "preview") {
+          const parsed = previewBody.safeParse(body);
+          if (!parsed.success) return invalid();
+          if (this.previewReads >= 4) return fail(503, "unavailable", "Try again shortly.");
+          this.previewReads++;
+          try {
+            const preview = await filePreview(this.deps, c.kind === "worker" ? c.nickname : undefined, parsed.data.path);
+            const after = this.resolve(c);
+            if (!after || key(after) !== key(current)) return stale();
+            if (preview === "too-large") return fail(413, "too-large", "File exceeds the preview limit.");
+            if (preview === "binary") return fail(415, "invalid", "Unsupported binary file.");
+            if (preview) return ok(preview);
+          } catch {
+            // File and SSH errors can contain private paths and connection information.
+          } finally {
+            this.previewReads--;
+          }
+          return fail(404, "unavailable", "File unavailable. Choose a file in this project or a recent upload.");
+        }
         if (action === "messages") return await this.send(c, body);
         if (action === "interrupt") {
           let expectedTurnId: string | undefined;

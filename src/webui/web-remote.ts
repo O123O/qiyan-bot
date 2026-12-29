@@ -328,3 +328,25 @@ export async function remoteDiscover(deps: RemoteDeps, host: string, root: strin
   for (const parent of r.stdout.split("\0").filter(Boolean)) seen.add(parent === "." ? "" : parent.replace(/^\.\//, ""));
   return [...seen].slice(0, 50);
 }
+
+// Unlike the owner-only raw route, the mobile preview must remain beneath the worker root.
+// Check the opened descriptor too. Never forward stderr or fall back to local files.
+export async function remotePreview(
+  deps: RemoteDeps, host: string, root: string, rel: string, limit: number,
+): Promise<Buffer | undefined> {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 4 * 1024 * 1024 + 1) return;
+  const script = [
+    guard(root, rel, false),
+    `[ "$root" != / ] && [ "$t" = "$root/"${q(rel)} ] && [ -f "$t" ] || exit 4`,
+    'exec 3<"$t" || exit 4',
+    '[ "$(realpath -e -- /proc/$$/fd/3)" = "$t" ] && [ -f /proc/$$/fd/3 ] || exit 4',
+    "set -o pipefail",
+    `head -c ${limit} <&3 | base64 -w 0`,
+  ].join("\n");
+  const result = await run(deps, host, script, {
+    maxBytes: 4 * Math.ceil(limit / 3) + 1024, timeoutMs: 15000, killOnLimit: true,
+  });
+  if (result.code !== 0 || result.timedOut || result.truncated) return;
+  const data = Buffer.from(result.stdout, "base64");
+  if (data.length <= limit && data.toString("base64") === result.stdout) return data;
+}

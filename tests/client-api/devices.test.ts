@@ -659,3 +659,62 @@ test(
     assert.equal(sent.length, 2);
   },
 );
+
+test("control previews are confined to the current worker project and phone upload store", async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const { admin, claim, login, post } = deviceApi(api);
+  const pair = async (access: string) => {
+    const { code } = (await admin({ action: "start", origin: api.base })).data;
+    const { id } = (await claim(code)).data;
+    await admin({ action: "approve", id, access });
+    return login(id);
+  };
+  const token = await pair("control");
+  const route = "v1/conversations/worker:mobile/preview";
+  const read = (path: string, mappingId = api.worker.mapping_id) => post(route, { path, mappingId }, token);
+  const request = { path: "Notes.md", mappingId: api.worker.mapping_id };
+  assert.equal((await post(route, request)).status, 401);
+  assert.equal((await post(route, request, await pair("read"))).status, 403);
+  const text = await read("Notes.md");
+  assert.equal(text.status, 200);
+  assert.deepEqual(text.data, { kind: "text", content: "# Release notes\nA project preview.", truncated: false });
+  assert.ok(wire.safeParse(text.data).success);
+  assert.ok(wire.safeParse(request).success);
+  const image = await read(join(api.worker.project_dir, "logo.png"));
+  assert.equal(image.data.kind, "image");
+  assert.ok(image.data.content.startsWith("iVBOR"));
+  assert.equal((await read("Notes.md", "stale")).status, 409);
+  assert.equal((await post(route, { path: "Notes.md" }, token)).status, 400);
+  const { symlink, writeFile } = await import("node:fs/promises");
+  await symlink("Notes.md", join(api.worker.project_dir, "alias.txt"));
+  await writeFile(join(api.worker.project_dir, ".env"), "fixture");
+  for (const path of ["private-data/state.json", "android-settings.json"]) {
+    await writeFile(join(api.worker.project_dir, path), "fixture");
+    assert.equal((await read(path)).status, 404);
+  }
+  for (const path of ["alias.txt", ".env", ".", "../linked-devices.json", "/elsewhere/file", "file:///path", "https://example.org/logo.png"]) {
+    assert.notEqual((await read(path)).status, 200);
+  }
+  await writeFile(join(api.worker.project_dir, "long.txt"), "a".repeat(200000));
+  const long = await read("long.txt");
+  assert.equal(long.data.truncated, true);
+  assert.equal(long.data.content.length, 128 * 1024);
+  await writeFile(join(api.worker.project_dir, "file.bin"), Buffer.from([1, 0, 2]));
+  assert.equal((await read("file.bin")).status, 415);
+  const pdf = await read("report.pdf");
+  assert.equal(pdf.data.kind, "pdf");
+  assert.ok(wire.safeParse(pdf.data).success);
+  await writeFile(join(api.worker.project_dir, "bundle.zip"), Buffer.from([80,75,3,4,0]));
+  assert.equal((await read("bundle.zip")).data.kind, "file");
+  await writeFile(join(api.worker.project_dir, "large.pdf"), Buffer.alloc(4 * 1024 * 1024 + 1));
+  assert.equal((await read("large.pdf")).status, 413);
+  const upload = await fetch(api.base + "/api/upload?name=test.txt", {
+    method: "POST", body: "uploaded", headers: { Authorization: "Bearer " + token },
+  });
+  const { path } = await upload.json();
+  assert.equal((await post("v1/conversations/qiyan/preview", { path, mappingId: "q" }, token)).data.content, "uploaded");
+  assert.equal((await read(path)).data.content, "uploaded");
+  assert.notEqual((await read(join(api.worker.project_dir, "..", "linked-devices.json"))).status, 200);
+  assert.equal((await fetch(api.base + "/api/raw?path=Notes.md", { headers: { Authorization: "Bearer " + token } })).status, 401);
+});
