@@ -1,7 +1,7 @@
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { WebSocket } from "ws";
-import type { PushSender } from "./push.ts";
+import { sealAlert, type PushSender } from "./push.ts";
 import { z } from "zod";
 
 const minute = 60_000;
@@ -36,6 +36,11 @@ const device = z.object({
   origin,
   publicKey: z.string().max(180),
   fid: fidSchema.nullable().optional(),
+  previewKey: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{43}$/)
+    .nullable()
+    .optional(),
   muted: z.array(z.string()).optional(),
   access,
   added: z.number(),
@@ -45,7 +50,7 @@ type Device = z.infer<typeof device>;
 type Session = { id: string; access: Device["access"]; expires: number; sockets: Set<WebSocket> };
 const ok = (data: object = { ok: true }, status = 200) => ({ data, status });
 const denied = (status = 401) => ok({ error: "Device authorization unavailable." }, status);
-const describe = ({ publicKey, fid, muted, ...rest }: Device) => ({
+const describe = ({ publicKey, fid, muted, previewKey, ...rest }: Device) => ({
   ...rest,
   fingerprint: createHash("sha256")
     .update(Buffer.from(publicKey, "base64url"))
@@ -85,7 +90,10 @@ export class DeviceAuth {
   get watching() {
     return !!this.push && !!this.load().some((d) => d.fid && this.clock() - d.lastSeen < idleLimit);
   }
-  notify(key: string, event: string) {
+  get wantsPreviews() {
+    return !!this.push && !!this.load().some((d) => d.fid && d.previewKey && this.clock() - d.lastSeen < idleLimit);
+  }
+  notify(key: string, event: string, kind: string, preview?: string) {
     const push = this.push;
     if (!push) return;
     for (const d of this.load()) {
@@ -93,12 +101,15 @@ export class DeviceAuth {
       if (!fid || this.clock() - d.lastSeen >= idleLimit || d.muted?.includes(key) || this.delivering >= 64) continue;
       if ([...this.sessions.values()].some((s) => s.id === d.id && [...s.sockets].some((w) => w.readyState === 1)))
         continue;
+      const box = d.previewKey
+        ? sealAlert(d.previewKey, d.id, event, { key, kind, ...(preview ? { preview } : {}) })
+        : undefined;
       this.delivering++;
-      void push
-        .send(fid, event)
+      const delivery = box ? push.send(fid, event, box) : push.send(fid, event);
+      void delivery
         .then((result) => {
           if (result === "invalid" && this.devices?.some((x) => x.id === d.id && x.fid === fid))
-            this.save(this.devices.map((x) => (x.id === d.id ? { ...x, fid: null } : x)));
+            this.save(this.devices.map((x) => (x.id === d.id ? { ...x, fid: null, previewKey: null } : x)));
         })
         .catch(() => {
           /* Never log service account or Google response data. */
@@ -206,17 +217,28 @@ export class DeviceAuth {
         return ok();
       }
       const parsed = z
-        .object({ fid: fidSchema.nullable(), muted: z.array(z.string().max(80)).max(128).default([]) })
+        .object({
+          fid: fidSchema.nullable(),
+          previews: z.boolean().default(false),
+          muted: z.array(z.string().max(80)).max(128).default([]),
+        })
         .safeParse(input);
       if (!parsed.success) return denied(400);
       const { fid, muted } = parsed.data;
       if (fid && !this.push) return denied(503);
+      const current = this.approved(session.id);
+      if (!current) return denied();
+      const previewKey = fid && parsed.data.previews ? (current.fid === fid && current.previewKey) || secret() : null;
       this.save(
         this.load().map((d) =>
-          d.id === session.id ? { ...d, fid, muted } : fid && d.fid === fid ? { ...d, fid: null } : d,
+          d.id === session.id
+            ? { ...d, fid, muted, previewKey }
+            : fid && d.fid === fid
+              ? { ...d, fid: null, previewKey: null }
+              : d,
         ),
       );
-      return ok();
+      return ok(previewKey ? { ok: true, previewKey } : { ok: true });
     }
     if (path === "/api/device/claim") {
       const invite = this.invite;

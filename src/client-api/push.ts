@@ -1,9 +1,10 @@
+import { createCipheriv, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { JWT } from "google-auth-library";
 import { z } from "zod";
 
 export interface PushSender {
-  send(fid: string, event: string): Promise<"sent" | "invalid" | "failed">;
+  send(fid: string, event: string, box?: string): Promise<"sent" | "invalid" | "failed">;
 }
 const account = z.object({
   type: z.literal("service_account"),
@@ -12,10 +13,28 @@ const account = z.object({
   private_key: z.string().min(1),
 });
 
+// Only the recipient device receives this key via the authenticated private connection.
+// Bind ciphertext to the pairing and event. Pad the JSON to hide reply length from FCM.
+export function sealAlert(
+  secret: string,
+  device: string,
+  event: string,
+  detail: { key: string; kind: string; preview?: string },
+) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", Buffer.from(secret, "base64url"), iv);
+  cipher.setAAD(Buffer.from(["qiyan-alert-v1", device, event].join("\n")));
+  const json = Buffer.from(JSON.stringify(detail));
+  if (json.length > 1152) return;
+  const body = Buffer.alloc(1152, 32);
+  json.copy(body);
+  return Buffer.concat([iv, cipher.update(body), cipher.final(), cipher.getAuthTag()]).toString("base64url");
+}
+
 // Keep the serializer separate from conversation events. Neither the server origin nor any
 // conversation metadata, bearer credentials or chat content belongs in Google's request.
-export function pushPayload(fid: string, event: string) {
-  return { message: { fid, data: { event }, android: { priority: "high", ttl: "300s" } } };
+export function pushPayload(fid: string, event: string, box?: string) {
+  return { message: { fid, data: box ? { event, box } : { event }, android: { priority: "high", ttl: "300s" } } };
 }
 export function pushEndpoint(senderProject: string, targetProject?: string) {
   const project = account.shape.project_id.parse(targetProject ?? senderProject);
@@ -30,7 +49,7 @@ export function firebaseSender(file: string, targetProject?: string): PushSender
   });
   const url = pushEndpoint(key.project_id, targetProject);
   return {
-    async send(fid, event) {
+    async send(fid, event, box) {
       const { token } = await auth.getAccessToken();
       if (!token) return "failed";
       const response = await fetch(url, {
@@ -38,7 +57,7 @@ export function firebaseSender(file: string, targetProject?: string): PushSender
         redirect: "error",
         signal: AbortSignal.timeout(8000),
         headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-        body: JSON.stringify(pushPayload(fid, event)),
+        body: JSON.stringify(pushPayload(fid, event, box)),
       });
       if (response.ok) {
         await response.body?.cancel();

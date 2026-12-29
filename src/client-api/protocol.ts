@@ -70,6 +70,7 @@ export const command = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("hello"),
     protocol: z.literal(protocol),
+    previews: z.boolean().optional(),
     alertsAfter: z.union([uuid, z.literal("")]).optional(),
   }),
   z.object({
@@ -93,6 +94,7 @@ export const event = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("attention"),
     alertCursor: uuid.optional(),
+    preview: z.string().max(320).optional(),
     conversation,
     kind: z.enum(["turn-finished", "turn-failed", "blocked"]),
     at: count,
