@@ -41,7 +41,7 @@ export function deviceApi(api: Awaited<ReturnType<typeof fixture>>) {
       publicKey: key.publicKey,
       signature: key.proof(["qiyan-link-v1", api.base, code].join("\n")),
     });
-  const login = async (id: string) => {
+  const grant = async (id: string) => {
     const challenge = await post("device/challenge", { id });
     assert.equal(challenge.status, 200);
     const nonce = challenge.data.nonce;
@@ -51,9 +51,10 @@ export function deviceApi(api: Awaited<ReturnType<typeof fixture>>) {
     assert.equal(result.status, 200);
     assert.equal(result.data.expiresIn, 900);
     assert.equal((await post("device/access", ticket)).status, 401);
-    return result.data.token as string;
+    return result.data;
   };
-  return { post, admin, claim, login };
+  const login = async (id: string) => (await grant(id)).token as string;
+  return { post, admin, claim, login, grant };
 }
 
 test("pairing requires explicit approval, replay fails, device tokens cannot administer the Web UI", async (t) => {
@@ -299,4 +300,54 @@ test("opt-in alerts encrypt a bounded final reply for that phone and keep plaint
   finish("new");
   assert.deepEqual(Object.keys(sent.at(-1)!), ["event"]);
   assert.notEqual((await register(true)).previewKey, previewKey);
+});
+
+test("universal Android push configuration is scoped to approved sessions and the intended sender", async (t) => {
+  const { androidConfig } = await import("../../src/client-api/push.ts");
+  const config = {
+    projectId: "sample-demo",
+    senderId: "123456789012",
+    appId: "1:123456789012:android:abcd1234",
+    apiKey: "A" + "x".repeat(38),
+  };
+  const client = (name: string) => ({
+    client_info: { mobilesdk_app_id: config.appId, android_client_info: { package_name: name } },
+    api_key: [{ current_key: config.apiKey }],
+    oauth_client: [{ other: "unused" }],
+  });
+  const source = {
+    project_info: { project_number: config.senderId, project_id: config.projectId },
+    client: [client("other.android"), client("dev.qiyan.app")],
+    extra: "ignore",
+  };
+  const android = androidConfig(source);
+  assert.deepEqual(android, config);
+  assert.throws(() => androidConfig({ ...source, client: [client("example.org")] }));
+  assert.throws(() =>
+    androidConfig({ ...source, project_info: { ...source.project_info, project_number: "999999999" } }),
+  );
+  assert.throws(() => androidConfig({ ...source, type: "service_account", private_key: "private" }));
+  assert.throws(() => androidConfig(source, "wrong-target"));
+  const api = await fixture(0, undefined, {
+    android,
+    async send() {
+      return "sent";
+    },
+  });
+  t.after(api.stop);
+  const { admin, claim, grant, post } = deviceApi(api);
+  const start = await admin({ action: "start", origin: api.base });
+  const claimed = await claim(start.data.code);
+  const { id } = claimed.data;
+  const pending = await post("device/challenge", { id });
+  const listed = await admin({ action: "list" });
+  for (const result of [start, claimed, pending, listed]) assert.ok(!JSON.stringify(result).includes(config.apiKey));
+  await admin({ action: "approve", id, access: "read" });
+  const access = await grant(id);
+  assert.deepEqual(access.pushConfig, config);
+  const fid = "f".repeat(22);
+  assert.equal((await post("device/push", { fid, senderId: "987654321" }, access.token)).status, 409);
+  assert.equal((await post("device/push", { fid, senderId: config.senderId }, access.token)).status, 200);
+  assert.equal((await post("device/push", { fid: null }, access.token)).status, 200);
+  assert.equal((await post("device/push", { fid }, access.token)).status, 200);
 });

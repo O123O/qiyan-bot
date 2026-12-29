@@ -36,6 +36,7 @@ const device = z.object({
   origin,
   publicKey: z.string().max(180),
   fid: fidSchema.nullable().optional(),
+  senderId: z.string().nullable().optional(),
   previewKey: z
     .string()
     .regex(/^[A-Za-z0-9_-]{43}$/)
@@ -50,7 +51,7 @@ type Device = z.infer<typeof device>;
 type Session = { id: string; access: Device["access"]; expires: number; sockets: Set<WebSocket> };
 const ok = (data: object = { ok: true }, status = 200) => ({ data, status });
 const denied = (status = 401) => ok({ error: "Device authorization unavailable." }, status);
-const describe = ({ publicKey, fid, muted, previewKey, ...rest }: Device) => ({
+const describe = ({ publicKey, fid, muted, previewKey, senderId, ...rest }: Device) => ({
   ...rest,
   fingerprint: createHash("sha256")
     .update(Buffer.from(publicKey, "base64url"))
@@ -98,6 +99,7 @@ export class DeviceAuth {
     if (!push) return;
     for (const d of this.load()) {
       const fid = d.fid;
+      if (d.senderId && d.senderId !== push.android?.senderId) continue;
       if (!fid || this.clock() - d.lastSeen >= idleLimit || d.muted?.includes(key) || this.delivering >= 64) continue;
       if ([...this.sessions.values()].some((s) => s.id === d.id && [...s.sockets].some((w) => w.readyState === 1)))
         continue;
@@ -219,6 +221,7 @@ export class DeviceAuth {
       const parsed = z
         .object({
           fid: fidSchema.nullable(),
+          senderId: z.string().max(20).optional(),
           previews: z.boolean().default(false),
           muted: z.array(z.string().max(80)).max(128).default([]),
         })
@@ -226,13 +229,18 @@ export class DeviceAuth {
       if (!parsed.success) return denied(400);
       const { fid, muted } = parsed.data;
       if (fid && !this.push) return denied(503);
+      const senderId = fid ? (this.push?.android?.senderId ?? null) : null;
+      if (fid && parsed.data.senderId !== undefined && parsed.data.senderId !== senderId) return denied(409);
       const current = this.approved(session.id);
       if (!current) return denied();
-      const previewKey = fid && parsed.data.previews ? (current.fid === fid && current.previewKey) || secret() : null;
+      const previewKey =
+        fid && parsed.data.previews
+          ? (current.fid === fid && current.senderId === senderId && current.previewKey) || secret()
+          : null;
       this.save(
         this.load().map((d) =>
           d.id === session.id
-            ? { ...d, fid, muted, previewKey }
+            ? { ...d, fid, muted, previewKey, senderId }
             : fid && d.fid === fid
               ? { ...d, fid: null, previewKey: null }
               : d,
@@ -283,7 +291,13 @@ export class DeviceAuth {
     for (const [old] of prior.slice(0, -3)) this.remove(old, 4001);
     const token = "qd_" + secret();
     this.sessions.set(token, { id, access: record.access, expires: now + tokenLife, sockets: new Set() });
-    return ok({ token, access: record.access, expiresIn: tokenLife / 1000, pushAvailable: !!this.push });
+    return ok({
+      token,
+      access: record.access,
+      expiresIn: tokenLife / 1000,
+      pushAvailable: !!this.push,
+      ...(this.push?.android ? { pushConfig: this.push.android } : {}),
+    });
   }
   authorize(header: string | undefined) {
     if (!header?.startsWith("Bearer qd_")) return;
