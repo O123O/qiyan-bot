@@ -27,6 +27,7 @@ export interface WebUiPhaseDeps {
   token(): string;
   deviceFile?: string;
   pushKeyPath?: string;
+  pushAndroidPath?: string;
   pushProject?: string;
   staticDir: string;
   bus: WebBus;
@@ -138,6 +139,7 @@ export function createWebUiPhase(deps: WebUiPhaseDeps): AppPhase {
   const createServer = (host: string, port: number, token: string): WebServerHandle => createWebServer({
     host, port, token, staticDir: deps.staticDir,
     ...(deps.pushProject ? { pushProject: deps.pushProject } : {}),
+    ...(deps.pushAndroidPath ? { pushAndroidPath: deps.pushAndroidPath } : {}),
     ...(deps.pushKeyPath ? { pushKeyPath: deps.pushKeyPath } : {}),
     ...(deps.deviceFile ? { deviceFile: deps.deviceFile } : {}),
     bus: deps.bus, reads: deps.reads, files: deps.files, ...(deps.uploads ? { uploads: deps.uploads } : {}), ...(deps.remote ? { remote: deps.remote } : {}),

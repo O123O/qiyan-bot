@@ -156,6 +156,7 @@ export interface WebServerOptions {
   deviceFile?: string;
   push?: PushSender;
   pushKeyPath?: string;
+  pushAndroidPath?: string;
   pushProject?: string;
   staticDir: string;
   bus: WebBus;
@@ -255,7 +256,7 @@ function tokenFromRequest(request: IncomingMessage, url: URL): string | undefine
 export function createWebServer(options: WebServerOptions): WebServer {
   let push = options.push;
   if (options.pushKeyPath) {
-    try { push = firebaseSender(options.pushKeyPath, options.pushProject); }
+    try { push = firebaseSender(options.pushKeyPath, options.pushProject, options.pushAndroidPath); }
     catch { options.report({level:"warn", code:"background_task_failed", component:"client_api",reason:"push_configuration"}); }
   }
   const devices = options.deviceFile ? new DeviceAuth(options.deviceFile,Date.now,push) : undefined;

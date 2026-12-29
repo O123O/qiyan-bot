@@ -4,6 +4,7 @@ import { JWT } from "google-auth-library";
 import { z } from "zod";
 
 export interface PushSender {
+  readonly android?: ReturnType<typeof androidConfig>;
   send(fid: string, event: string, box?: string): Promise<"sent" | "invalid" | "failed">;
 }
 const account = z.object({
@@ -12,6 +13,39 @@ const account = z.object({
   client_email: z.email(),
   private_key: z.string().min(1),
 });
+
+// Read the Android client file separately from the server credential. Never forward
+// the file itself, OAuth clients, other applications, or arbitrary Firebase fields.
+export function androidConfig(input: unknown, targetProject?: string) {
+  const file = z
+    .object({
+      type: z.never().optional(),
+      private_key: z.never().optional(),
+      project_info: z.object({
+        project_id: account.shape.project_id,
+        project_number: z.string().regex(/^[0-9]{1,20}$/),
+      }),
+      client: z.array(z.unknown()),
+    })
+    .parse(input);
+  const { project_id: projectId, project_number: senderId } = file.project_info;
+  if (targetProject !== undefined && projectId !== targetProject) throw new Error("Firebase project mismatch");
+  const schema = z.object({
+    client_info: z.object({
+      android_client_info: z.object({ package_name: z.literal("dev.qiyan.app") }),
+      mobilesdk_app_id: z.string().regex(/^1:[0-9]{1,20}:android:[0-9a-f]{1,64}$/i),
+    }),
+    api_key: z.array(z.object({ current_key: z.string().regex(/^A[\w-]{38}$/) })).nonempty(),
+  });
+  const matches = file.client.flatMap((entry) => {
+    const parsed = schema.safeParse(entry);
+    return parsed.success ? [parsed.data] : [];
+  });
+  const client = matches[0];
+  if (matches.length !== 1 || !client || client.client_info.mobilesdk_app_id.split(":")[1] !== senderId)
+    throw new Error("Missing or mismatched Android app");
+  return { projectId, senderId, appId: client.client_info.mobilesdk_app_id, apiKey: client.api_key[0]!.current_key };
+}
 
 // Only the recipient device receives this key via the authenticated private connection.
 // Bind ciphertext to the pairing and event. Pad the JSON to hide reply length from FCM.
@@ -40,15 +74,17 @@ export function pushEndpoint(senderProject: string, targetProject?: string) {
   const project = account.shape.project_id.parse(targetProject ?? senderProject);
   return "https://fcm.googleapis.com/v1/projects/" + project + "/messages:send";
 }
-export function firebaseSender(file: string, targetProject?: string): PushSender {
+export function firebaseSender(file: string, targetProject?: string, androidFile?: string): PushSender {
   const key = account.parse(JSON.parse(readFileSync(file, "utf8")));
   const auth = new JWT({
     email: key.client_email,
     key: key.private_key,
     scopes: ["https://www.googleapis.com/auth/firebase.messaging"],
   });
-  const url = pushEndpoint(key.project_id, targetProject);
+  const android = androidFile ? androidConfig(JSON.parse(readFileSync(androidFile, "utf8")), targetProject) : undefined;
+  const url = pushEndpoint(key.project_id, android?.projectId ?? targetProject);
   return {
+    ...(android ? { android } : {}),
     async send(fid, event, box) {
       const { token } = await auth.getAccessToken();
       if (!token) return "failed";

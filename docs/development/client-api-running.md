@@ -68,9 +68,21 @@ Quick replies include `mappingId`. Interrupt actions also send the `activeTurnId
 
 By default notifications use the private connection. To enable FCM for disconnected Android clients, enable the Firebase Cloud Messaging API in the sender project and give a dedicated service account the **Firebase Cloud Messaging API Admin** role in the Android app's Firebase project. [Google supports separate sender and target projects](https://firebase.google.com/docs/cloud-messaging/send/v1-api#authorize_a_service_account_from_a_different_project).
 
-Set `QIYAN_FCM_CREDENTIALS` in the bot process environment to the absolute path of its private service account JSON. Store the file outside source control, readable only by the service user. Set `QIYAN_FCM_PROJECT_ID` to the Android Firebase project ID if the projects differ. Restart the bot with those settings. The Android build needs its own client configuration and the user must enable **Google push alerts**. Never give the service account key to the app.
+The same APK works with independent servers. Only the operator needs to configure Firebase. Users can pair and use private chat and background monitoring without Firebase.
 
-One operator configures FCM for the server and distributes an Android build configured for the same target Firebase project. Anyone linking that build can enable push without a Firebase console account. Independent installations should use their own projects and builds. Keep the service account private even if distributing the app publicly. The app can use the direct connection and background monitoring without FCM.
+1. Register the Android package `dev.qiyan.app` in your target Firebase project. Download its Android `google-services.json`. Use a dedicated [Firebase client API key with appropriate restrictions](https://firebase.google.com/docs/projects/api-keys). Android app restrictions must allow the package and the signing certificate of the installed APK.
+2. Keep both JSON files outside source control. Set these environment variables for the bot process and restart it.
+
+```sh
+export QIYAN_FCM_CREDENTIALS=/path/to/private/service-account.json
+export QIYAN_FCM_ANDROID_CONFIG=/path/to/google-services.json
+```
+
+The first file is a private server credential. Restrict it to the service user (mode 0600). The second file identifies the target project, including when the service account belongs to another project. If supplied, `QIYAN_FCM_PROJECT_ID` must match the Android project. Without the Android file the legacy sender can still serve earlier project-specific builds, but universal clients cannot enable push. A malformed file disables the sender without disabling chat.
+
+3. Pair a phone or reconnect an existing linked phone. In connection settings enable Android notifications and **Google push alerts**. Optionally enable **Rich notifications**. Users upgrading from a project-specific build must opt in again.
+
+After a signed device challenge, `/api/device/access` includes the four client settings in `pushConfig` when available. These are the project ID, project number as sender ID, Android app ID and Android API key. The operator should treat these as visible to linked devices. The service account, other app entries and OAuth clients stay on the server. The QR code and browser device list carry no Firebase settings. The phone initializes Firebase on opt-in and registers its installation ID with the sender ID. Changing projects requires a fresh opt-in.
 
 FCM receives the installation ID and a random event ID with a five-minute TTL. With **Rich notifications** enabled the data also includes a padded, encrypted `box`. Google can observe project, network and timing metadata. The server keeps QiYan credentials and server URLs out of the envelope. The encrypted fields contain the conversation key, task status and an optional excerpt of the last completed agent reply for the same turn. The excerpt is limited to 160 Unicode code points including an ellipsis. It may contain sensitive information from the reply. Delivery is best effort.
 

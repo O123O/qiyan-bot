@@ -4928,6 +4928,7 @@ export async function buildProductionApp(
       // appended to the message so a LOCAL assistant/worker can read it (remote hosts can't — deferred).
       uploads: webUploads(),
       deviceFile: join(dataDir, "linked-devices.json"),
+      ...(process.env.QIYAN_FCM_ANDROID_CONFIG ? { pushAndroidPath: process.env.QIYAN_FCM_ANDROID_CONFIG } : {}),
       ...(process.env.QIYAN_FCM_PROJECT_ID ? { pushProject: process.env.QIYAN_FCM_PROJECT_ID } : {}),
       ...(process.env.QIYAN_FCM_CREDENTIALS ? { pushKeyPath: process.env.QIYAN_FCM_CREDENTIALS } : {}),
       acceptChat,
