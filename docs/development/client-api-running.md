@@ -19,7 +19,7 @@ A foreground bot uses the saved listener setting at startup. A systemd-managed b
 
 Open the authenticated Web UI using an HTTPS origin reachable from the phone. For USB development, run `adb reverse tcp:9520 tcp:9520` and open `http://127.0.0.1:9520` on the host. Under **Linked devices**, choose **Link a phone**. In the app scan the QR or enter the copied pairing code within 60 seconds. Check the origin on the phone. Compare the key fingerprints and choose **Approve** within two minutes only if they match.
 
-**Read only** allows viewing conversations and traces. **Chat & worker controls** also allows sending instructions, uploads, goals and interrupts. This can give agents substantial power. Both modes exclude browser administration, file browsing and direct shell endpoints. The browser keeps its existing owner token and cookie. Rotating that token leaves linked keys in place. Use **Revoke** or **Revoke all devices** to end device access.
+**Read only** allows viewing conversations and traces. **Chat & worker controls** also allows sending instructions, uploads, project and upload previews, goals and interrupts. This can give agents substantial power. Both modes exclude browser administration, file browsing and direct shell endpoints. The browser keeps its existing owner token and cookie. Rotating that token leaves linked keys in place. Use **Revoke** or **Revoke all devices** to end device access.
 
 Device endpoints accept JSON POSTs with `X-QiYan-Device: 1`. The owner uses `/api/devices` with actions `list`, `start`, `approve`, `cancel`, `revoke` or `revokeAll`. The invitation contains only the origin and a single-use random code with a format marker. The phone signs the claim using a P-256 key and sends its public key to `/api/device/claim`. After approval it signs a fresh one-minute nonce from `/api/device/challenge` and exchanges it at `/api/device/access` for a 15-minute bearer token. Pairing codes, challenges and bearer tokens are memory-only. Expiry closes the socket and the app reconnects with a new challenge. Signing in renews a 90-day inactivity window. An authenticated device can update its own delivery settings at `/api/device/push` or revoke itself at `/api/device/unlink`.
 
@@ -91,21 +91,7 @@ Quick replies include `mappingId`. Interrupt actions also send the `activeTurnId
 
 ### Optional Google push
 
-By default notifications use the private connection. To enable FCM for disconnected Android clients, enable the Firebase Cloud Messaging API in the sender project and give a dedicated service account the **Firebase Cloud Messaging API Admin** role in the Android app's Firebase project. [Google supports separate sender and target projects](https://firebase.google.com/docs/cloud-messaging/send/v1-api#authorize_a_service_account_from_a_different_project).
-
-The same APK works with independent servers. Only the operator needs to configure Firebase. Users can pair and use private chat and background monitoring without Firebase.
-
-1. Register the Android package `dev.qiyan.app` in your target Firebase project. Download its Android `google-services.json`. Use a dedicated [Firebase client API key with appropriate restrictions](https://firebase.google.com/docs/projects/api-keys). Android app restrictions must allow the package and the signing certificate of the installed APK.
-2. Keep both JSON files outside source control. Set these environment variables for the bot process and restart it.
-
-```sh
-export QIYAN_FCM_CREDENTIALS=/path/to/private/service-account.json
-export QIYAN_FCM_ANDROID_CONFIG=/path/to/google-services.json
-```
-
-The first file is a private server credential. Restrict it to the service user (mode 0600). The second file identifies the target project, including when the service account belongs to another project. If supplied, `QIYAN_FCM_PROJECT_ID` must match the Android project. Without the Android file the legacy sender can still serve earlier project-specific builds, but universal clients cannot enable push. A malformed file disables the sender without disabling chat.
-
-3. Pair a phone or reconnect an existing linked phone. In connection settings enable Android notifications and **Google push alerts**. Optionally enable **Rich notifications**. Users upgrading from a project-specific build must opt in again.
+See [Android pairing and Google push](../android.md#set-up-fcm-on-the-server) for Firebase registration, server credentials, systemd configuration and a delivery test. The process reads `QIYAN_FCM_CREDENTIALS` and `QIYAN_FCM_ANDROID_CONFIG` when starting the Web UI. QiYan 1.12 rejects these keys in its managed `.env`. A sender without the Android file supports only older project-specific clients.
 
 After a signed device challenge, `/api/device/access` includes the four client settings in `pushConfig` when available. These are the project ID, project number as sender ID, Android app ID and Android API key. The operator should treat these as visible to linked devices. The service account, other app entries and OAuth clients stay on the server. The QR code and browser device list carry no Firebase settings. The phone initializes Firebase on opt-in and registers its installation ID with the sender ID. Changing projects requires a fresh opt-in.
 

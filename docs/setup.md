@@ -77,6 +77,10 @@ The backend permits one active QiYan conversation globally. Messages and attachm
 
 `/pass` and `/collect` are ordinary messages for scheduling purposes. They follow the same start, steering, queue, and recovery path as other text. The backend only uses them later as FIFO safeguards: `/pass` verifies exact worker text and attachment order, while `/collect` verifies the requested count before direct delivery.
 
+## Android and optional notifications
+
+Follow [Android pairing and Google push](android.md) to link a phone. For Firebase Cloud Messaging use the systemd drop-in or foreground shell instructions in that guide. The `QIYAN_FCM_*` settings belong in the process environment and will be rejected in the managed `.env`.
+
 ## Backup
 
 Stop QiYan, then copy `DATA_DIR`, an external `SESSION_REGISTRY_PATH`, `ASSISTANT_WORKDIR`, and `<QIYAN_HOME>/credentials/weixin.json` (when present) together. The isolated profile and WeChat credential contain secrets. Do not restore generated JSON or one credential independently from the matching SQLite state.
