@@ -249,7 +249,7 @@ export class CursorSession {
   // How long the run `drain` last read had been silent when it ended, with no tool call or
   // subagent of it open; zero when one was. See `LOST_WAIT_MS`.
   private lastRunQuietMs = 0;
-  // When the run being drained first reported reconnecting since it last sent anything. Silence
+  // When the run being drained started the reconnect it has not recovered from, if any. Silence
   // is measured up to here, not to the run's end: a run that was busy when its network went away
   // was not waiting, however long the SDK then spent retrying before it gave up.
   private reconnectingSince: number | undefined;
@@ -278,7 +278,10 @@ export class CursorSession {
     const local = {
       cwd: this.options.cwd, settingSources: CURSOR_SETTING_SOURCES,
       onConnectionStateChange: (state: { state: string }) => {
+        // A reconnect the run recovered from is not where it stopped: a run in a silent wait goes
+        // on waiting through it, and the silence runs on to the reconnect it never recovered from.
         if (state.state === "reconnecting") this.reconnectingSince ??= this.now;
+        else if (state.state === "connected") this.reconnectingSince = undefined;
       },
     };
     // Inline, per session. The alternative is writing `.cursor/mcp.json` into the user's own

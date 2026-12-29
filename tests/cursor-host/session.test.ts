@@ -449,10 +449,10 @@ class ResumableAgent extends FakeAgent {
 
 function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitMs?: number, steerHandoffMs?: number, lostWaitMs?: number): {
   host: LocalCursorHost; agent: () => ResumableAgent; events: CursorSessionEvent[]; said: string[];
-  reconnecting: () => void;
+  reconnecting: () => void; connected: () => void;
 } {
   const agents: ResumableAgent[] = [];
-  let connection: ((state: { state: "reconnecting"; attempt: number }) => void) | undefined;
+  let connection: ((state: { state: "connected" } | { state: "reconnecting"; attempt: number }) => void) | undefined;
   const fake: CursorSdk = {
     Agent: {
       async create(options) {
@@ -471,7 +471,8 @@ function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitM
     ...(lostWaitMs === undefined ? {} : { lostWaitMs }),
   });
   created.subscribe((event) => events.push(event));
-  return { host: created, agent: () => agents[0]!, events, said, reconnecting: () => connection?.({ state: "reconnecting", attempt: 2 }) };
+  return { host: created, agent: () => agents[0]!, events, said, reconnecting: () => connection?.({ state: "reconnecting", attempt: 2 }),
+    connected: () => connection?.({ state: "connected" }) };
 }
 
 const tick = (ms = 5): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1979,4 +1980,22 @@ test("lost waits count toward the twenty recoveries a turn gets", async () => {
   assert.equal(agent().sent.length, 21, "no twenty-first continuation");
   assert.equal(agent().resumes.length, 0, "nor a resume past the bound");
   assert.deepEqual(completions(events).map((row) => (row as unknown[])[1]), ["failed"]);
+});
+
+test("a reconnect a silent run recovered from does not end its silence: the wait went on through it", async () => {
+  const { host: cursor, agent, reconnecting, connected } = resumableHost([0], undefined, 0, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  await tick();
+  reconnecting();
+  connected();
+  await tick(60);
+  reconnecting();
+  await tick();
+
+  first.settle({ status: "error", error: { message: ABORTED } });
+  await until(() => agent().sent.length === 2);
+  assert.equal(agent().resumes.length, 0, "a lost wait, not a busy run");
+  agent().runs[1]!.settle();
 });
