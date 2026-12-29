@@ -4933,6 +4933,12 @@ export async function buildProductionApp(
       // takes, minus the operation record: this is the owner acting directly, not QiYan
       // delegating. Queued messages survive and run next -- the SDK cancels them only when
       // asked, and nothing here asks.
+      interruptAssistant: async () => {
+        const active = assistant.current();
+        if (!active?.turnId) return { ok: false };
+        await pool.interrupt(assistantEndpoint.id, registry.snapshot().assistant.thread_id, active.turnId);
+        return { ok: true };
+      },
       interruptSession: async (nickname) => {
         try {
           await sessions.interrupt(nickname);
@@ -6112,6 +6118,7 @@ export async function buildProductionApp(
       }),
       target.onPermissionBlocked((event) => {
         if (!current()) return;
+        if (event.threadId) webBus.observe(observer => observer.blocked(target.id, event.threadId!, event.turnId));
         runBackground(() => relay.handlePermissionBlocked(target.id, event), () => recordBackgroundFailure("permission notification"));
       }),
       target.onUnavailable((kind, reason) => {

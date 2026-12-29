@@ -1,0 +1,23 @@
+[
+  {
+    "type": "hello",
+    "protocol": 1
+  },
+  {
+    "type": "subscribe",
+    "conversation": {
+      "kind": "worker",
+      "nickname": "mobile"
+    },
+    "resume": {
+      "subscriptionId": "6bd16d11-19ee-4f47-90e9-2b590c01f27b",
+      "afterSeq": 1
+    }
+  },
+  {
+    "type": "refresh"
+  },
+  {
+    "type": "unsubscribe"
+  }
+]

@@ -52,14 +52,16 @@ var package_default = {
     test: "node scripts/run-tests.mjs",
     typecheck: "tsc --noEmit",
     "check:webui": "node scripts/check-webui-asset.mjs",
-    check: "npm run typecheck && npm run check:webui && npm test",
+    check: "npm run typecheck && npm run check:client-schema && npm run check:webui && npm test",
     "generate:codex-schema": "node scripts/generate-app-server-schema.mjs",
     "ssh-worker:up": "node --import tsx scripts/ssh-worker.ts up",
     "ssh-worker:login": "node --import tsx scripts/ssh-worker.ts login",
     "ssh-worker:check": "node --import tsx scripts/ssh-worker.ts check",
     "ssh-worker:endpoint-check": "QIYAN_SSH_ENDPOINT_INTEGRATION=1 node scripts/run-tests.mjs tests/integration/ssh-endpoint.test.ts",
     "ssh-worker:down": "node --import tsx scripts/ssh-worker.ts down",
-    "ssh-worker:reset": "node --import tsx scripts/ssh-worker.ts reset"
+    "ssh-worker:reset": "node --import tsx scripts/ssh-worker.ts reset",
+    "generate:client-schema": "tsx scripts/client-schema.ts --write",
+    "check:client-schema": "tsx scripts/client-schema.ts"
   },
   devDependencies: {
     "@anthropic-ai/claude-agent-sdk": "0.3.220",
@@ -69,6 +71,8 @@ var package_default = {
     "@types/node": "26.0.1",
     "@types/qrcode-terminal": "0.12.2",
     "@types/ws": "^8.18.1",
+    ajv: "8.20.0",
+    "ajv-formats": "3.0.1",
     esbuild: "0.28.1",
     "lossless-json": "4.3.0",
     "playwright-core": "^1.62.1",

@@ -1,0 +1,82 @@
+[
+  {
+    "conversations": [
+      {
+        "conversation": {
+          "kind": "qiyan"
+        },
+        "title": "QiYan",
+        "provider": "codex",
+        "mappingId": "q",
+        "host": "local",
+        "projectDir": "/project",
+        "status": "idle",
+        "model": "gpt-5",
+        "effort": "high"
+      },
+      {
+        "conversation": {
+          "kind": "worker",
+          "nickname": "mobile"
+        },
+        "title": "mobile",
+        "provider": "codex",
+        "mappingId": "m1",
+        "host": "local",
+        "projectDir": "/project",
+        "status": "working",
+        "model": "gpt-5",
+        "effort": "high",
+        "goal": {
+          "objective": "Ship",
+          "status": "active"
+        }
+      }
+    ]
+  },
+  {
+    "rows": [
+      {
+        "id": "a:0",
+        "order": "000",
+        "role": "agent",
+        "body": "Hello",
+        "state": "complete",
+        "turnId": "turn",
+        "at": 1780000000000
+      }
+    ],
+    "hasOlder": false,
+    "olderCursor": null
+  },
+  {
+    "entries": [
+      {
+        "atMs": 1780000000000,
+        "text": "Checking"
+      }
+    ]
+  },
+  {
+    "clientId": "4bf89450-3789-47c2-a6e7-2afb8b25b657",
+    "text": "Hello"
+  },
+  {
+    "requestId": "4bf89450-3789-47c2-a6e7-2afb8b25b657",
+    "action": "set",
+    "objective": "Ship"
+  },
+  {
+    "requestId": "4bf89450-3789-47c2-a6e7-2afb8b25b657",
+    "action": "pause"
+  },
+  {
+    "ok": true
+  },
+  {
+    "error": {
+      "code": "invalid",
+      "message": "Invalid request."
+    }
+  }
+]

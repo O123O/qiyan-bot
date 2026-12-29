@@ -647,6 +647,7 @@ export function App() {
   useEffect(() => { void loadHistory(); }, [loadHistory]);
   useEffect(() => { // WebSocket live updates
     let ws: WebSocket, stop = false;
+    let serverVersion: string | undefined;
     const connect = () => {
       ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?token=${encodeURIComponent(TOKEN)}`);
       wsRef.current = ws;
@@ -663,7 +664,14 @@ export function App() {
         setLive(false); if (!stop) setTimeout(connect, 2000);
       };
       ws.onmessage = (ev) => { let m; try { m = JSON.parse(ev.data); } catch { return; }
+        if ((m.type === "error" && m.code === "protocol") ||
+          (m.type === "sessions" && serverVersion && m.serverVersion && m.serverVersion !== serverVersion)) {
+          stop = true;
+          location.reload();
+          return;
+        }
         if (m.type === "sessions") {
+          serverVersion = m.serverVersion;
           sessionsRef.current = m.sessions;
           assistantSessionRef.current = m.assistant;
           setSessions(m.sessions); setAssistantSession(m.assistant);
