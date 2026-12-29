@@ -37,6 +37,7 @@ const device = z.object({
   publicKey: z.string().max(180),
   fid: fidSchema.nullable().optional(),
   senderId: z.string().nullable().optional(),
+  route: z.uuid().nullable().optional(),
   previewKey: z
     .string()
     .regex(/^[A-Za-z0-9_-]{43}$/)
@@ -51,7 +52,7 @@ type Device = z.infer<typeof device>;
 type Session = { id: string; access: Device["access"]; expires: number; sockets: Set<WebSocket> };
 const ok = (data: object = { ok: true }, status = 200) => ({ data, status });
 const denied = (status = 401) => ok({ error: "Device authorization unavailable." }, status);
-const describe = ({ publicKey, fid, muted, previewKey, senderId, ...rest }: Device) => ({
+const describe = ({ publicKey, fid, muted, previewKey, senderId, route, ...rest }: Device) => ({
   ...rest,
   fingerprint: createHash("sha256")
     .update(Buffer.from(publicKey, "base64url"))
@@ -107,11 +108,17 @@ export class DeviceAuth {
         ? sealAlert(d.previewKey, d.id, event, { key, kind, ...(preview ? { preview } : {}) })
         : undefined;
       this.delivering++;
-      const delivery = box ? push.send(fid, event, box) : push.send(fid, event);
+      const delivery = d.route
+        ? push.send(fid, event, box, d.route)
+        : box
+          ? push.send(fid, event, box)
+          : push.send(fid, event);
       void delivery
         .then((result) => {
           if (result === "invalid" && this.devices?.some((x) => x.id === d.id && x.fid === fid))
-            this.save(this.devices.map((x) => (x.id === d.id ? { ...x, fid: null, previewKey: null } : x)));
+            this.save(
+              this.devices.map((x) => (x.id === d.id ? { ...x, fid: null, previewKey: null, route: null } : x)),
+            );
         })
         .catch(() => {
           /* Never log service account or Google response data. */
@@ -221,6 +228,7 @@ export class DeviceAuth {
       const parsed = z
         .object({
           fid: fidSchema.nullable(),
+          route: z.uuid().optional(),
           senderId: z.string().max(20).optional(),
           previews: z.boolean().default(false),
           muted: z.array(z.string().max(80)).max(128).default([]),
@@ -229,6 +237,7 @@ export class DeviceAuth {
       if (!parsed.success) return denied(400);
       const { fid, muted } = parsed.data;
       if (fid && !this.push) return denied(503);
+      const route = fid ? (parsed.data.route ?? null) : null;
       const senderId = fid ? (this.push?.android?.senderId ?? null) : null;
       if (fid && parsed.data.senderId !== undefined && parsed.data.senderId !== senderId) return denied(409);
       const current = this.approved(session.id);
@@ -240,9 +249,9 @@ export class DeviceAuth {
       this.save(
         this.load().map((d) =>
           d.id === session.id
-            ? { ...d, fid, muted, previewKey, senderId }
+            ? { ...d, fid, muted, previewKey, senderId, route }
             : fid && d.fid === fid
-              ? { ...d, fid: null, previewKey: null }
+              ? { ...d, fid: null, previewKey: null, route: null }
               : d,
         ),
       );

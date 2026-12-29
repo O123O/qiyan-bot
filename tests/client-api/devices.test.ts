@@ -351,3 +351,39 @@ test("universal Android push configuration is scoped to approved sessions and th
   assert.equal((await post("device/push", { fid: null }, access.token)).status, 200);
   assert.equal((await post("device/push", { fid }, access.token)).status, 200);
 });
+
+test("two servers route notifications to independent pairings on one Firebase installation", async (t) => {
+  const fid = "f".repeat(22);
+  const sent: Record<string, string>[] = [];
+  const routes = [randomUUID(), randomUUID()];
+  for (const route of routes) {
+    const api = await fixture(0, undefined, {
+      async send(to, event, box, server) {
+        assert.equal(to, fid);
+        sent.push(pushPayload(to, event, box, server).message.data);
+        return "sent";
+      },
+    });
+    t.after(api.stop);
+    const { admin, claim, login, post } = deviceApi(api);
+    const { code } = (await admin({ action: "start", origin: api.base })).data;
+    const { id } = (await claim(code)).data;
+    await admin({ action: "approve", id, access: "read" });
+    const token = await login(id);
+    await fetch(api.base + "/api/v1/conversations", { headers: { Authorization: "Bearer " + token } });
+    assert.equal((await post("device/push", { fid, route: "Office" }, token)).status, 400);
+    assert.equal((await post("device/push", { fid, route }, token)).status, 200);
+    assert.ok(!JSON.stringify((await admin({ action: "list" })).data).includes(route));
+    api.bus.observer?.blocked("local", "thread", "one");
+    await post("device/push", { fid, route, previews: true }, token);
+    api.bus.observer?.blocked("local", "thread", "two");
+    await post("device/push", { fid: null }, token);
+    api.bus.observer?.blocked("local", "thread", "three");
+  }
+  assert.deepEqual(
+    sent.map((x) => x.route),
+    [routes[0], routes[0], routes[1], routes[1]],
+  );
+  assert.deepEqual(Object.keys(sent[0]!).sort(), ["event", "route"]);
+  assert.deepEqual(Object.keys(sent[1]!).sort(), ["box", "event", "route"]);
+});

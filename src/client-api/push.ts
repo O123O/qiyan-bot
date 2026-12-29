@@ -5,7 +5,7 @@ import { z } from "zod";
 
 export interface PushSender {
   readonly android?: ReturnType<typeof androidConfig>;
-  send(fid: string, event: string, box?: string): Promise<"sent" | "invalid" | "failed">;
+  send(fid: string, event: string, box?: string, route?: string): Promise<"sent" | "invalid" | "failed">;
 }
 const account = z.object({
   type: z.literal("service_account"),
@@ -67,8 +67,14 @@ export function sealAlert(
 
 // Keep the serializer separate from conversation events. Neither the server origin nor any
 // conversation metadata, bearer credentials or chat content belongs in Google's request.
-export function pushPayload(fid: string, event: string, box?: string) {
-  return { message: { fid, data: box ? { event, box } : { event }, android: { priority: "high", ttl: "300s" } } };
+export function pushPayload(fid: string, event: string, box?: string, route?: string) {
+  return {
+    message: {
+      fid,
+      data: { event, ...(box ? { box } : {}), ...(route ? { route } : {}) },
+      android: { priority: "high", ttl: "300s" },
+    },
+  };
 }
 export function pushEndpoint(senderProject: string, targetProject?: string) {
   const project = account.shape.project_id.parse(targetProject ?? senderProject);
@@ -85,7 +91,7 @@ export function firebaseSender(file: string, targetProject?: string, androidFile
   const url = pushEndpoint(key.project_id, android?.projectId ?? targetProject);
   return {
     ...(android ? { android } : {}),
-    async send(fid, event, box) {
+    async send(fid, event, box, route) {
       const { token } = await auth.getAccessToken();
       if (!token) return "failed";
       const response = await fetch(url, {
@@ -93,7 +99,7 @@ export function firebaseSender(file: string, targetProject?: string, androidFile
         redirect: "error",
         signal: AbortSignal.timeout(8000),
         headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-        body: JSON.stringify(pushPayload(fid, event, box)),
+        body: JSON.stringify(pushPayload(fid, event, box, route)),
       });
       if (response.ok) {
         await response.body?.cancel();
