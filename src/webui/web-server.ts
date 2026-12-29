@@ -287,10 +287,10 @@ export function createWebServer(options: WebServerOptions): WebServer {
     try {
       const snapshot = sessionSnapshot(options.reads);
       const serialized = JSON.stringify(snapshot);
-      if (socket) options.bus.send(socket, { type: "sessions", serverVersion: APP_VERSION, ...snapshot, at: Date.now() });
+      if (socket) options.bus.send(socket, { type: "sessions", serverVersion: APP_VERSION, presence: true, ...snapshot, at: Date.now() });
       else if (serialized !== lastSessions) {
         lastSessions = serialized;
-        options.bus.broadcast({ type: "sessions", serverVersion: APP_VERSION, ...snapshot, at: Date.now() });
+        options.bus.broadcast({ type: "sessions", serverVersion: APP_VERSION, presence: true, ...snapshot, at: Date.now() });
       }
     } catch (error) { options.report({ level: "warn", code: "background_task_failed", component: "web_ui", reason: describeAttemptFailure(error).token }); }
   };
@@ -394,6 +394,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
       try { body = JSON.parse(bytes?.toString() ?? ""); }
       catch { json(response, 400, {error:"Invalid request"}); return; }
       const result = devices.handle(url.pathname, body, request.headers.authorization);
+      if (url.pathname === "/api/device/push" && result.status === 200) options.bus.observe(() => api.changed());
       json(response, result.status, result.data);
       return;
     }
@@ -745,13 +746,14 @@ export function createWebServer(options: WebServerOptions): WebServer {
           // even a slow native client receives no frames before its hello.
           if (request.headers.authorization || url.searchParams.get("protocol") === "1") {
             if (device) devices?.bind(device, ws);
-            api.attach(ws);
+            api.attach(ws, device?.id);
             return;
           }
           options.bus.add(ws);
           publishSessions(ws);
           ws.on("message", (raw) => handleWorkerCommand(ws, raw));
           const remove = () => {
+            api.presence.update(ws, "idle");
             options.bus.remove(ws);
           };
           ws.on("close", remove);
@@ -819,6 +821,10 @@ export function createWebServer(options: WebServerOptions): WebServer {
       const parsed = JSON.parse(text) as unknown;
       command = parsed !== null && typeof parsed === "object" ? parsed as Record<string, unknown> : undefined;
     } catch { /* invalid command below */ }
+    if (command?.type === "presence" && (command.state === "active" || command.state === "idle" || command.state === "heartbeat")) {
+      api.presence.update(socket, command.state);
+      return;
+    }
     const requestId = typeof command?.requestId === "string" ? command.requestId : "";
     if (!command || !UUID.test(requestId)) { subscriptionError(socket, requestId, "invalid-request"); return; }
     if (command.type === "worker/unsubscribe") {

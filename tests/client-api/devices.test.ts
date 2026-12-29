@@ -30,7 +30,10 @@ export function deviceApi(api: Awaited<ReturnType<typeof fixture>>) {
       },
       body: JSON.stringify(body),
     });
-    return { status: r.status, data: r.headers.get("content-type")?.includes("json") ? await r.json() : null };
+    return {
+      status: r.status,
+      data: r.headers.get("content-type")?.includes("json") ? await r.json() : null,
+    };
   };
   const admin = (body: object) => post("devices", body, api.token);
   const claim = (code: string) =>
@@ -102,8 +105,12 @@ test("pairing enforces origin, key ownership and owner-only requests", async (t)
   t.after(api.stop);
   const { admin, claim, login, post } = deviceApi(api);
   assert.equal(
-    (await fetch(api.base + "/api/devices", { method: "POST", headers: { cookie: "qiyan_web_token=" + api.token } }))
-      .status,
+    (
+      await fetch(api.base + "/api/devices", {
+        method: "POST",
+        headers: { cookie: "qiyan_web_token=" + api.token },
+      })
+    ).status,
     403,
   );
   assert.equal((await admin({ action: "start", origin: "http://example.org" })).status, 400);
@@ -210,7 +217,9 @@ test("push registration is per device and only a random event reference reaches 
   api.bus.observer?.blocked("local", "thread", "muted");
   assert.equal(sent.length, 1);
   await post("device/push", { fid }, token);
-  const ws = new WebSocket(api.base.replace("http", "ws") + "/ws", { headers: { Authorization: "Bearer " + token } });
+  const ws = new WebSocket(api.base.replace("http", "ws") + "/ws", {
+    headers: { Authorization: "Bearer " + token },
+  });
   t.after(() => ws.terminate());
   await once(ws, "open");
   ws.send(JSON.stringify({ type: "hello", protocol: 1 }));
@@ -269,9 +278,11 @@ test("opt-in alerts encrypt a bounded final reply for that phone and keep plaint
   const item = (text: string, phase: string) =>
     emit("item/completed", { item: { id: randomUUID(), type: "agentMessage", phase, text } });
   const finish = (id: string, status = "completed") => emit("turn/completed", { turn: { id, status } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   item("Private\n  result " + "🌈".repeat(500), "final_answer");
   finish("different", "failed");
   finish("one");
+  t.mock.timers.tick(5000);
   item("hidden", "commentary");
   finish("one");
   api.bus.observer?.blocked("local", "thread", "one");
@@ -288,8 +299,8 @@ test("opt-in alerts encrypt a bounded final reply for that phone and keep plaint
     kind: "turn-finished",
     preview: "Private result " + "🌈".repeat(144) + "…",
   });
-  assert.deepEqual(read(2), { key: "worker:mobile", kind: "turn-finished" });
-  assert.deepEqual(read(3), { key: "worker:mobile", kind: "blocked" });
+  assert.equal(sent.length, 3);
+  assert.deepEqual(read(2), { key: "worker:mobile", kind: "blocked" });
   assert.throws(() => read(1, sent[0]!.event));
   for (const data of sent) {
     assert.deepEqual(Object.keys(data).sort(), ["box", "event"]);
@@ -297,7 +308,12 @@ test("opt-in alerts encrypt a bounded final reply for that phone and keep plaint
     assert.doesNotMatch(JSON.stringify(data), /worker:mobile|Private result|turn-failed/);
   }
   await register(false);
+  emit("item/completed", {
+    turnId: "new",
+    item: { type: "agentMessage", id: "final", text: "Done", phase: "final_answer" },
+  });
   finish("new");
+  t.mock.timers.tick(5000);
   assert.deepEqual(Object.keys(sent.at(-1)!), ["event"]);
   assert.notEqual((await register(true)).previewKey, previewKey);
 });
@@ -387,3 +403,198 @@ test("two servers route notifications to independent pairings on one Firebase in
   assert.deepEqual(Object.keys(sent[0]!).sort(), ["event", "route"]);
   assert.deepEqual(Object.keys(sent[1]!).sort(), ["box", "event", "route"]);
 });
+
+test("only a settled final answer notifies, including when a Claude turn is republished", async (t) => {
+  const sent: string[] = [];
+  const api = await fixture(0, undefined, {
+    async send(_, event) {
+      sent.push(event);
+      return "sent";
+    },
+  });
+  t.after(api.stop);
+  const { admin, claim, login, post } = deviceApi(api);
+  const { code } = (await admin({ action: "start", origin: api.base })).data;
+  const { id } = (await claim(code)).data;
+  await admin({ action: "approve", id, access: "read" });
+  const token = await login(id);
+  await post("device/push", { fid: "f".repeat(22) }, token);
+  api.notify();
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const emit = (method: string, data: object) =>
+    api.stream.handleNotification("local", method, { threadId: "thread", ...data });
+  const finish = (turnId: string, phase = "final_answer", status = "completed") => {
+    emit("item/completed", {
+      turnId,
+      item: { type: "agentMessage", id: randomUUID(), text: "result", phase },
+    });
+    emit("turn/completed", { turn: { id: turnId, status } });
+  };
+  const tick = (ms = 5000) => t.mock.timers.tick(ms);
+  finish("progress", "commentary");
+  finish("cancel", "final_answer", "interrupted");
+  emit("turn/completed", { turn: { id: "fold", folded: true, status: "completed", items: [] } });
+  tick();
+  assert.equal(sent.length, 0);
+  emit("thread/tasks/updated", { background: 1, subagents: 2 });
+  finish("parent");
+  tick(20000);
+  assert.equal(sent.length, 0);
+  emit("thread/tasks/updated", { background: 0, subagents: 0 });
+  tick(4000);
+  // Claude streams the last text as commentary. Its full terminal
+  // snapshot resolves that same text to a final answer.
+  finish("parent", "commentary");
+  emit("turn/completed", {
+    turn: {
+      id: "parent",
+      status: "completed",
+      itemsView: "full",
+      items: [{ type: "agentMessage", id: "done", text: "Finished", phase: "final_answer" }],
+    },
+  });
+  tick(4999);
+  assert.equal(sent.length, 0);
+  tick(1);
+  assert.equal(sent.length, 1);
+  finish("parent");
+  tick();
+  assert.equal(sent.length, 1);
+  finish("next");
+  tick(4999);
+  emit("turn/started", { turn: { id: "resume" } });
+  tick();
+  assert.equal(sent.length, 1);
+  finish("resume");
+  api.worker.mapping_id = "remap";
+  api.notify();
+  tick();
+  assert.equal(sent.length, 1);
+  finish("bad", "commentary", "failed");
+  finish("bad", "commentary", "failed");
+  api.bus.observer?.blocked("local", "thread", "blocked");
+  api.bus.observer?.blocked("local", "thread", "blocked");
+  assert.equal(sent.length, 3);
+  emit("turn/completed", {
+    turn: {
+      id: "provider",
+      status: "interrupted",
+      itemsView: "full",
+      items: [{ type: "agentMessage", id: "provider:failure", phase: "final_answer", text: "Task failed" }],
+    },
+  });
+  assert.equal(sent.length, 4);
+  const native = api.reads.nativeSession;
+  api.reads.nativeSession = () => ({ availability: "ready", status: "active", activeTurnId: null }) as never;
+  api.notify();
+  finish("working");
+  tick(10000);
+  assert.equal(sent.length, 4);
+  api.reads.nativeSession = native;
+  api.notify();
+  tick();
+  assert.equal(sent.length, 5);
+});
+
+test(
+  "browser and phone activity filter push, sockets and replay for the same pairing",
+  { timeout: 8000 },
+  async (t) => {
+    const sent: string[] = [];
+    const api = await fixture(0, undefined, {
+      async send(_, event) {
+        sent.push(event);
+        return "sent";
+      },
+    });
+    t.after(api.stop);
+    const { admin, claim, login, post } = deviceApi(api);
+    const { code } = (await admin({ action: "start", origin: api.base })).data;
+    const { id } = (await claim(code)).data;
+    await admin({ action: "approve", id, access: "read" });
+    const token = await login(id);
+    await post("device/push", { fid: "p".repeat(22) }, token);
+    const ws = api.base.replace("http", "ws") + "/ws";
+    const web = new WebSocket(ws + "?token=" + api.token);
+    t.after(() => web.terminate());
+    await once(web, "message");
+    async function send(socket: WebSocket, command: object) {
+      socket.send(JSON.stringify(command));
+      // A pong acknowledges delivery of the preceding command.
+      socket.ping();
+      await once(socket, "pong");
+    }
+    const blocked = (turn: string) => api.bus.observer?.blocked("local", "thread", turn);
+    const browser = (state: string) => send(web, { type: "presence", state });
+    const seen: string[] = [];
+    let cursor = "";
+    async function open(mode = "automatic", urgent = false) {
+      const socket = new WebSocket(ws, { headers: { Authorization: "Bearer " + token } });
+      t.after(() => socket.terminate());
+      socket.on("message", (data) => {
+        const msg = JSON.parse(String(data));
+        if (msg.type === "attention") seen.push(msg.turnId);
+        if (msg.type === "welcome") {
+          assert.equal(msg.presence, true);
+          cursor = msg.alertCursor;
+        }
+        assert.notEqual(msg.type, "error");
+      });
+      await once(socket, "open");
+      await send(socket, { type: "hello", protocol: 1, alertsAfter: cursor, delivery: { mode, urgent } });
+      return socket;
+    }
+    async function close(socket: WebSocket) {
+      socket.close();
+      await once(socket, "close");
+    }
+    const initial = await open();
+    await close(initial);
+    await browser("active");
+    blocked("desktop");
+    assert.equal(sent.length, 0);
+    await browser("idle");
+    blocked("away");
+    assert.equal(sent.length, 1);
+    const phone = await open();
+    assert.deepEqual(seen, ["away"]);
+    await browser("active");
+    blocked("desktop-live");
+    await send(phone, {
+      type: "presence",
+      state: "active",
+      conversation: { kind: "worker", nickname: "mobile" },
+    });
+    blocked("reading");
+    await send(phone, { type: "presence", state: "heartbeat", conversation: { kind: "qiyan" } });
+    await browser("heartbeat");
+    blocked("other-chat");
+    await close(phone);
+    assert.deepEqual(seen, ["away", "other-chat"]);
+    await browser("active");
+    const urgent = await open("automatic", true);
+    blocked("urgent");
+    await close(urgent);
+    assert.equal(seen.at(-1), "urgent");
+    const off = await open("off");
+    await close(off);
+    blocked("off");
+    assert.equal(sent.length, 1);
+    const always = await open("always");
+    await close(always);
+    blocked("always");
+    assert.equal(sent.length, 2);
+    const only = await open("phone");
+    await browser("idle");
+    blocked("waiting-for-phone");
+    await send(only, { type: "presence", state: "active" });
+    await send(only, { type: "presence", state: "idle" });
+    blocked("phone-session");
+    await close(only);
+    assert.equal(seen.at(-1), "phone-session");
+    for (const turn of ["desktop-live", "reading", "off", "waiting-for-phone"]) assert.ok(!seen.includes(turn));
+    await browser("active");
+    blocked("paused");
+    assert.equal(sent.length, 2);
+  },
+);

@@ -482,7 +482,9 @@ async function main(): Promise<void> {
   const cwd = await mkdtemp(join(tmpdir(), "qiyan-claude-spike-"));
   await writeFile(join(cwd, "CLAUDE.md"), "Spike workspace. When asked for a marker, reply exactly SPIKE_MARKER.\n");
   console.log(`spike cwd: ${cwd}`);
-  console.log(`node ${process.version}, sdk 0.3.220, system claude ${process.env.CLAUDE_VERSION ?? "(see --version)"}`);
+  const manifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  const sdk = manifest.devDependencies["@anthropic-ai/claude-agent-sdk"];
+  console.log(`node ${process.version}, sdk ${sdk}, system claude ${process.env.CLAUDE_VERSION ?? "(see --version)"}`);
 
   let coreSession: string | undefined;
   if (phases.includes("core")) coreSession = await corePhase(cwd);

@@ -276,9 +276,7 @@ interface ConversationSummary {
 - `blocked`: a worker hit a permission it is not allowed (the existing `permissionBlocked` event).
   There is no "needs input" state: approvals are auto-declined today.
 
-A reconnecting client may have missed some; it reconciles from the conversation list (status,
-`lastActivityAt`). The Web UI may ignore these; a native app shows them as notifications while
-connected.
+A success requires a final answer and five seconds of idle time. Explicit failures and permission denials take effect immediately. A device can opt into cursor replay. The server applies [delivery and presence rules](client-api-running.md#mobile-notifications) per pairing before push, live delivery and replay. Normal conversation updates continue regardless of notification settings.
 
 ### 8. Types and schema
 

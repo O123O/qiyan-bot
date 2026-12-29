@@ -58,6 +58,17 @@ The generated [schema](../../assets/client-api/v1.schema.json) and [examples](..
 
 ## Mobile notifications
 
+Successful worker alerts wait for a final answer and five seconds of idle time. The server checks the current worker mapping, active turn, native status, goal and background task counts. New work cancels the countdown. A provider can resolve a streamed commentary item into a final answer in its terminal snapshot. Empty, folded, commentary-only and manually interrupted turns stay silent. Failures and permission denials are immediate. Repeated completions for one turn are suppressed in a bounded in-memory history. The Web UI continues streaming intermediate messages.
+
+A paired client can include `"delivery":{"mode":"automatic","urgent":false}` in hello. These preferences are saved per pairing. The server advertises `presence: true` in the device welcome and the browser sessions message. Only after that signal, send `{"type":"presence","state":"active"}` on foreground interaction, `heartbeat` every 15 seconds and `idle` on leaving. A device may include its displayed `conversation` in active and heartbeat messages. Each socket can only report its own activity. Browser input remains local. The focused tab goes idle after two minutes without input. Activity expires after 35 seconds without a refresh.
+
+- `automatic` is the default. The most recently used screen takes priority. Suppress alerts for a phone displaying that chat, and while the Web UI is active after the phone's last interaction.
+- `phone` requires phone use since the last Web UI interaction or server restart. Closing the phone app leaves the phone selected.
+- `always` ignores screen activity. `off` silences all conversation alerts for this pairing.
+- `urgent: true` lets failures and blocks through desktop suppression. Quiet hours and conversation mutes still apply.
+
+The server checks presence before sending either a socket alert or a Google push. An event suppressed for a pairing is also excluded from that pairing's replay. Presence is memory-only. Earlier clients can omit the new fields. Earlier servers need an update for completion filtering and presence routing.
+
 A client can send an empty `alertsAfter` string in its first hello. Save the `alertCursor` returned on welcome and each attention event. On reconnect, pass the saved cursor in `alertsAfter`. The server sends conversations first and then any retained events for current session mappings. A fresh connection without this option retains the original live-only behavior.
 
 The in-memory ring holds metadata for 128 events. Replay covers gaps of up to 30 minutes while the server is running. Expired or unknown cursors start at the current position. Blocked events report permission denials that have already happened.
@@ -86,7 +97,7 @@ After a signed device challenge, `/api/device/access` includes the four client s
 
 A phone can link several servers. Each pairing has a separate signing key and can send an optional random UUID in `route` at `/api/device/push`. The server saves it with that registration and echoes it in generic and rich FCM data. It selects the phone's local profile and grants no access. Names and colors stay on the phone. Two servers using the same Firebase Android app may see the same installation ID, so operators can correlate that installation. The app only accepts untagged legacy pushes with one linked server. Update all servers before using push with multiple profiles.
 
-FCM receives the installation ID, the optional route and a random event ID with a five-minute TTL. With **Rich notifications** enabled the data also includes a padded, encrypted `box`. Google can observe project, network and timing metadata. The server keeps QiYan credentials and server URLs out of the envelope. The encrypted fields contain the conversation key, task status and an optional excerpt of the last completed agent reply for the same turn. The excerpt is limited to 160 Unicode code points including an ellipsis. It may contain sensitive information from the reply. Delivery is best effort.
+FCM receives the installation ID, the optional route and a random event ID with a five-minute TTL. With **Rich notifications** enabled the data also includes a padded, encrypted `box`. Google can observe project, network and timing metadata. The server keeps QiYan credentials and server URLs out of the envelope. The encrypted fields contain the conversation key, task status and an optional excerpt of the final answer for the same turn. The excerpt is limited to 160 Unicode code points including an ellipsis. It may contain sensitive information from the reply. Delivery is best effort.
 
 With `previews: true` and a registered installation ID, `/api/device/push` returns a random 256-bit `previewKey` over the authenticated connection. Treat the response and the device registry as secrets. The key is specific to that pairing and installation. Disabling previews on the server drops the key. For AES-256-GCM, the server pads UTF-8 JSON with spaces to 1152 bytes and authenticates the newline-separated strings `qiyan-alert-v1`, device ID and event ID as associated data. The unpadded base64url box contains the 12-byte random IV, ciphertext and 16-byte authentication tag in that order.
 

@@ -1,7 +1,8 @@
 [
   {
     "type": "hello",
-    "protocol": 1
+    "protocol": 1,
+    "delivery": { "mode": "automatic", "urgent": false }
   },
   {
     "type": "subscribe",
@@ -19,5 +20,6 @@
   },
   {
     "type": "unsubscribe"
-  }
+  },
+  { "type": "presence", "state": "active", "conversation": { "kind": "qiyan" } }
 ]

@@ -1,3 +1,4 @@
+import { failureItemId } from "../endpoints/turn-terminal.ts";
 import type { WebBus } from "./web-bus.ts";
 
 export type WorkerChatItem =
@@ -8,7 +9,7 @@ export type WorkerChatItem =
 export type WorkerChatEvent =
   | { kind: "stream-discontinuity" }
   | { kind: "turn-started"; turnId: string; status?: string }
-  | { kind: "turn-completed"; turnId: string; status?: string }
+  | { kind: "turn-completed"; turnId: string; status?: string; final?: string; folded?: boolean }
   | { kind: "item-started" | "item-completed"; turnId: string; item: WorkerChatItem; atMs?: number }
   | { kind: "agent-message-delta"; turnId: string; itemId: string; delta: string }
   // Claude's own background work, shown as a live indicator beside the composer rather
@@ -149,6 +150,17 @@ export function createWorkerStream(deps: { bus: WebBus; resolveSession(nickname:
       if (deps.bus.observer) deps.bus.observe(observer => {
         if (!observer.watching) return;
         const live = normalize(method, params);
+        // Only the notification observer needs the terminal snapshot. Leave the
+        // browser stream unchanged, including the timing of commentary and deltas.
+        if (live?.kind === "turn-completed") {
+          const turn = record(params.turn);
+          if (turn?.folded === true) live.folded = true;
+          if (turn?.itemsView === "full" && Array.isArray(turn.items)) {
+            const last = turn.items.findLast(item => record(item)?.type === "agentMessage");
+            live.final = last?.phase === "final_answer" && typeof last.text === "string" ? last.text : "";
+            if (live.status === "interrupted" && last?.id === failureItemId(live.turnId)) live.status = "failed";
+          }
+        }
         if (live) observer.worker(endpointId, threadId, live);
       });
       if (!deps.bus.hasWorkerSubscriber(endpointId, threadId)) return;

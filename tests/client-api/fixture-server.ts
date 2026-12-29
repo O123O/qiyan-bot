@@ -143,7 +143,9 @@ export async function fixture(
           });
           emit("item/agentMessage/delta", { itemId: turnId, delta: "All " });
           emit("item/agentMessage/delta", { itemId: turnId, delta: "done." });
-          emit("item/completed", { item: { id: turnId, type: "agentMessage", text: "All done. " + text } });
+          emit("item/completed", {
+            item: { id: turnId, type: "agentMessage", phase: "final_answer", text: "All done. " + text },
+          });
           const common = {
             turnId,
             completedAt: Date.now(),
