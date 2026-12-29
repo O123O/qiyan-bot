@@ -97,6 +97,14 @@ Setup guides:
 - [Personal WeChat — experimental](docs/chat-apps/wechat.md)
 - [SSH worker endpoints](docs/ssh-workers.md)
 
+## Web UI and Android
+
+After starting QiYan, run `qiyan-bot web-ui start` and open the private sign-in URL. Run `qiyan-bot web-ui status` to retrieve it later. Keep the URL private because it grants owner access.
+
+[Download QiYan for Android](https://github.com/O123O/qiyan-android/releases) and use **Linked devices → Link a phone** in the Web UI. Compare the pairing codes and choose read-only or control access. One APK supports several servers. Chat and live notifications work without Firebase.
+
+For alerts while the phone is disconnected, follow the [Android and Firebase Cloud Messaging setup guide](https://github.com/O123O/qiyan-bot/blob/main/docs/android.md). It covers the two JSON files, systemd settings, delivery tests and troubleshooting. QiYan 1.12 reads the FCM file paths from the process environment. Adding them to QiYan's managed `.env` prevents startup.
+
 ## Configure and run
 
 The normal configuration lives in `~/.qiyan-bot/.env`. Create it as an owner-only file (replace the placeholders; never commit this file):
