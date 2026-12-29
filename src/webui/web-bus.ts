@@ -5,7 +5,7 @@ import type { WorkerChatEvent } from "./worker-stream.ts";
 
 export type WebEvent =
   | { type: "message"; id?: string; body: string; at: number; kind?: string; worker?: string; origin?: string }
-  | { type: "sessions"; serverVersion: string; sessions: unknown[]; assistant: unknown; at: number };
+  | { type: "sessions"; serverVersion: string; presence?: boolean; sessions: unknown[]; assistant: unknown; at: number };
 
 export interface WorkerSubscriptionTarget {
   nickname: string;

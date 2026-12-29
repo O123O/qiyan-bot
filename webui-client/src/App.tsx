@@ -1,3 +1,4 @@
+import { browserPresence } from "./presence";
 import { LinkedDevices } from "./LinkedDevices";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
@@ -647,6 +648,7 @@ export function App() {
   useEffect(() => { void loadSessions(); }, [loadSessions]);
   useEffect(() => { void loadHistory(); }, [loadHistory]);
   useEffect(() => { // WebSocket live updates
+    const presence = browserPresence();
     let ws: WebSocket, stop = false;
     let serverVersion: string | undefined;
     const connect = () => {
@@ -672,6 +674,7 @@ export function App() {
           return;
         }
         if (m.type === "sessions") {
+          if (m.presence) presence.attach(ws);
           serverVersion = m.serverVersion;
           sessionsRef.current = m.sessions;
           assistantSessionRef.current = m.assistant;
@@ -711,7 +714,7 @@ export function App() {
         } }; // grow the window while scrolled up so a live append doesn't slide/jump
     };
     connect();
-    return () => { stop = true; try { ws.close(); } catch { /* closing */ } };
+    return () => { presence.dispose(); stop = true; try { ws.close(); } catch { /* closing */ } };
   }, [loadHistory, replaceWorker, subscribeWorker]);
 
   // On tab switch: reset the render window, pin to bottom, and lazily load the transcript + file root.

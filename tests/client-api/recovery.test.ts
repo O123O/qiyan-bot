@@ -281,10 +281,17 @@ test(
     const first = await resume("");
     first.c.socket.close();
     await once(first.c.socket, "close");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     api.stream.handleNotification("local", "turn/completed", {
       threadId: "thread",
-      turn: { id: "off", status: "completed" },
+      turn: {
+        id: "off",
+        status: "completed",
+        itemsView: "full",
+        items: [{ type: "agentMessage", text: "Done", phase: "final_answer" }],
+      },
     });
+    t.mock.timers.tick(5000);
     const second = await resume(first.cursor);
     const missed = await second.c.until("attention");
     assert.equal(missed.turnId, "off");
@@ -352,9 +359,14 @@ test(
     await rich.until("conversations");
     api.stream.handleNotification("local", "item/completed", {
       ...params,
-      item: { id: "a", type: "agentMessage", text: "All done." },
+      item: { id: "a", type: "agentMessage", text: "All done.", phase: "final_answer" },
     });
-    api.stream.handleNotification("local", "turn/completed", { ...params, turn: { id: "t", status: "completed" } });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    api.stream.handleNotification("local", "turn/completed", {
+      ...params,
+      turn: { id: "t", status: "completed" },
+    });
+    t.mock.timers.tick(5000);
     assert.equal((await rich.until("attention")).preview, "All done.");
     assert.equal((await plain.until("attention")).preview, undefined);
     const replay = await connect(t, api);

@@ -42,6 +42,16 @@ test(
     native.send(JSON.stringify({ type: "hello", protocol: 1 }));
     native.send(JSON.stringify({ type: "subscribe", conversation: { kind: "worker", nickname: "mobile" } }));
     const received: string[] = [];
+    const presence: string[] = [];
+    page.on("websocket", (socket) =>
+      socket.on("framesent", (frame) => {
+        const msg = JSON.parse(String(frame.payload));
+        if (msg.type === "presence") {
+          assert.deepEqual(Object.keys(msg).sort(), ["state", "type"]);
+          presence.push(msg.state);
+        }
+      }),
+    );
     page.on("websocket", (socket) =>
       socket.on("framereceived", (frame) => {
         received.push(JSON.parse(String(frame.payload)).type);
@@ -56,12 +66,30 @@ test(
     const worker = page.locator(".tab-name").getByText("mobile", { exact: true });
     await page.getByText("What should we work on today?").waitFor();
     await message("from browser", "Ready to help. from browser");
+    if (!process.env.QIYAN_TEST_WEBUI_DIR) {
+      assert.ok(presence.includes("active"));
+      await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await page.waitForTimeout(100);
+      assert.equal(presence.at(-1), "idle");
+      await page.evaluate(() => {
+        Reflect.deleteProperty(document, "visibilityState");
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    }
     await worker.click();
     await page.getByText("32 tests passed.").waitFor();
     await page.locator(".trace-toggle").last().click();
     await page.getByText("Checked the build output.").waitFor();
     await message("from web", "All done. from web");
-    assert.ok(events.includes("attention"));
+    assert.ok(!events.includes("attention"));
+    await new Promise<void>((resolve) => {
+      native.on("message", (raw) => {
+        if (JSON.parse(String(raw)).type === "attention") resolve();
+      });
+    });
     const sendNative = () =>
       fetch(api.base + "/api/v1/conversations/worker:mobile/messages", {
         method: "POST",

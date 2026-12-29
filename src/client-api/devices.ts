@@ -1,6 +1,7 @@
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { WebSocket } from "ws";
+import { delivery, type Delivery } from "./protocol.ts";
 import { sealAlert, type PushSender } from "./push.ts";
 import { z } from "zod";
 
@@ -38,6 +39,7 @@ const device = z.object({
   fid: fidSchema.nullable().optional(),
   senderId: z.string().nullable().optional(),
   route: z.uuid().nullable().optional(),
+  delivery: delivery.optional(),
   previewKey: z
     .string()
     .regex(/^[A-Za-z0-9_-]{43}$/)
@@ -52,7 +54,7 @@ type Device = z.infer<typeof device>;
 type Session = { id: string; access: Device["access"]; expires: number; sockets: Set<WebSocket> };
 const ok = (data: object = { ok: true }, status = 200) => ({ data, status });
 const denied = (status = 401) => ok({ error: "Device authorization unavailable." }, status);
-const describe = ({ publicKey, fid, muted, previewKey, senderId, route, ...rest }: Device) => ({
+const describe = ({ publicKey, fid, muted, previewKey, senderId, route, delivery, ...rest }: Device) => ({
   ...rest,
   fingerprint: createHash("sha256")
     .update(Buffer.from(publicKey, "base64url"))
@@ -95,11 +97,24 @@ export class DeviceAuth {
   get wantsPreviews() {
     return !!this.push && !!this.load().some((d) => d.fid && d.previewKey && this.clock() - d.lastSeen < idleLimit);
   }
-  notify(key: string, event: string, kind: string, preview?: string) {
+  setDelivery(id: string, value: Delivery) {
+    const device = this.approved(id);
+    if (!device || (device.delivery?.mode === value.mode && device.delivery.urgent === value.urgent)) return;
+    this.save(this.load().map((d) => (d.id === id ? { ...d, delivery: value } : d)));
+  }
+  excluded(suppress: (id: string, settings?: Delivery) => boolean) {
+    return new Set(
+      this.load()
+        .filter((d) => suppress(d.id, d.delivery))
+        .map((d) => d.id),
+    );
+  }
+  notify(key: string, event: string, kind: string, preview?: string, excluded?: Set<string>) {
     const push = this.push;
     if (!push) return;
     for (const d of this.load()) {
       const fid = d.fid;
+      if (excluded?.has(d.id)) continue;
       if (d.senderId && d.senderId !== push.android?.senderId) continue;
       if (!fid || this.clock() - d.lastSeen >= idleLimit || d.muted?.includes(key) || this.delivering >= 64) continue;
       if ([...this.sessions.values()].some((s) => s.id === d.id && [...s.sockets].some((w) => w.readyState === 1)))

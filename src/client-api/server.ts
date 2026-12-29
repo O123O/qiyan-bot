@@ -1,3 +1,4 @@
+import { Presence, Results } from "./notification-policy.ts";
 import type { DeviceAuth } from "./devices.ts";
 import type { WebSocket } from "ws";
 import { APP_VERSION } from "../version.ts";
@@ -19,16 +20,6 @@ import { Timeline, keyOf, ownerOrder, transmit, type Target, type Pending } from
 import { workerStatus } from "./worker-status.ts";
 
 type Alert = Extract<Event, { type: "attention" }>;
-function excerpt(text: string) {
-  // Avoid copying a long reply or retaining a slice of its backing string.
-  const points = Array.from(
-    text
-      .slice(0, 4096)
-      .replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, " ")
-      .trim(),
-  );
-  return points.length > 160 ? points.slice(0, 159).join("") + "…" : points.join("");
-}
 const retention = 30 * 60 * 1000;
 const qiyan: Conversation = { kind: "qiyan" };
 const worker = (nickname: string): Conversation => ({ kind: "worker", nickname });
@@ -51,10 +42,52 @@ export class ClientApi implements ConversationObserver {
   private activity = new Map<string, number>();
   private alertClients = new Set<WebSocket>();
   private previewClients = new Set<WebSocket>();
-  private previews = new Map<string, { turn: string; text: string }>();
+  readonly presence = new Presence();
+  private phones = new Map<WebSocket, string>();
+  private idleTargets = new Set<string>();
+  private results = new Results(
+    (id, verify) => {
+      const target = this.target(id);
+      if (!target) return false;
+      const tasks = this.deps.bus.workerState(target.endpoint, target.thread).tasks;
+      if (tasks?.kind === "tasks-updated" && (tasks.background || tasks.subagents)) return false;
+      // Reuse the existing snapshot on session changes. Only re-read the
+      // registry and native state at the delivery boundary.
+      if (!verify) return this.idleTargets.has(id);
+      const conversation = target.conversation;
+      return this.deps.reads.readBatch(() => {
+        const current = this.resolve(conversation);
+        if (!current || key(current) !== id) return false;
+        const session =
+          conversation.kind === "qiyan"
+            ? this.deps.reads.assistantSession()
+            : listSessions(this.deps.reads).find((s) => s.nickname === conversation.nickname);
+        return !!session && workerStatus(session).label === "idle";
+      });
+    },
+    (id, turnId, failed, preview) => {
+      const target = this.target(id);
+      if (target)
+        this.attention(
+          target,
+          {
+            type: "attention",
+            conversation: target.conversation,
+            kind: failed ? "turn-failed" : "turn-finished",
+            turnId,
+            at: Date.now(),
+          },
+          preview,
+        );
+    },
+  );
+  private target(id: string) {
+    const target = this.targets.get(id.slice(0, id.indexOf("\0")));
+    return target && key(target) === id ? target : undefined;
+  }
   private retainUntil = 0;
   private cursor: string = crypto.randomUUID();
-  private alerts: { before: string; target: string; event: Alert }[] = [];
+  private alerts: { before: string; target: string; event: Alert; excluded: Set<string> | undefined }[] = [];
   private lastList = "";
   constructor(
     private deps: WebServerOptions,
@@ -69,7 +102,10 @@ export class ClientApi implements ConversationObserver {
     this.activity.clear();
     this.alertClients.clear();
     this.previewClients.clear();
-    this.previews.clear();
+    this.idleTargets.clear();
+    this.results.dispose();
+    this.presence.clear();
+    this.phones.clear();
     this.alerts = [];
     this.retainUntil = 0;
     this.cursor = crypto.randomUUID();
@@ -97,17 +133,25 @@ export class ClientApi implements ConversationObserver {
       registry: reads.registrySnapshot(),
     }));
     const targets = new Map<string, Target>();
+    const idle = new Set<string>();
     const make = (s: WebSessionSummary, conversation: Conversation): Summary => {
       const record = conversation.kind === "qiyan" ? registry.assistant : registry.sessions[conversation.nickname];
-      const target = { conversation, thread: record?.thread_id ?? "", endpoint: s.endpoint, mapping: s.mappingId };
+      const target = {
+        conversation,
+        thread: record?.thread_id ?? "",
+        endpoint: s.endpoint,
+        mapping: s.mappingId,
+      };
       targets.set(keyOf(conversation), target);
+      const status = workerStatus(s).label;
+      if (status === "idle") idle.add(key(target));
       return {
         conversation,
         title: conversation.kind === "qiyan" ? "QiYan" : s.nickname,
         provider: s.provider,
         host: s.host,
         projectDir: s.projectDir,
-        status: workerStatus(s).label,
+        status,
         mappingId: s.mappingId,
         activeTurnId: s.activeTurnId ?? undefined,
         model: s.model ?? undefined,
@@ -119,6 +163,7 @@ export class ClientApi implements ConversationObserver {
     };
     const conversations = [make(assistant, qiyan), ...sessions.map((s) => make(s, worker(s.nickname)))];
     this.targets = targets;
+    this.idleTargets = idle;
     return conversations;
   }
   changed() {
@@ -135,7 +180,7 @@ export class ClientApi implements ConversationObserver {
         this.drop(t);
       }
     for (const k of this.pending.keys()) if (!keys.has(k)) this.pending.delete(k);
-    for (const k of this.previews.keys()) if (!keys.has(k)) this.previews.delete(k);
+    this.results.keep(keys);
     for (const k of this.activity.keys()) if (!keys.has(k)) this.activity.delete(k);
     const data = JSON.stringify(conversations.map(({ lastActivityAt: _, ...rest }) => rest));
     if (data !== this.lastList) this.publish({ type: "conversations", conversations });
@@ -166,10 +211,13 @@ export class ClientApi implements ConversationObserver {
   private current(s: WebSocket) {
     return [...this.timelines.values()].find((t) => t.socket === s);
   }
-  attach(socket: WebSocket) {
+  attach(socket: WebSocket, device?: string) {
+    if (device) this.phones.set(socket, device);
     socket.on("error", () => socket.terminate());
     socket.on("close", () => {
       this.sockets.delete(socket);
+      this.presence.update(socket, "idle");
+      this.phones.delete(socket);
       this.previewClients.delete(socket);
       if (this.alertClients.delete(socket)) this.retainUntil = Date.now() + retention;
       const t = this.current(socket);
@@ -186,6 +234,7 @@ export class ClientApi implements ConversationObserver {
         const cmd = result.data;
         if (!this.sockets.has(socket)) {
           if (cmd.type !== "hello") throw new Error();
+          if (device && cmd.delivery) this.devices?.setDelivery(device, cmd.delivery);
           const conversations = this.list();
           const replay = cmd.alertsAfter !== undefined;
           if (replay) this.alertClients.add(socket);
@@ -195,6 +244,7 @@ export class ClientApi implements ConversationObserver {
             start < 0
               ? []
               : this.alerts.slice(start).filter((a) => {
+                  if (device && a.excluded?.has(device)) return false;
                   const target = this.targets.get(keyOf(a.event.conversation));
                   return a.event.at > Date.now() - retention && target && key(target) === a.target;
                 });
@@ -202,6 +252,7 @@ export class ClientApi implements ConversationObserver {
             type: "welcome",
             protocol: 1,
             serverVersion: APP_VERSION,
+            ...(device ? { presence: true } : {}),
             ...(replay ? { alertCursor: missed[0]?.before ?? this.cursor } : {}),
           });
           this.sockets.add(socket);
@@ -210,6 +261,10 @@ export class ClientApi implements ConversationObserver {
           return;
         }
         if (cmd.type === "hello") throw new Error();
+        if (cmd.type === "presence") {
+          if (device) this.presence.update(socket, cmd.state, device, cmd.conversation && keyOf(cmd.conversation));
+          return;
+        }
         const old = this.current(socket);
         if (cmd.type === "refresh") {
           old?.refresh("full");
@@ -219,7 +274,11 @@ export class ClientApi implements ConversationObserver {
         if (cmd.type === "unsubscribe") return;
         const target = this.resolve(cmd.conversation);
         if (!target) {
-          transmit(socket, { type: "error", code: "unknown-conversation", message: "Conversation not found." });
+          transmit(socket, {
+            type: "error",
+            code: "unknown-conversation",
+            message: "Conversation not found.",
+          });
           return;
         }
         const id = key(target);
@@ -267,6 +326,7 @@ export class ClientApi implements ConversationObserver {
   // Keep only event metadata. Old clients still receive their original unsequenced events.
   private attention(target: Target, event: Alert, preview?: string) {
     if (
+      !this.phones.size &&
       !this.devices?.watching &&
       !this.previewClients.size &&
       !this.alertClients.size &&
@@ -278,23 +338,30 @@ export class ClientApi implements ConversationObserver {
     const before = this.cursor;
     this.cursor = crypto.randomUUID();
     const tagged = { ...event, alertCursor: this.cursor };
-    this.devices?.notify(keyOf(event.conversation), this.cursor, event.kind, preview);
-    this.alerts.push({ before, target: key(target), event: tagged });
+    const conversation = keyOf(event.conversation);
+    const excluded = this.devices?.excluded((id, settings) =>
+      this.presence.suppress(id, conversation, settings, event.kind !== "turn-finished"),
+    );
+    this.devices?.notify(conversation, this.cursor, event.kind, preview, excluded);
+    this.alerts.push({ before, target: key(target), event: tagged, excluded });
     if (this.alerts.length > 128) this.alerts.shift();
     for (const socket of this.sockets) {
+      const device = this.phones.get(socket);
+      if (device && excluded?.has(device)) continue;
       const frame = this.alertClients.has(socket) ? tagged : event;
       transmit(socket, preview && this.previewClients.has(socket) ? { ...frame, preview } : frame);
     }
   }
   blocked(endpoint: string, thread: string, turnId?: string) {
     for (const target of this.match(endpoint, thread))
-      this.attention(target, {
-        type: "attention",
-        conversation: target.conversation,
-        kind: "blocked",
-        at: Date.now(),
-        turnId,
-      });
+      if (this.results.blocked(key(target), turnId))
+        this.attention(target, {
+          type: "attention",
+          conversation: target.conversation,
+          kind: "blocked",
+          at: Date.now(),
+          turnId,
+        });
   }
   worker(endpoint: string, thread: string, event: WorkerChatEvent) {
     for (const target of this.match(endpoint, thread)) {
@@ -308,32 +375,8 @@ export class ClientApi implements ConversationObserver {
           this.publish({ type: "activity", conversation, at });
         }
       }
-      const id = key(target);
-      if (event.kind === "turn-started" || event.kind === "stream-discontinuity") this.previews.delete(id);
-      if (
-        event.kind === "item-completed" &&
-        event.item.type === "agent-message" &&
-        (!event.item.phase || event.item.phase === "final_answer") &&
-        (this.previewClients.size || this.devices?.wantsPreviews)
-      ) {
-        this.previews.set(id, { turn: event.turnId, text: excerpt(event.item.text) });
-      }
-      if (event.kind === "turn-completed") {
-        const pending = this.previews.get(id);
-        const preview = pending?.turn === event.turnId ? pending.text : undefined;
-        if (preview !== undefined) this.previews.delete(id);
-        this.attention(
-          target,
-          {
-            type: "attention",
-            conversation,
-            kind: event.status === "failed" ? "turn-failed" : "turn-finished",
-            turnId: event.turnId,
-            at: Date.now(),
-          },
-          preview,
-        );
-      }
+      const canPreview = event.kind === "item-completed" || event.kind === "turn-completed";
+      this.results.worker(key(target), event, canPreview && (!!this.previewClients.size || !!this.devices?.wantsPreviews));
     }
     for (const t of this.timelines.values())
       if (t.target.endpoint === endpoint && t.target.thread === thread) {
@@ -345,7 +388,7 @@ export class ClientApi implements ConversationObserver {
       }
   }
   discontinuity(endpoint: string) {
-    for (const target of this.targets.values()) if (target.endpoint === endpoint) this.previews.delete(key(target));
+    for (const target of this.targets.values()) if (target.endpoint === endpoint) this.results.clear(key(target));
     for (const t of this.timelines.values())
       if (t.target.endpoint === endpoint) t.worker({ kind: "stream-discontinuity" });
   }

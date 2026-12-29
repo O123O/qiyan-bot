@@ -64,7 +64,7 @@ var package_default = {
     "check:client-schema": "tsx scripts/client-schema.ts"
   },
   devDependencies: {
-    "@anthropic-ai/claude-agent-sdk": "0.3.220",
+    "@anthropic-ai/claude-agent-sdk": "0.3.358",
     "@modelcontextprotocol/sdk": "1.29.0",
     "@slack/socket-mode": "2.0.7",
     "@slack/web-api": "7.18.0",

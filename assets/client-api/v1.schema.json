@@ -17,6 +17,28 @@
             "previews": {
               "type": "boolean"
             },
+            "delivery": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "automatic",
+                    "always",
+                    "phone",
+                    "off"
+                  ]
+                },
+                "urgent": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "mode",
+                "urgent"
+              ],
+              "additionalProperties": false
+            },
             "alertsAfter": {
               "anyOf": [
                 {
@@ -93,6 +115,31 @@
             "type"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "presence"
+            },
+            "state": {
+              "type": "string",
+              "enum": [
+                "active",
+                "heartbeat",
+                "idle"
+              ]
+            },
+            "conversation": {
+              "$ref": "#/$defs/__schema1"
+            }
+          },
+          "required": [
+            "type",
+            "state"
+          ],
+          "additionalProperties": false
         }
       ]
     },
@@ -111,6 +158,9 @@
             },
             "serverVersion": {
               "$ref": "#/$defs/__schema3"
+            },
+            "presence": {
+              "type": "boolean"
             },
             "alertCursor": {
               "$ref": "#/$defs/__schema0"

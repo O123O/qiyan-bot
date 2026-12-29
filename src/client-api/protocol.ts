@@ -66,11 +66,17 @@ const error = z.object({
   message: id,
 });
 export type ApiError = z.infer<typeof error>;
+export const delivery = z.object({
+  mode: z.enum(["automatic", "always", "phone", "off"]),
+  urgent: z.boolean(),
+});
+export type Delivery = z.infer<typeof delivery>;
 export const command = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("hello"),
     protocol: z.literal(protocol),
     previews: z.boolean().optional(),
+    delivery: delivery.optional(),
     alertsAfter: z.union([uuid, z.literal("")]).optional(),
   }),
   z.object({
@@ -80,12 +86,18 @@ export const command = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("unsubscribe") }),
   z.object({ type: z.literal("refresh") }),
+  z.object({
+    type: z.literal("presence"),
+    state: z.enum(["active", "heartbeat", "idle"]),
+    conversation: conversation.optional(),
+  }),
 ]);
 export const event = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("welcome"),
     protocol: z.literal(protocol),
     serverVersion: id,
+    presence: z.boolean().optional(),
     alertCursor: uuid.optional(),
   }),
   error.extend({ type: z.literal("error") }),
@@ -117,7 +129,11 @@ export const event = z.discriminatedUnion("type", [
   z.object({ type: z.literal("remove"), ...seq, id }),
 ]);
 export type Event = z.infer<typeof event>;
-export const sendBody = z.object({ clientId: uuid, mappingId: z.string().optional(), text: z.string().regex(/\S/) });
+export const sendBody = z.object({
+  clientId: uuid,
+  mappingId: z.string().optional(),
+  text: z.string().regex(/\S/),
+});
 export const goalBody = z.discriminatedUnion("action", [
   z.object({ requestId: uuid, action: z.literal("set"), objective: z.string().max(16000).regex(/\S/) }),
   z.object({ requestId: uuid, action: z.enum(["pause", "resume", "cancel"]) }),
