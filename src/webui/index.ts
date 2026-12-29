@@ -25,6 +25,9 @@ export interface WebUiPhaseDeps {
   defaultHost: string; // WEB_HOST — used when the saved state has no host override
   defaultPort: number; // WEB_PORT — used when the saved state has no port override
   token(): string;
+  deviceFile?: string;
+  pushKeyPath?: string;
+  pushProject?: string;
   staticDir: string;
   bus: WebBus;
   reads: WebReadsDeps;
@@ -134,6 +137,9 @@ export function createWebUiPhase(deps: WebUiPhaseDeps): AppPhase {
 
   const createServer = (host: string, port: number, token: string): WebServerHandle => createWebServer({
     host, port, token, staticDir: deps.staticDir,
+    ...(deps.pushProject ? { pushProject: deps.pushProject } : {}),
+    ...(deps.pushKeyPath ? { pushKeyPath: deps.pushKeyPath } : {}),
+    ...(deps.deviceFile ? { deviceFile: deps.deviceFile } : {}),
     bus: deps.bus, reads: deps.reads, files: deps.files, ...(deps.uploads ? { uploads: deps.uploads } : {}), ...(deps.remote ? { remote: deps.remote } : {}),
     ...(deps.interruptAssistant ? { interruptAssistant: deps.interruptAssistant } : {}),
     submitInput, controlGoal: deps.controlGoal, interruptSession: deps.interruptSession, openGoalAdmission: deps.openGoalAdmission,

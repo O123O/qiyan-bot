@@ -54,6 +54,7 @@ const seq = { ...sub, seq: z.int().positive() };
 const error = z.object({
   code: z.enum([
     "unauthorized",
+    "forbidden",
     "protocol",
     "unknown-conversation",
     "stale",

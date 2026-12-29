@@ -1,6 +1,6 @@
 # Testing the v1 conversation API
 
-The Android preview uses the Web UI listener, the same single-owner token, and a separate WebSocket connection. The existing browser still uses the legacy conversation protocol. Both transports share the worker notification stream and native history readers. The Web UI's current wire protocol is still available for older tabs.
+The Android preview uses the Web UI listener, a per-device sign-in and a separate WebSocket connection. The browser still uses the legacy conversation protocol. Both transports share the worker notification stream and native history readers. The Web UI's current wire protocol is still available for older tabs.
 
 ## Server setup
 
@@ -14,6 +14,16 @@ dist/qiyan-bot web-ui start --host 127.0.0.1 --port 9520
 ```
 
 A foreground bot uses the saved listener setting at startup. A systemd-managed bot can apply it live. A phone can connect over an authenticated tunnel or a private VPN. Never publish the listener or the contents of `<QIYAN_HOME>/data/web-token`.
+
+## Linking Android
+
+Open the authenticated Web UI using an HTTPS origin reachable from the phone. For USB development, run `adb reverse tcp:9520 tcp:9520` and open `http://127.0.0.1:9520` on the host. Under **Linked devices**, choose **Link a phone**. In the app scan the QR or enter the copied pairing code within 60 seconds. Check the origin on the phone. Compare the key fingerprints and choose **Approve** within two minutes only if they match.
+
+**Read only** allows viewing conversations and traces. **Chat & worker controls** also allows sending instructions, uploads, goals and interrupts. This can give agents substantial power. Both modes exclude browser administration, file browsing and direct shell endpoints. The browser keeps its existing owner token and cookie. Rotating that token leaves linked keys in place. Use **Revoke** or **Revoke all devices** to end device access.
+
+Device endpoints accept JSON POSTs with `X-QiYan-Device: 1`. The owner uses `/api/devices` with actions `list`, `start`, `approve`, `cancel`, `revoke` or `revokeAll`. The invitation contains only the origin and a single-use random code with a format marker. The phone signs the claim using a P-256 key and sends its public key to `/api/device/claim`. After approval it signs a fresh one-minute nonce from `/api/device/challenge` and exchanges it at `/api/device/access` for a 15-minute bearer token. Pairing codes, challenges and bearer tokens are memory-only. Expiry closes the socket and the app reconnects with a new challenge. Signing in renews a 90-day inactivity window. An authenticated device can update its own delivery settings at `/api/device/push` or revoke itself at `/api/device/unlink`.
+
+Keep `<QIYAN_HOME>/data/linked-devices.json` private. It contains public keys, device names, origins, permissions, timestamps and optional push identifiers and mute settings. The server writes it with mode 0600.
 
 ## Transport
 
@@ -50,9 +60,17 @@ The generated [schema](../../assets/client-api/v1.schema.json) and [examples](..
 
 A client can send an empty `alertsAfter` string in its first hello. Save the `alertCursor` returned on welcome and each attention event. On reconnect, pass the saved cursor in `alertsAfter`. The server sends conversations first and then any retained events for current session mappings. A fresh connection without this option retains the original live-only behavior.
 
-The in-memory ring holds metadata for 128 events. Replay covers gaps of up to 30 minutes while the server is running. Expired or unknown cursors start at the current position. There is no cloud relay. Blocked events report permission denials that have already happened.
+The in-memory ring holds metadata for 128 events. Replay covers gaps of up to 30 minutes while the server is running. Expired or unknown cursors start at the current position. Blocked events report permission denials that have already happened.
 
 Quick replies include `mappingId`. Interrupt actions also send the `activeTurnId` from the session summary as `turnId`. If the mapping or current turn has changed, the endpoint responds with 409. Neither field is required for older clients.
+
+### Optional Google push
+
+By default notifications use the private connection. To enable FCM for disconnected Android clients, enable the Firebase Cloud Messaging API in the sender project and give a dedicated service account the **Firebase Cloud Messaging API Admin** role in the Android app's Firebase project. [Google supports separate sender and target projects](https://firebase.google.com/docs/cloud-messaging/send/v1-api#authorize_a_service_account_from_a_different_project).
+
+Set `QIYAN_FCM_CREDENTIALS` in the bot process environment to the absolute path of its private service account JSON. Store the file outside source control, readable only by the service user. Set `QIYAN_FCM_PROJECT_ID` to the Android Firebase project ID if the projects differ. Restart the bot with those settings. The Android build needs its own client configuration and the user must enable **Google push alerts**. Never give the service account key to the app.
+
+The server sends an installation ID and random event ID to FCM with a five-minute TTL. Google can observe project, network and timing metadata. Chat content, session names, server URLs and QiYan credentials stay out of the payload. Delivery is best effort. Use a test instance and verify a generic alert after closing the app with background monitoring off. Tap it to reconnect privately.
 
 ## Browser compatibility
 

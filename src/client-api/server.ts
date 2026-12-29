@@ -1,3 +1,4 @@
+import type { DeviceAuth } from "./devices.ts";
 import type { WebSocket } from "ws";
 import { APP_VERSION } from "../version.ts";
 import type { WebServerOptions } from "../webui/web-server.ts";
@@ -43,7 +44,10 @@ export class ClientApi implements ConversationObserver {
   private cursor: string = crypto.randomUUID();
   private alerts: { before: string; target: string; event: Alert }[] = [];
   private lastList = "";
-  constructor(private deps: WebServerOptions) {}
+  constructor(
+    private deps: WebServerOptions,
+    private devices?: DeviceAuth,
+  ) {}
   dispose() {
     for (const timeline of this.timelines.values()) timeline.close();
     this.timelines.clear();
@@ -136,7 +140,13 @@ export class ClientApi implements ConversationObserver {
       this.pending.delete(id);
   }
   get watching() {
-    return Date.now() < this.retainUntil || this.sockets.size > 0 || this.timelines.size > 0 || this.pending.size > 0;
+    return (
+      this.devices?.watching === true ||
+      Date.now() < this.retainUntil ||
+      this.sockets.size > 0 ||
+      this.timelines.size > 0 ||
+      this.pending.size > 0
+    );
   }
   private current(s: WebSocket) {
     return [...this.timelines.values()].find((t) => t.socket === s);
@@ -239,13 +249,14 @@ export class ClientApi implements ConversationObserver {
   // A separate cursor covers every conversation, including those with no open panel.
   // Keep only event metadata. Old clients still receive their original unsequenced events.
   private attention(target: Target, event: Alert) {
-    if (!this.alertClients.size && Date.now() >= this.retainUntil) {
+    if (!this.devices?.watching && !this.alertClients.size && Date.now() >= this.retainUntil) {
       this.publish(event);
       return;
     }
     const before = this.cursor;
     this.cursor = crypto.randomUUID();
     const tagged = { ...event, alertCursor: this.cursor };
+    this.devices?.notify(keyOf(event.conversation), this.cursor);
     this.alerts.push({ before, target: key(target), event: tagged });
     if (this.alerts.length > 128) this.alerts.shift();
     for (const socket of this.sockets) transmit(socket, this.alertClients.has(socket) ? tagged : event);

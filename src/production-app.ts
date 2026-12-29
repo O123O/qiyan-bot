@@ -4927,6 +4927,9 @@ export async function buildProductionApp(
       // Send-file store: uploads land here on the bot host and auto-expire after 30 days. The path is
       // appended to the message so a LOCAL assistant/worker can read it (remote hosts can't — deferred).
       uploads: webUploads(),
+      deviceFile: join(dataDir, "linked-devices.json"),
+      ...(process.env.QIYAN_FCM_PROJECT_ID ? { pushProject: process.env.QIYAN_FCM_PROJECT_ID } : {}),
+      ...(process.env.QIYAN_FCM_CREDENTIALS ? { pushKeyPath: process.env.QIYAN_FCM_CREDENTIALS } : {}),
       acceptChat,
       controlGoal: (input) => webGoalControl?.control(input) ?? Promise.resolve({ ok: false, error: "goal control is unavailable" }),
       // The panel's stop button. Deliberately the same path the manager's interrupt_session

@@ -1,0 +1,298 @@
+import { createHash, createPublicKey, randomBytes, randomUUID, verify } from "node:crypto";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import type { WebSocket } from "ws";
+import type { PushSender } from "./push.ts";
+import { z } from "zod";
+
+const minute = 60_000;
+const idleLimit = 90 * 24 * 60 * minute;
+const tokenLife = 15 * minute;
+const secret = () => randomBytes(32).toString("base64url");
+const origin = z
+  .string()
+  .max(512)
+  .refine((s) => {
+    try {
+      const u = new URL(s);
+      return (
+        u.origin === s &&
+        (u.protocol === "https:" ||
+          (u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)))
+      );
+    } catch {
+      return false;
+    }
+  });
+const access = z.enum(["read", "control"]);
+const fidSchema = z.string().regex(/^[A-Za-z0-9_-]{22}$/);
+const device = z.object({
+  id: z.uuid(),
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .regex(/^[^\p{C}]+$/u),
+  origin,
+  publicKey: z.string().max(180),
+  fid: fidSchema.nullable().optional(),
+  muted: z.array(z.string()).optional(),
+  access,
+  added: z.number(),
+  lastSeen: z.number(),
+});
+type Device = z.infer<typeof device>;
+type Session = { id: string; access: Device["access"]; expires: number; sockets: Set<WebSocket> };
+const ok = (data: object = { ok: true }, status = 200) => ({ data, status });
+const denied = (status = 401) => ok({ error: "Device authorization unavailable." }, status);
+const describe = ({ publicKey, fid, muted, ...rest }: Device) => ({
+  ...rest,
+  fingerprint: createHash("sha256")
+    .update(Buffer.from(publicKey, "base64url"))
+    .digest("hex")
+    .slice(0, 12)
+    .toUpperCase(),
+});
+function valid(publicKey: string, message: string, signature: unknown) {
+  if (typeof signature !== "string" || signature.length > 128) return false;
+  try {
+    const key = createPublicKey({ key: Buffer.from(publicKey, "base64url"), format: "der", type: "spki" });
+    return (
+      key.asymmetricKeyType === "ec" &&
+      key.asymmetricKeyDetails?.namedCurve === "prime256v1" &&
+      key.export({ format: "der", type: "spki" }).toString("base64url") === publicKey &&
+      verify("sha256", Buffer.from(message), key, Buffer.from(signature, "base64url"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+// One owner per listener. Session tokens and pairing codes never go to disk.
+export class DeviceAuth {
+  private devices: Device[] | undefined;
+  private invite?: { code: string; origin: string; until: number } | undefined;
+  private pending?: { device: Device; until: number } | undefined;
+  private challenges = new Map<string, { id: string; until: number }>();
+  private sessions = new Map<string, Session>();
+  private timer: NodeJS.Timeout | undefined;
+  private delivering = 0;
+  constructor(
+    private file: string,
+    private clock = Date.now,
+    private push?: PushSender,
+  ) {}
+  get watching() {
+    return !!this.push && !!this.load().some((d) => d.fid && this.clock() - d.lastSeen < idleLimit);
+  }
+  notify(key: string, event: string) {
+    const push = this.push;
+    if (!push) return;
+    for (const d of this.load()) {
+      const fid = d.fid;
+      if (!fid || this.clock() - d.lastSeen >= idleLimit || d.muted?.includes(key) || this.delivering >= 64) continue;
+      if ([...this.sessions.values()].some((s) => s.id === d.id && [...s.sockets].some((w) => w.readyState === 1)))
+        continue;
+      this.delivering++;
+      void push
+        .send(fid, event)
+        .then((result) => {
+          if (result === "invalid" && this.devices?.some((x) => x.id === d.id && x.fid === fid))
+            this.save(this.devices.map((x) => (x.id === d.id ? { ...x, fid: null } : x)));
+        })
+        .catch(() => {
+          /* Never log service account or Google response data. */
+        })
+        .finally(() => this.delivering--);
+    }
+  }
+  private load() {
+    if (this.devices) return this.devices;
+    try {
+      this.devices = z.array(device).parse(JSON.parse(readFileSync(this.file, "utf8")));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      this.devices = [];
+    }
+    return this.devices;
+  }
+  private save(next: Device[]) {
+    const tmp = this.file + "." + randomUUID() + ".tmp";
+    try {
+      writeFileSync(tmp, JSON.stringify(next), { mode: 0o600, flag: "wx", flush: true });
+      renameSync(tmp, this.file);
+      this.devices = next;
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+  }
+  private remove(token: string, code: number) {
+    const session = this.sessions.get(token);
+    this.sessions.delete(token);
+    for (const socket of session?.sockets ?? []) socket.close(code);
+  }
+  private clean() {
+    const now = this.clock();
+    if (this.invite && now >= this.invite.until) this.invite = undefined;
+    if (this.pending && now >= this.pending.until) this.pending = undefined;
+    for (const [nonce, c] of this.challenges) if (now >= c.until) this.challenges.delete(nonce);
+    for (const [token, s] of this.sessions) if (now >= s.expires) this.remove(token, 4001);
+  }
+  private revoke(id?: string) {
+    this.save(this.load().filter((d) => id && d.id !== id));
+    if (!id) {
+      this.pending = undefined;
+      this.invite = undefined;
+    }
+    for (const [nonce, c] of this.challenges) if (!id || id === c.id) this.challenges.delete(nonce);
+    for (const [token, s] of this.sessions) if (!id || id === s.id) this.remove(token, 4003);
+  }
+  private approved(id: string) {
+    return this.load().find((d) => d.id === id && this.clock() - d.lastSeen < idleLimit);
+  }
+  private admin(input: Record<string, unknown>) {
+    const now = this.clock();
+    const devices = this.load();
+    const id = input.id;
+    switch (input.action) {
+      case "list":
+        return ok({
+          devices: devices.map((d) => ({ ...describe(d), expired: now - d.lastSeen >= idleLimit })),
+          pending: this.pending ? { ...describe(this.pending.device), until: this.pending.until } : null,
+          until: this.invite?.until ?? null,
+        });
+      case "start": {
+        const parsed = origin.safeParse(input.origin);
+        if (!parsed.success) return denied(400);
+        this.pending = undefined;
+        this.invite = { code: secret(), origin: parsed.data, until: now + minute };
+        return ok(this.invite);
+      }
+      case "cancel":
+        this.invite = undefined;
+        this.pending = undefined;
+        return ok();
+      case "approve": {
+        const permission = access.safeParse(input.access);
+        if (!this.pending || this.pending.device.id !== id || !permission.success || devices.length >= 64)
+          return denied(409);
+        this.save([...devices, { ...this.pending.device, added: now, lastSeen: now, access: permission.data }]);
+        this.pending = undefined;
+        return ok();
+      }
+      case "revoke":
+        if (typeof id !== "string" || !devices.some((d) => d.id === id)) return denied(404);
+        this.revoke(id);
+        return ok();
+      case "revokeAll":
+        this.revoke();
+        return ok();
+      default:
+        return denied(400);
+    }
+  }
+  handle(path: string, body: unknown, header?: string) {
+    this.clean();
+    const parsed = z.record(z.string(), z.unknown()).safeParse(body);
+    if (!parsed.success) return denied(400);
+    const input = parsed.data;
+    if (path === "/api/devices") return this.admin(input);
+    const now = this.clock();
+    if (path === "/api/device/push" || path === "/api/device/unlink") {
+      const session = this.authorize(header);
+      if (!session) return denied();
+      if (path === "/api/device/unlink") {
+        this.revoke(session.id);
+        return ok();
+      }
+      const parsed = z
+        .object({ fid: fidSchema.nullable(), muted: z.array(z.string().max(80)).max(128).default([]) })
+        .safeParse(input);
+      if (!parsed.success) return denied(400);
+      const { fid, muted } = parsed.data;
+      if (fid && !this.push) return denied(503);
+      this.save(
+        this.load().map((d) =>
+          d.id === session.id ? { ...d, fid, muted } : fid && d.fid === fid ? { ...d, fid: null } : d,
+        ),
+      );
+      return ok();
+    }
+    if (path === "/api/device/claim") {
+      const invite = this.invite;
+      if (!invite || input.code !== invite.code || input.origin !== invite.origin) return denied();
+      const entry = device.safeParse({
+        id: randomUUID(),
+        publicKey: input.publicKey,
+        name: input.name,
+        origin: invite.origin,
+        added: now,
+        lastSeen: now,
+        access: "read",
+      });
+      if (
+        !entry.success ||
+        !valid(entry.data.publicKey, ["qiyan-link-v1", invite.origin, invite.code].join("\n"), input.signature)
+      )
+        return denied();
+      this.invite = undefined;
+      this.pending = { device: entry.data, until: now + 2 * minute };
+      return ok({ id: entry.data.id });
+    }
+    const id = input.id;
+    if (typeof id !== "string" || id.length !== 36) return denied();
+    if (path === "/api/device/challenge" && this.pending?.device.id === id) return ok({ pending: true }, 202);
+    const record = this.approved(id);
+    if (!record) return denied();
+    if (path === "/api/device/challenge") {
+      if (this.challenges.size >= 512) return denied(429);
+      const nonce = secret();
+      this.challenges.set(nonce, { id, until: now + minute });
+      return ok({ nonce });
+    }
+    const nonce = input.nonce;
+    if (path !== "/api/device/access" || typeof nonce !== "string" || this.challenges.get(nonce)?.id !== id)
+      return denied();
+    this.challenges.delete(nonce);
+    if (!valid(record.publicKey, ["qiyan-access-v1", record.origin, id, nonce].join("\n"), input.signature))
+      return denied();
+    this.save(this.load().map((d) => (d.id === id ? { ...d, lastSeen: now } : d)));
+    const prior = [...this.sessions].filter(([, s]) => s.id === id);
+    for (const [old] of prior.slice(0, -3)) this.remove(old, 4001);
+    const token = "qd_" + secret();
+    this.sessions.set(token, { id, access: record.access, expires: now + tokenLife, sockets: new Set() });
+    return ok({ token, access: record.access, expiresIn: tokenLife / 1000, pushAvailable: !!this.push });
+  }
+  authorize(header: string | undefined) {
+    if (!header?.startsWith("Bearer qd_")) return;
+    const token = header.slice(7);
+    const session = this.sessions.get(token);
+    if (!session) return;
+    if (this.clock() >= session.expires) {
+      this.remove(token, 4001);
+      return;
+    }
+    return session;
+  }
+  bind(session: Session, socket: WebSocket) {
+    session.sockets.add(socket);
+    const expiry = setTimeout(() => socket.close(4001), Math.max(0, session.expires - this.clock()));
+    expiry.unref();
+    socket.once("close", () => {
+      clearTimeout(expiry);
+      session.sockets.delete(socket);
+    });
+  }
+  start() {
+    this.timer = setInterval(() => this.clean(), minute);
+    this.timer.unref();
+  }
+  stop() {
+    clearInterval(this.timer);
+    this.devices = undefined;
+    this.pending = undefined;
+    this.invite = undefined;
+    this.challenges.clear();
+    this.sessions.clear();
+  }
+}
