@@ -252,6 +252,13 @@ export class WebBus {
   }
 
   publishWorkerDiscontinuity(endpointId: string): void {
+    // The old stream can no longer retire its running tasks. Keep other
+    // endpoints intact, as well as schedule-only snapshots.
+    const prefix = workerKey(endpointId, "");
+    for (const [key, event] of this.workerTasks) {
+      if (key.startsWith(prefix) && event.kind === "tasks-updated" && (event.background || event.subagents))
+        this.workerTasks.delete(key);
+    }
     for (const state of [...this.subscriptionsById.values()]) {
       if (state.subscription.endpointId === endpointId) this.publishSubscription(state, { kind: "stream-discontinuity" });
     }

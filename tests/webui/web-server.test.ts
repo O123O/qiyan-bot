@@ -762,6 +762,32 @@ test("the stop route interrupts exactly the named worker", async () => {
   });
 });
 
+test("v1 interrupts carry the displayed turn into dispatch and report a stale turn there", async (t) => {
+  const turns: Array<string | undefined> = [];
+  const server = createWebServer({
+    host: "127.0.0.1", port: 0, token: TOKEN, staticDir: "", bus: new WebBus(),
+    reads: {
+      ...reads,
+      nativeSession: (...args) => ({ ...reads.nativeSession(...args)!, status: "active", activeTurnId: "worker-turn" }),
+    },
+    files: { projectDir: () => undefined, fileTarget: () => undefined, maxFileBytes: 1 },
+    submitInput: async () => ({ ok: true }), controlGoal: async () => ({ ok: true }),
+    interruptSession: async (_nickname, turnId) => { turns.push(turnId); return { ok: false, stale: true }; },
+    interruptAssistant: async (turnId) => { turns.push(turnId); return { ok: false, stale: true }; },
+    openGoalAdmission() {}, closeGoalAdmission() {}, async waitForGoalControls() {}, report() {},
+  });
+  const { url } = await server.start();
+  t.after(() => server.stop());
+  for (const [conversation, turnId] of [["worker:payments", "worker-turn"], ["qiyan", "assistant-turn"]]) {
+    const response = await fetch(new URL(`/api/v1/conversations/${conversation}/interrupt`, url), {
+      method: "POST", headers: { Authorization: "Bearer " + TOKEN }, body: JSON.stringify({ turnId }),
+    });
+    assert.equal(turns.at(-1), turnId);
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).error.code, "stale");
+  }
+});
+
 test("a failed stop reports the reason rather than a bare failure", async () => {
   const bus = new WebBus();
   const staticDir = await mkdtemp(join(tmpdir(), "qiyan-webui-"));

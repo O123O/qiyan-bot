@@ -13,6 +13,24 @@ export const keyOf = (c: Conversation) => (c.kind === "qiyan" ? "qiyan" : "worke
 export type Target = { conversation: Conversation; endpoint: string; thread: string; mapping: string };
 export type Pending = Map<string, Row>;
 const maxBytes = 2 * 1024 * 1024;
+const maxRequests = 8;
+type Refresh = "full" | "range" | "merge";
+const priority = { full: 3, range: 2, merge: 1 };
+
+// Leave room for row metadata within the 1 MiB frame limit. JSON can expand
+// a control character to six bytes. Keep the full record for HTTP history.
+function socketBody(body: string, limit = 768 * 1024, payload = body) {
+  // When appending, only the delta needs to fit on the wire. Avoid encoding
+  // the growing message once per token.
+  if (Buffer.byteLength(body) <= limit &&
+      (Buffer.byteLength(payload) <= 128 * 1024 || Buffer.byteLength(JSON.stringify(payload)) <= 768 * 1024)) return body;
+  const tail = body.slice(-192 * 1024 - 1);
+  const keep = Buffer.byteLength(JSON.stringify(tail)) <= 768 * 1024 ? 192 * 1024 : 128 * 1024;
+  const bytes = Buffer.from(tail);
+  let start = Math.max(0, bytes.length - keep);
+  while ((bytes[start]! & 0xc0) === 0x80) start++;
+  return "[Earlier output truncated]\n" + bytes.toString("utf8", start);
+}
 export function transmit(socket: WebSocket | undefined, event: Event | string) {
   if (socket?.readyState !== 1) return;
   const data = typeof event === "string" ? event : JSON.stringify(event);
@@ -37,9 +55,15 @@ export class Timeline {
   private replay: Array<{ event: Op; bytes: number }> = [];
   private bytes = 0;
   private live = new Map<string, { row: Row; seq: number; phase?: string; bytes: number }>();
+  // A turn's panel entries can appear in history before its joined delivery arrives.
+  // Keep only their ids so the delivery can replace all of them.
+  private panelFinals = new Set<string>();
   private liveBytes = 0;
   private reads = Promise.resolve();
   private traces = Promise.resolve();
+  private pagesPending = 0;
+  private tracesPending = 0;
+  private queuedRefresh: Refresh | undefined;
   private arrival = 0;
   private initialized = false;
   constructor(
@@ -85,6 +109,10 @@ export class Timeline {
   // Only operations after the most recent reset can be replayed. A client which
   // lost part of a reset needs a new snapshot, never a suffix of that reset.
   private emit(op: Payload<Op>, reset = false) {
+    if (op.type === "upsert") {
+      const body = socketBody(op.row.body);
+      if (body !== op.row.body) op = { ...op, row: { ...op.row, body } };
+    }
     const event = { ...op, subscriptionId: this.subscriptionId, seq: ++this.seq };
     const data = JSON.stringify(event);
     if (reset) this.floor = this.seq;
@@ -127,14 +155,26 @@ export class Timeline {
     this.forget(id);
     this.emit({ type: "remove", id });
   }
+  private trackPanelFinal(id: string) {
+    if (!id.startsWith("assistant-final:")) return;
+    this.panelFinals.add(id);
+    if (this.panelFinals.size > 500) this.panelFinals.delete(this.panelFinals.values().next().value!);
+  }
   private durable(row: Row) {
-    const commentary = /^assistant-commentary:[^:]+:(.+)$/.exec(row.id);
-    if (commentary && this.live.has("a:" + commentary[1])) this.remove("a:" + commentary[1]);
+    const panel = /^assistant-(?:commentary|final):[^:]+:(.+)$/.exec(row.id);
+    if (panel && this.live.has("a:" + panel[1])) this.remove("a:" + panel[1]);
+    this.trackPanelFinal(row.id);
     const turn = /^assistant:([^:]+)$/.exec(row.id)?.[1];
-    if (turn)
-      for (const item of this.live.values()) {
-        if (item.phase === "final_answer" && item.row.turnId === turn) this.remove(item.row.id);
-      }
+    if (!turn) return;
+    for (const id of this.panelFinals) {
+      if (!id.startsWith("assistant-final:" + turn + ":")) continue;
+      this.panelFinals.delete(id);
+      this.remove(id);
+    }
+    // The transcript treats every non-commentary item, including unphased answers, as final.
+    for (const item of this.live.values()) {
+      if (item.phase !== "commentary" && item.row.turnId === turn) this.remove(item.row.id);
+    }
   }
   message(row: Row) {
     this.durable(row);
@@ -180,7 +220,7 @@ export class Timeline {
     const body = delta !== undefined ? previous + delta : !done && previous.length > text.length ? previous : text;
     const row: Row = {
       id,
-      body,
+      body: socketBody(body, 256 * 1024, old ? delta : undefined),
       at,
       order: old?.row.order ?? (owner ? ownerOrder(at, id) : "z" + width(++this.arrival)),
       role: user ? (user.selfStarted ? "notice" : "you") : "agent",
@@ -188,26 +228,21 @@ export class Timeline {
       state: done ? "complete" : "streaming",
       clientId: user?.clientId ?? old?.row.clientId,
     };
-    if (Buffer.byteLength(row.body) > 256 * 1024)
-      row.body =
-        "[Earlier output truncated]\n" +
-        Buffer.from(body)
-          .subarray(-192 * 1024)
-          .toString();
     if (old && delta !== undefined && row.body === body) this.emit({ type: "append", id, text: delta });
     else this.put(row);
     this.remember(row, item?.type === "agent-message" ? (item.phase ?? old?.phase) : old?.phase);
   }
   private async page(limit: number, before?: string): Promise<Page & { open?: string[] }> {
-    if (!this.valid()) throw new Error("stale");
+    if (this.abort.signal.aborted || !this.valid()) throw new Error("stale");
     const { endpoint, thread, conversation } = this.target;
     if (conversation.kind === "qiyan") {
-      if (before !== undefined && !/^\d+$/.test(before)) throw new Error("cursor is stale");
-      const page = assistantTranscript(this.deps.reads, limit, before === undefined ? undefined : Number(before));
-      const oldest = page.messages[0]?.at;
+      const cursor = before === undefined ? undefined : /^(\d+)(?::(.+))?$/s.exec(before);
+      if (cursor === null || (cursor && !Number.isSafeInteger(Number(cursor[1])))) throw new Error("cursor is stale");
+      const page = assistantTranscript(this.deps.reads, limit, cursor ? Number(cursor[1]) : undefined, cursor?.[2]);
+      const oldest = page.messages[0];
       return {
         hasOlder: page.hasOlder,
-        olderCursor: page.hasOlder && oldest ? String(oldest - 1) : null,
+        olderCursor: page.hasOlder && oldest ? String(oldest.at) + ":" + oldest.id : null,
         rows: page.messages.map((m) => ({
           id: m.id,
           at: m.at,
@@ -247,19 +282,22 @@ export class Timeline {
     };
   }
   older(limit: number, before: string) {
+    if (this.pagesPending >= maxRequests) return Promise.reject(new Error("history queue full"));
+    this.pagesPending++;
     const read = this.reads.then(async () => {
       const { rows, hasOlder, olderCursor } = await this.page(limit, before);
+      if (this.target.conversation.kind === "qiyan") for (const row of rows) this.trackPanelFinal(row.id);
       return { rows, hasOlder, olderCursor };
     });
-    this.reads = read.then(
-      () => {},
-      () => {},
-    );
+    const release = () => { this.pagesPending--; };
+    this.reads = read.then(release, release);
     return read;
   }
   trace(turn: string) {
+    if (this.tracesPending >= maxRequests) return Promise.reject(new Error("trace queue full"));
+    this.tracesPending++;
     const read = this.traces.then(async () => {
-      if (!this.valid()) throw new Error("stale");
+      if (this.abort.signal.aborted || !this.valid()) throw new Error("stale");
       const entries =
         (await this.deps.reads.readWorkerTrace?.(
           this.target.endpoint,
@@ -270,20 +308,28 @@ export class Timeline {
       if (!this.valid()) throw new Error("stale");
       return { entries };
     });
-    this.traces = read.then(
-      () => {},
-      () => {},
-    );
+    const release = () => { this.tracesPending--; };
+    this.traces = read.then(release, release);
     return read;
   }
-  refresh(mode: "full" | "range" | "merge") {
+  refresh(request: Refresh) {
+    // Only the next read can see events that arrive during the active one.
+    // Keep a single follow-up, upgrading it if a reset is requested.
+    if (this.queuedRefresh) {
+      if (priority[request] > priority[this.queuedRefresh]) this.queuedRefresh = request;
+      return;
+    }
+    this.queuedRefresh = request;
     this.reads = this.reads
       .then(async () => {
+        const mode = this.queuedRefresh!;
+        this.queuedRefresh = undefined;
         const start = this.seq;
         const page = await this.page(20);
         if (!this.valid()) return;
         const rows = new Map<string, Row>();
         const owner = this.target.conversation.kind === "qiyan";
+        if (mode === "full" || (mode === "range" && !page.hasOlder)) this.panelFinals.clear();
         for (const row of page.rows) {
           if (owner) this.durable(row);
           else if (row.role === "you") {

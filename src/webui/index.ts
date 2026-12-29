@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { AppPhase } from "../app.ts";
 import type { CanonicalChatSource } from "../core/types.ts";
-import type { ChatAcceptanceEffects } from "../storage/conversation-store.ts";
+import type { ChatAcceptanceEffects, ConversationStore } from "../storage/conversation-store.ts";
+import { deliveredNote } from "../assistant/direct-to.ts";
+import { parseDirective } from "../directives/parser.ts";
 import type { OperationalEvent } from "../core/operational-log.ts";
 import type { WebBus } from "./web-bus.ts";
 import type { WebReadsDeps } from "./web-reads.ts";
@@ -10,7 +12,7 @@ import type { WebUploadsConfig } from "./web-uploads.ts";
 import type { RemoteDeps } from "./web-remote.ts";
 import type { WebGoalControlInput, WebGoalControlResult } from "./web-goal-control.ts";
 import { WEB_BINDING } from "./web-adapter.ts";
-import { createWebServer } from "./web-server.ts";
+import { createWebServer, type WebInterruptResult } from "./web-server.ts";
 import { readWebUiState } from "./webui-state.ts";
 import { setWebUiSignalHandler } from "./webui-signal.ts";
 import { describeAttemptFailure } from "../core/errors.ts";
@@ -37,8 +39,8 @@ export interface WebUiPhaseDeps {
   remote?: () => RemoteDeps | undefined; // provider — the ssh runtime root is only known after startup
   acceptChat(source: CanonicalChatSource, effects: ChatAcceptanceEffects, presentation?: { ownerDisplayText?: string }): Promise<void>;
   controlGoal(input: WebGoalControlInput): Promise<WebGoalControlResult>;
-  interruptAssistant?(): Promise<{ ok: boolean }>;
-  interruptSession(nickname: string): Promise<{ ok: boolean; error?: string }>;
+  interruptAssistant?(expectedTurnId?: string): Promise<WebInterruptResult>;
+  interruptSession(nickname: string, expectedTurnId?: string): Promise<WebInterruptResult>;
   openGoalAdmission(): void;
   closeGoalAdmission(): void;
   waitForGoalControls(): Promise<void>;
@@ -112,6 +114,21 @@ export function createWebUiToggle(deps: {
     return run(async () => { if (current) { await current.handle.stop(); current = undefined; } });
   };
   return { reconcile, dispose, isRunning: () => current !== undefined };
+}
+
+// Undefined means this ID is unused. A mismatched payload or destination, like a recorded
+// rejection, must not acknowledge a message that never reached that destination.
+export function previousWebInput(
+  store: Pick<ConversationStore, "previousIngress">,
+  clientId: string, text: string, target: string | undefined, echo: boolean,
+): boolean | undefined {
+  const { chat, audit } = store.previousIngress(WEB_BINDING.adapterId, `web:${clientId}`);
+  if (chat === null && audit === null) return undefined;
+  if (target) return audit === deliveredNote(target, text) && chat === (echo ? `→ @${target}  ${text}` : null);
+  if (audit === null) return chat === text;
+  // A user can also type a literal /to directive in the assistant conversation.
+  const directive = parseDirective(text, [], 0);
+  return directive.kind === "to" && chat === null && audit === deliveredNote(directive.target, directive.payload);
 }
 
 // The web UI HTTP/WS server as an AppPhase. Input to a specific worker is expressed as the `/to`

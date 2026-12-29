@@ -222,7 +222,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
       // Its background work went with it. Nothing will ever emit the task/set that retires
       // those counts, so leaving them behind reports the thread active forever — and a
       // thread that never returns to idle can never be archived, unadopted, or restarted.
-      if (this.taskActivity.delete(threadId)) this.publishActivityStatus(threadId);
+      if (this.clearTaskActivity(threadId)) this.publishActivityStatus(threadId);
       // Its retained turn text can no longer be republished — the only consumer is a background
       // report from a session that no longer exists — so it is dead weight from here.
       state.liveItems.clear();
@@ -291,6 +291,10 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
       return;
     }
     if (event.type !== "turn/completed") return;
+    // Relay terminals represent failures as interruptions, and a background
+    // report republishes its completed parent. Keep the host's explicit failure
+    // for observers without changing either terminal or exposing the SDK result.
+    const failure = event.status === "failed" ? { providerFailed: true } : {};
     // A background task's result is a real end-of-turn, but it has no turn of its own:
     // Claude is answering a `<task-notification>` row, which reconstruction deliberately
     // does not start a turn on, so its output belongs to the turn it follows. Republish
@@ -303,6 +307,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
       if (state.lastTurnId !== undefined) {
         this.emitter.emit("notification", "turn/completed", {
           threadId,
+          ...failure,
           turn: this.terminalTurnPayload(state, state.lastTurnId, "completed"),
         });
         return;
@@ -329,6 +334,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
         // and reconstruction folds this output into THAT turn.
         this.emitter.emit("notification", "turn/completed", {
           threadId,
+          ...failure,
           turn: this.terminalTurnPayload(state, state.lastTurnId ?? seeded, "completed"),
         });
       }, () => undefined);
@@ -375,6 +381,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
     else state.lastTurnId = turnId;
     this.emitter.emit("notification", "turn/completed", {
       threadId,
+      ...failure,
       turn: this.terminalTurnPayload(state, turnId, event.status === "completed" ? "completed" : "interrupted"),
     });
     // Keep only what a later terminal can still refer to: the turns still running, and the
@@ -502,7 +509,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
     delete this.modelCatalog;
     // The background work died with the sessions, and no task/set will ever arrive to retire
     // it. Keeping the counts would report every one of those threads active for good.
-    this.taskActivity.clear();
+    for (const threadId of this.taskActivity.keys()) this.clearTaskActivity(threadId);
   }
 
   async runtimeIdentity(): Promise<RuntimeIdentity | undefined> {
@@ -543,7 +550,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
         if (id && this.options.persistentRuntime) await this.options.persistentRuntime.releaseThread(id);
         if (id && state?.loaded) await this.options.host.close(id);
         this.threads.delete(id);
-        this.taskActivity.delete(id);
+        this.clearTaskActivity(id);
         // Claude has no native archive: tombstone the thread so discover hides it (Codex parity).
         if (id) this.options.archives?.add(this.id, id, this.options.now?.());
         return {} as T;
@@ -553,7 +560,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
         if (this.threads.get(id)?.loaded) await this.options.host.close(id);
         if (this.options.persistentRuntime) await this.options.persistentRuntime.releaseThread(id);
         this.threads.delete(id);
-        this.taskActivity.delete(id);
+        this.clearTaskActivity(id);
         return { status: "unsubscribed" } as T;
       }
       // The SDK can rename a session, but only ON the machine that holds its transcript, so
@@ -1171,6 +1178,16 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
     return merged;
   }
 
+  // A close or confirmed stop can retire work without a final task/set.
+  // Clear the task snapshot consumed by panels and notification delivery too.
+  private clearTaskActivity(threadId: string): boolean {
+    if (!this.taskActivity.delete(threadId)) return false;
+    this.emitter.emit("notification", "thread/tasks/updated", {
+      threadId, background: 0, subagents: 0, descriptions: [],
+    });
+    return true;
+  }
+
   // The live background/subagent set the host tracks for this session. Undefined when the
   // session is not loaded or nothing is running, so callers cannot mistake "none" for
   // "unknown" — a loaded session with no tasks reports no activity rather than a zero.
@@ -1205,7 +1222,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
     // this endpoint last published. Correct the record rather than only reporting zero: a stale
     // "active" that nothing ever retracts is a session that can never be archived or restarted.
     if (!state.loaded) {
-      if (this.taskActivity.delete(threadId)) this.publishActivityStatus(threadId);
+      if (this.clearTaskActivity(threadId)) this.publishActivityStatus(threadId);
       return { stopped: 0, remaining: 0 };
     }
     // UNKNOWN_SESSION is the host saying it does not hold this session, which is an answer:
@@ -1220,7 +1237,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
       // it marked loaded makes every later turn skip host.open and send into nothing, failing
       // UNKNOWN_SESSION over and over until the endpoint generation changes.
       state.loaded = false;
-      if (this.taskActivity.delete(threadId)) this.publishActivityStatus(threadId);
+      if (this.clearTaskActivity(threadId)) this.publishActivityStatus(threadId);
       return { stopped: 0, remaining: 0 };
     }
     const targets = status.backgroundTasks.map((task) => task.taskId);
@@ -1236,7 +1253,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
     // Nothing running: skip the drain wait entirely. turn/interrupt calls this on every
     // interrupt, and an interrupt of an ordinary turn must not pay for a poll it cannot need.
     if (targets.length === 0 && !status.unattributedTurn) {
-      if (this.taskActivity.delete(threadId)) this.publishActivityStatus(threadId);
+      if (this.clearTaskActivity(threadId)) this.publishActivityStatus(threadId);
       return { stopped: 0, remaining: 0 };
     }
     // Concurrently, and one refusal must not hide the others: every target gets its attempt,
@@ -1252,7 +1269,7 @@ export class ClaudeCodeRuntime implements ManagedAppServerEndpoint {
     // the host still holds the flag publishes an idle the host itself contradicts, and nothing
     // would correct it until that turn ends.
     if (live.size === 0 && !drained.unattributed) {
-      this.taskActivity.delete(threadId);
+      this.clearTaskActivity(threadId);
       this.publishActivityStatus(threadId);
     }
     // The interrupted turn is counted as stopped, and as remaining if it outlived the drain:

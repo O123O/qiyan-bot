@@ -258,6 +258,7 @@ export class ClientApi implements ConversationObserver {
           this.sockets.add(socket);
           transmit(socket, { type: "conversations", conversations });
           for (const alert of missed) transmit(socket, alert.event);
+          if (device) this.devices?.ready(socket);
           return;
         }
         if (cmd.type === "hello") throw new Error();
@@ -339,7 +340,7 @@ export class ClientApi implements ConversationObserver {
     this.cursor = crypto.randomUUID();
     const tagged = { ...event, alertCursor: this.cursor };
     const conversation = keyOf(event.conversation);
-    const excluded = this.devices?.excluded((id, settings) =>
+    const excluded = this.devices?.excluded(conversation, (id, settings) =>
       this.presence.suppress(id, conversation, settings, event.kind !== "turn-finished"),
     );
     this.devices?.notify(conversation, this.cursor, event.kind, preview, excluded);
@@ -408,21 +409,34 @@ export class ClientApi implements ConversationObserver {
   private owner(row: Row) {
     for (const t of this.timelines.values()) if (t.target.conversation.kind === "qiyan") t.message(row);
   }
+  private sending = new Map<string, { conversation: string; text: string; result: Promise<ReturnType<typeof ok>> }>();
   private async send(conversation: Conversation, body: unknown) {
     const parsed = sendBody.safeParse(body);
     if (!parsed.success) return invalid();
     const { clientId, text } = parsed.data;
+    // The provider may acknowledge a row before submitInput resolves. The pending
+    // queue therefore cannot tell a retry whether the first HTTP request succeeded.
+    const active = this.sending.get(clientId);
+    if (active) return active.conversation === keyOf(conversation) && active.text === text ? active.result : invalid();
+    const result = this.submit(conversation, clientId, text).finally(() => this.sending.delete(clientId));
+    this.sending.set(clientId, { conversation: keyOf(conversation), text, result });
+    return result;
+  }
+  private async submit(conversation: Conversation, clientId: string, text: string) {
     const mention = conversation.kind === "qiyan" && /^@([a-z0-9][a-z0-9_-]{0,63})\s+([\s\S]+)$/.exec(text.trim());
     const redirect = mention && this.resolve(worker(mention[1]!));
     const target = conversation.kind === "worker" ? this.resolve(conversation) : redirect || undefined;
     const nickname = target?.conversation.kind === "worker" ? target.conversation.nickname : undefined;
     const content = redirect && mention ? mention[2]! : text.trim();
+    const previous = this.deps.reads.previousWebInput?.(clientId, content, nickname, !!redirect);
+    if (previous !== undefined) return previous ? ok({ ok: true }) : fail(400, "invalid", "Message rejected.");
     const at = Date.now();
     const stamp = "to:web:" + clientId;
     if (target) {
       this.targets.set(keyOf(target.conversation), target);
       const queue = this.pendingFor(target);
-      if (queue.has(stamp)) return ok({ ok: true });
+      const queued = queue.get(stamp);
+      if (queued) return queued.body === content ? ok({ ok: true }) : invalid();
       if (queue.size >= 20) this.ack(target, queue.keys().next().value!);
       const row: Row = {
         id: "pending:" + stamp,
@@ -497,12 +511,17 @@ export class ClientApi implements ConversationObserver {
           return stale();
         if (action === "messages") return await this.send(c, body);
         if (action === "interrupt") {
+          let expectedTurnId: string | undefined;
           if (body && typeof body === "object" && "turnId" in body) {
             const session = this.list().find((s) => keyOf(s.conversation) === keyOf(c));
             if (!session?.activeTurnId || session.activeTurnId !== body.turnId) return stale();
+            expectedTurnId = session.activeTurnId;
           }
           const result =
-            c.kind === "qiyan" ? await this.deps.interruptAssistant?.() : await this.deps.interruptSession(c.nickname);
+            c.kind === "qiyan"
+              ? await this.deps.interruptAssistant?.(expectedTurnId)
+              : await this.deps.interruptSession(c.nickname, expectedTurnId);
+          if (result?.stale) return stale();
           return result?.ok ? ok({ ok: true }) : fail(409, "invalid", "Unable to stop the current turn.");
         }
         if (action === "goal" && c.kind === "worker") {

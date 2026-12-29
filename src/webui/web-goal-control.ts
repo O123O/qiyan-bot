@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { AssistantToolName, ToolHandler } from "../assistant/tools.ts";
 import { AppError } from "../core/errors.ts";
 import type { OperationRecord, OperationStore } from "../storage/operation-store.ts";
@@ -29,6 +30,8 @@ const TOOL: Record<WebGoalAction, AssistantToolName> = {
   set: "set_goal", pause: "pause_goal", resume: "resume_goal", cancel: "cancel_goal",
 };
 const REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+// Earlier clients could persist any z.uuid(). Keep the original spelling for receipt lookup.
+const storedRequestId = z.uuid();
 
 function canonical(input: WebGoalControlInput): string {
   return JSON.stringify({ nickname: input.nickname, action: input.action, ...(input.action === "set" ? { objective: input.objective } : {}) });
@@ -38,7 +41,7 @@ function errorMessage(error: unknown): string { return error instanceof Error ? 
 
 function parseIntent(id: string, sourceId: string, rawText: string): WebGoalControlInput | undefined {
   const requestId = sourceId.startsWith("awareness:") ? sourceId.slice("awareness:".length) : "";
-  if (!REQUEST_ID.test(requestId) || id !== `web-goal-awareness:${requestId}`) return undefined;
+  if (!storedRequestId.safeParse(requestId).success || id !== `web-goal-awareness:${requestId}`) return undefined;
   let value: unknown;
   try { value = JSON.parse(rawText); } catch { return undefined; }
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -130,6 +133,7 @@ export function createWebGoalControl(deps: WebGoalControlDeps): WebGoalControl {
 
   const control = (input: WebGoalControlInput): Promise<WebGoalControlResult> => {
     if (!accepting) return Promise.resolve({ ok: false, error: "goal control is shutting down" });
+    if (!REQUEST_ID.test(input.requestId)) return Promise.resolve({ ok: false, error: "invalid goal request ID" });
     const command = canonical(input);
     const current = inFlight.get(input.requestId);
     if (current) return current.command === command

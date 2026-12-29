@@ -130,16 +130,26 @@ export class ConversationStore {
     return this.db.prepare("SELECT 1 FROM source_contexts WHERE adapter_id IS NULL AND kind = ? AND source_id = ?").get(kind, sourceId) !== undefined;
   }
 
+  // A direct send can have both a private audit and an owner-visible echo. Read both
+  // in one snapshot so retries cannot confuse an echo with a new assistant input.
+  previousIngress(adapterId: string, sourceId: string): { chat: string | null; audit: string | null } {
+    return this.db.prepare(`SELECT
+      (SELECT raw_text FROM source_contexts WHERE adapter_id = ? AND source_id = ?) AS chat,
+      (SELECT raw_text FROM source_contexts WHERE adapter_id IS NULL AND kind = 'direct_to' AND source_id = ?) AS audit`)
+      .get(adapterId, sourceId, `direct_to:${sourceId}`) as { chat: string | null; audit: string | null };
+  }
+
   // The owner↔QiYan conversation for the web UI's QiYan tab, oldest → newest. QiYan's side is the
   // `deliveries` outbox — everything the owner was actually sent: assistant replies, the backend's
   // "[worker] …" relays (delivered directly, so NOT in the assistant thread), and system notices —
-  // merged with your inbound chat messages (source_class='chat'). The cursor is INCLUSIVE (`<=`) with a
-  // stable-id tie-break (the caller dedups) so same-millisecond rows are never skipped; `created_at` is
-  // millis but normalized defensively. Lease-free; the merge + pagination are one correct query.
-  listOwnerConversation(before: number | undefined, limit: number): Array<{ id: string; role: "you" | "assistant"; body: string; at: number; deliveryKind?: string }> {
+  // merged with your inbound chat messages (source_class='chat'). The legacy timestamp cursor
+  // is inclusive. V1 also supplies the oldest id to page strictly before that (at, id) pair.
+  listOwnerConversation(before: number | undefined, limit: number, beforeId?: string): Array<{ id: string; role: "you" | "assistant"; body: string; at: number; deliveryKind?: string }> {
     const clamped = Math.max(1, Math.min(50, limit));
-    const cursor = before !== undefined && Number.isFinite(before);
     const NORM = "(CASE WHEN created_at < 1000000000000 THEN created_at * 1000 ELSE created_at END)";
+    const cursor = before === undefined || !Number.isFinite(before) ? { sql: "", args: [] }
+      : beforeId === undefined ? { sql: ` AND ${NORM} <= ?`, args: [before] }
+      : { sql: ` AND (${NORM}, id) < (?, ?)`, args: [before, beforeId] };
     // Three sources, not two. Deliveries are what was SENT somewhere; owner_transcript_entries are
     // what the panel DISPLAYED, which includes turns QiYan started itself and therefore never sent
     // to any chat surface.
@@ -150,7 +160,7 @@ export class ConversationStore {
     // branch return nothing and silently restore the bug this fixes.
     const rows = this.db.prepare(`SELECT id, role, body, at, delivery_kind FROM (
         SELECT id AS id, 'assistant' AS role, body AS body, ${NORM} AS at, kind AS delivery_kind FROM deliveries
-          WHERE kind <> 'queue_notice'${cursor ? ` AND ${NORM} <= ?` : ""}
+          WHERE kind <> 'queue_notice'${cursor.sql}
         UNION ALL
         SELECT id AS id, 'assistant' AS role, body AS body, ${NORM} AS at, 'assistant_panel' AS delivery_kind
           FROM owner_transcript_entries AS entry
@@ -158,12 +168,12 @@ export class ConversationStore {
             SELECT 1 FROM deliveries AS sent
               WHERE sent.id = entry.id
                  OR (entry.kind = 'final' AND sent.id = 'assistant:' || entry.turn_id)
-          )${cursor ? ` AND ${NORM} <= ?` : ""}
+          )${cursor.sql}
         UNION ALL
         SELECT id AS id, 'you' AS role, raw_text AS body, ${NORM} AS at, NULL AS delivery_kind FROM source_contexts
-          WHERE source_class = 'chat'${cursor ? ` AND ${NORM} <= ?` : ""}
+          WHERE source_class = 'chat'${cursor.sql}
       ) ORDER BY at DESC, id DESC LIMIT ?`)
-      .all(...(cursor ? [before, before, before, clamped] : [clamped])) as Array<{ id: string; role: string; body: string; at: number; delivery_kind: string | null }>;
+      .all(...cursor.args, ...cursor.args, ...cursor.args, clamped) as Array<{ id: string; role: string; body: string; at: number; delivery_kind: string | null }>;
     return rows.reverse().map((row) => ({
       id: String(row.id), role: row.role === "you" ? "you" : "assistant", body: String(row.body), at: Number(row.at),
       ...(row.delivery_kind ? { deliveryKind: String(row.delivery_kind) } : {}),

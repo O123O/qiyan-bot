@@ -154,6 +154,7 @@ export function createWorkerStream(deps: { bus: WebBus; resolveSession(nickname:
         // browser stream unchanged, including the timing of commentary and deltas.
         if (live?.kind === "turn-completed") {
           const turn = record(params.turn);
+          if (params.providerFailed === true) live.status = "failed";
           if (turn?.folded === true) live.folded = true;
           if (turn?.itemsView === "full" && Array.isArray(turn.items)) {
             const last = turn.items.findLast(item => record(item)?.type === "agentMessage");

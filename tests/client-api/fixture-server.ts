@@ -78,8 +78,12 @@ export async function fixture(
     nativeSession: () => ({ availability: "ready", status: "idle", activeTurnId: null }) as never,
     provider: () => "cursor",
     host: () => "local",
-    listOwnerConversation: (before, limit) =>
-      owner.filter((row) => before === undefined || row.at <= before).slice(-limit),
+    listOwnerConversation: (before, limit, beforeId) =>
+      owner
+        .filter((row) => before === undefined || row.at < before ||
+          (row.at === before && (beforeId === undefined || row.id < beforeId)))
+        .sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .slice(-limit),
     readWorkerTrace: async () => [{ text: "Checked the build output." }],
     readWorkerTurns: async (_, __, ___, limit, before) => {
       const end = before ? Number(before) : history.length;

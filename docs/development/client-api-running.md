@@ -67,7 +67,7 @@ A paired client can include `"delivery":{"mode":"automatic","urgent":false}` in 
 - `always` ignores screen activity. `off` silences all conversation alerts for this pairing.
 - `urgent: true` lets failures and blocks through desktop suppression. Quiet hours and conversation mutes still apply.
 
-The server checks presence before sending either a socket alert or a Google push. An event suppressed for a pairing is also excluded from that pairing's replay. Presence is memory-only. Earlier clients can omit the new fields. Earlier servers need an update for completion filtering and presence routing.
+The server checks presence and registered mutes before sending a socket alert or a Google push. A paired socket suppresses the push only after hello and while it has received a client frame within 50 seconds. Normal Android WebSocket pings keep that window active. A sudden network loss can still delay an alert until replay. An event suppressed for a pairing is also excluded from that pairing's replay. Presence is memory-only. Earlier clients can omit the new fields. Earlier servers need an update for completion filtering and presence routing.
 
 A client can send an empty `alertsAfter` string in its first hello. Save the `alertCursor` returned on welcome and each attention event. On reconnect, pass the saved cursor in `alertsAfter`. The server sends conversations first and then any retained events for current session mappings. A fresh connection without this option retains the original live-only behavior.
 

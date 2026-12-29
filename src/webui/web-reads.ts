@@ -4,6 +4,7 @@ import type { WorkerNativeHistoryPage } from "./worker-history-reader.ts";
 import type { NativeSessionView } from "../sessions/native-session-state.ts";
 
 export interface WebReadsDeps {
+  previousWebInput?(clientId: string, text: string, target: string | undefined, echo: boolean): boolean | undefined;
   registrySnapshot(): RegistryDocument;
   dashboardSnapshot(): SessionDashboardDocument;
   assistantSession(): WebSessionSummary;
@@ -19,7 +20,7 @@ export interface WebReadsDeps {
   readWorkerTrace?(endpointId: string, threadId: string, turnId: string, signal: AbortSignal): Promise<Array<{ atMs?: number; text: string }>>;
   // The owner↔QiYan conversation (your chat + everything the owner was sent — replies, [worker]
   // relays, notices), oldest → newest.
-  listOwnerConversation(before: number | undefined, limit: number): OwnerConversationMessage[];
+  listOwnerConversation(before: number | undefined, limit: number, beforeId?: string): OwnerConversationMessage[];
   // The provider id, or "unknown" for an endpoint that is no longer configured.
   provider(endpointId: string): string;
   // Whether this worker's durable history can actually be read. A session can resume — and so
@@ -159,9 +160,9 @@ export function sessionSnapshot(deps: WebReadsDeps): { sessions: WebSessionSumma
 // The QiYan conversation (your chat + the assistant's replies), lease-free, oldest → newest, one
 // page. `before` pages older. Survives reloads/restarts. Rows are returned raw (whitespace included)
 // so `hasOlder` and the client's `before` cursor stay consistent; the client hides blank bodies.
-export function assistantTranscript(deps: WebReadsDeps, limit: number, before?: number): WebPage<WebConvoMessage> {
+export function assistantTranscript(deps: WebReadsDeps, limit: number, before?: number, beforeId?: string): WebPage<WebConvoMessage> {
   const clamped = Math.max(1, Math.min(50, limit));
-  const raw = deps.listOwnerConversation(before, clamped)
+  const raw = deps.listOwnerConversation(before, clamped, beforeId)
     .filter((message) => message.deliveryKind !== "queue_notice");
   // Delivery kind is the authority for authorship; prefix parsing alone would mislabel a QiYan reply
   // that happens to start with "[worker]". Keep presentation after unadopt, but route files only while
