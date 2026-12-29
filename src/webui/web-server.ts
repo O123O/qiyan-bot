@@ -1,3 +1,5 @@
+import { ClientApi } from "../client-api/server.ts";
+import { APP_VERSION } from "../version.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createReadStream } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
@@ -163,6 +165,7 @@ export interface WebServerOptions {
   // with background work that belongs to no turn -- that work instead. Anything the user has
   // queued behind it deliberately SURVIVES and runs next; the SDK cancels queued input only
   // when explicitly asked, and QiYan never asks.
+  interruptAssistant?(): Promise<{ ok: boolean }>;
   interruptSession(nickname: string): Promise<{ ok: boolean; error?: string }>;
   openGoalAdmission(): void;
   closeGoalAdmission(): void;
@@ -230,18 +233,21 @@ function tokenValid(expected: string, actual: string | undefined): boolean {
 }
 
 function tokenFromRequest(request: IncomingMessage, url: URL): string | undefined {
+  const auth = request.headers.authorization;
+  if (auth !== undefined) return /^Bearer +([^ ]+)$/i.exec(auth)?.[1];
   const query = url.searchParams.get("token");
   if (query) return query;
   const cookie = request.headers.cookie;
   if (!cookie) return undefined;
   for (const part of cookie.split(";")) {
     const [name, ...rest] = part.trim().split("=");
-    if (name === AUTH_COOKIE) return decodeURIComponent(rest.join("="));
+    if (name === AUTH_COOKIE) { try { return decodeURIComponent(rest.join("=")); } catch { return undefined; } }
   }
   return undefined;
 }
 
 export function createWebServer(options: WebServerOptions): WebServer {
+  const api = new ClientApi(options);
   const host = options.host; // WEB_HOST/--host directly; a non-loopback bind prints the warning below
   // Recreated on each start() (and closed+cleared on stop()) so the handle is re-startable for the
   // manual web-UI toggle — a closed ws.Server rejects later handleUpgrade calls.
@@ -268,10 +274,10 @@ export function createWebServer(options: WebServerOptions): WebServer {
     try {
       const snapshot = sessionSnapshot(options.reads);
       const serialized = JSON.stringify(snapshot);
-      if (socket) options.bus.send(socket, { type: "sessions", ...snapshot, at: Date.now() });
+      if (socket) options.bus.send(socket, { type: "sessions", serverVersion: APP_VERSION, ...snapshot, at: Date.now() });
       else if (serialized !== lastSessions) {
         lastSessions = serialized;
-        options.bus.broadcast({ type: "sessions", ...snapshot, at: Date.now() });
+        options.bus.broadcast({ type: "sessions", serverVersion: APP_VERSION, ...snapshot, at: Date.now() });
       }
     } catch (error) { options.report({ level: "warn", code: "background_task_failed", component: "web_ui", reason: describeAttemptFailure(error).token }); }
   };
@@ -360,14 +366,28 @@ export function createWebServer(options: WebServerOptions): WebServer {
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
     const token = tokenFromRequest(request, url);
+    const v1 = url.pathname.startsWith("/api/v1/");
     if (!tokenValid(options.token, token)) {
+      if (v1) { json(response, 401, { error: { code: "unauthorized", message: "Invalid access token." } }); return; }
       // A correct ?token= sets the cookie so later same-origin requests (and the WS) authenticate.
       response.writeHead(401, { "content-type": "text/plain" });
       response.end("unauthorized");
       return;
     }
-    if (url.searchParams.has("token")) {
+    if (!request.headers.authorization && url.searchParams.has("token")) {
       response.setHeader("set-cookie", `${AUTH_COOKIE}=${encodeURIComponent(options.token)}; HttpOnly; SameSite=Lax; Path=/`);
+    }
+    if (v1) {
+      let body: unknown;
+      if (request.method === "POST") {
+        const bytes = await readBytes(request, 256 * 1024);
+        if (!bytes) { json(response, 413, { error: { code: "too-large", message: "Request exceeds 256 KiB." } }); return; }
+        try { body = JSON.parse(bytes.toString() || "{}"); }
+        catch { json(response, 400, { error: { code: "invalid", message: "Invalid JSON." } }); return; }
+      }
+      const result = await api.http(request.method ?? "", url, body);
+      json(response, result.status, result.body);
+      return;
     }
     const remote = options.remote?.(); // resolved per request (available after startup)
 
@@ -667,12 +687,27 @@ export function createWebServer(options: WebServerOptions): WebServer {
       wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_INPUT_BYTES });
       historyReader = createWorkerHistoryReader({ bus: options.bus, resolveSession: streamIdentity, readTurns: options.reads.readWorkerTurns });
       lastSessions = "";
-      unsubscribeSessions = options.reads.onSessionsChanged?.(() => publishSessions());
+      options.bus.observer = api;
+      unsubscribeSessions = options.reads.onSessionsChanged?.(() => {
+        publishSessions();
+        try { api.changed(); }
+        catch { options.report({ level: "warn", code: "background_task_failed", component: "client_api", reason: "snapshot" }); }
+      });
       server = createServer((request, response) => { void handle(request, response).catch(() => { try { response.writeHead(500); response.end("error"); } catch { /* already sent */ } }); });
       server.on("upgrade", (request, socket, head) => {
         const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
-        if (url.pathname !== "/ws" || !wss || !tokenValid(options.token, tokenFromRequest(request, url))) { socket.destroy(); return; }
+        if (url.pathname !== "/ws" || !wss) { socket.destroy(); return; }
+        if (!tokenValid(options.token, tokenFromRequest(request, url))) {
+          socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+          return;
+        }
         wss.handleUpgrade(request, socket, head, (ws) => {
+          // Legacy tabs require an immediate sessions push. Decide at upgrade so that
+          // even a slow native client receives no frames before its hello.
+          if (request.headers.authorization || url.searchParams.get("protocol") === "1") {
+            api.attach(ws);
+            return;
+          }
           options.bus.add(ws);
           publishSessions(ws);
           ws.on("message", (raw) => handleWorkerCommand(ws, raw));
@@ -709,6 +744,8 @@ export function createWebServer(options: WebServerOptions): WebServer {
       return { url: `http://${host}:${boundPort}/?token=${options.token}` };
     },
     async stop() {
+      options.bus.observer = undefined;
+      api.dispose();
       options.closeGoalAdmission();
       unsubscribeSessions?.();
       unsubscribeSessions = undefined;

@@ -1,0 +1,145 @@
+[
+  {
+    "type": "welcome",
+    "protocol": 1,
+    "serverVersion": "1.0"
+  },
+  {
+    "type": "conversations",
+    "conversations": [
+      {
+        "conversation": {
+          "kind": "qiyan"
+        },
+        "title": "QiYan",
+        "provider": "codex",
+        "mappingId": "q",
+        "host": "local",
+        "projectDir": "/project",
+        "status": "idle",
+        "model": "gpt-5",
+        "effort": "high"
+      },
+      {
+        "conversation": {
+          "kind": "worker",
+          "nickname": "mobile"
+        },
+        "title": "mobile",
+        "provider": "codex",
+        "mappingId": "m1",
+        "host": "local",
+        "projectDir": "/project",
+        "status": "working",
+        "model": "gpt-5",
+        "effort": "high",
+        "goal": {
+          "objective": "Ship",
+          "status": "active"
+        }
+      }
+    ]
+  },
+  {
+    "type": "activity",
+    "conversation": {
+      "kind": "worker",
+      "nickname": "mobile"
+    },
+    "at": 1780000000000
+  },
+  {
+    "type": "subscribed",
+    "subscriptionId": "6bd16d11-19ee-4f47-90e9-2b590c01f27b",
+    "conversation": {
+      "kind": "worker",
+      "nickname": "mobile"
+    }
+  },
+  {
+    "type": "state",
+    "subscriptionId": "6bd16d11-19ee-4f47-90e9-2b590c01f27b",
+    "activity": {
+      "turnId": "turn",
+      "text": "Testing"
+    },
+    "tasks": {
+      "background": 1,
+      "subagents": 2,
+      "descriptions": [
+        "Build"
+      ]
+    },
+    "schedule": {
+      "count": 1,
+      "nextAt": 1780000000000
+    }
+  },
+  {
+    "type": "reset-begin",
+    "from": null,
+    "hasOlder": true,
+    "olderCursor": "prev",
+    "subscriptionId": "6bd16d11-19ee-4f47-90e9-2b590c01f27b",
+    "seq": 1
+  },
+  {
+    "type": "upsert",
+    "row": {
+      "id": "a:1",
+      "order": "001",
+      "role": "agent",
+      "body": "Hello",
+      "state": "streaming",
+      "turnId": "turn",
+      "at": 1780000000000
+    },
+    "subscriptionId": "6bd16d11-19ee-4f47-90e9-2b590c01f27b",
+    "seq": 2
+  },
+  {
+    "type": "reset-end",
+    "subscriptionId": "6bd16d11-19ee-4f47-90e9-2b590c01f27b",
+    "seq": 3
+  },
+  {
+    "type": "append",
+    "id": "a:1",
+    "text": " world",
+    "subscriptionId": "6bd16d11-19ee-4f47-90e9-2b590c01f27b",
+    "seq": 4
+  },
+  {
+    "type": "reorder",
+    "id": "a:1",
+    "order": "002",
+    "subscriptionId": "6bd16d11-19ee-4f47-90e9-2b590c01f27b",
+    "seq": 5
+  },
+  {
+    "type": "remove",
+    "id": "a:1",
+    "subscriptionId": "6bd16d11-19ee-4f47-90e9-2b590c01f27b",
+    "seq": 6
+  },
+  {
+    "type": "attention",
+    "conversation": {
+      "kind": "worker",
+      "nickname": "mobile"
+    },
+    "kind": "turn-finished",
+    "turnId": "turn",
+    "at": 1780000000000
+  },
+  {
+    "type": "ended",
+    "subscriptionId": "6bd16d11-19ee-4f47-90e9-2b590c01f27b",
+    "reason": "remapped"
+  },
+  {
+    "type": "error",
+    "code": "protocol",
+    "message": "Expected hello."
+  }
+]

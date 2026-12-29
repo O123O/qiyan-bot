@@ -126,6 +126,7 @@ export function createWorkerStream(deps: { bus: WebBus; resolveSession(nickname:
   return {
     handleDiscontinuity(endpointId) {
       deps.bus.publishWorkerDiscontinuity(endpointId);
+      if (deps.bus.observer) deps.bus.observe(observer => observer.discontinuity(endpointId));
     },
     handleNotification(endpointId, method, rawParams) {
       if (!METHODS.has(method)) return;
@@ -145,6 +146,11 @@ export function createWorkerStream(deps: { bus: WebBus; resolveSession(nickname:
         if (event?.kind === "status-updated") deps.bus.recordWorkerStatus(endpointId, threadId, event);
         if (event?.kind === "turn-completed") deps.bus.clearWorkerStatus(endpointId, threadId, event.turnId);
       }
+      if (deps.bus.observer) deps.bus.observe(observer => {
+        if (!observer.watching) return;
+        const live = normalize(method, params);
+        if (live) observer.worker(endpointId, threadId, live);
+      });
       if (!deps.bus.hasWorkerSubscriber(endpointId, threadId)) return;
 
       deps.bus.pruneWorkerSubscriptions(endpointId, threadId, (subscription) => {

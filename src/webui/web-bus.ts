@@ -5,7 +5,7 @@ import type { WorkerChatEvent } from "./worker-stream.ts";
 
 export type WebEvent =
   | { type: "message"; id?: string; body: string; at: number; kind?: string; worker?: string; origin?: string }
-  | { type: "sessions"; sessions: unknown[]; assistant: unknown; at: number };
+  | { type: "sessions"; serverVersion: string; sessions: unknown[]; assistant: unknown; at: number };
 
 export interface WorkerSubscriptionTarget {
   nickname: string;
@@ -59,7 +59,27 @@ const DEFAULT_MAX_REPLAY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_DETACHED_TTL_MS = 30_000;
 const workerKey = (endpointId: string, threadId: string): string => `${endpointId}\0${threadId}`;
 
+export interface ConversationObserver {
+  readonly watching: boolean;
+  worker(endpoint: string, thread: string, event: WorkerChatEvent): void;
+  discontinuity(endpoint: string): void;
+  message(event: Extract<WebEvent, { type: "message" }>): void;
+  blocked(endpoint: string, thread: string, turn?: string): void;
+}
+
 export class WebBus {
+  observer: ConversationObserver | undefined;
+  // A failed native client must never interrupt delivery to the browser or the bot.
+  observe(deliver: (observer: ConversationObserver) => void): void {
+    if (!this.observer) return;
+    try { deliver(this.observer); } catch { /* isolate a failed secondary listener */ }
+  }
+
+  workerState(endpoint: string, thread: string) {
+    const key = workerKey(endpoint, thread);
+    return { status: this.workerStatus.get(key), tasks: this.workerTasks.get(key) };
+  }
+
   private readonly sockets = new Set<WebSocket>();
   private readonly subscriptions = new Map<WebSocket, SubscriptionState>();
   private readonly subscriptionsById = new Map<string, SubscriptionState>();
@@ -191,6 +211,7 @@ export class WebBus {
   }
 
   broadcast(event: WebEvent): void {
+    if (event.type === "message") this.observe(observer => observer.message(event));
     const payload = JSON.stringify(event);
     for (const socket of this.sockets) {
       if (socket.readyState === 1) { try { socket.send(payload); } catch { /* drop on a broken socket */ } }

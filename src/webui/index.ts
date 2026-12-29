@@ -33,6 +33,7 @@ export interface WebUiPhaseDeps {
   remote?: () => RemoteDeps | undefined; // provider — the ssh runtime root is only known after startup
   acceptChat(source: CanonicalChatSource, effects: ChatAcceptanceEffects, presentation?: { ownerDisplayText?: string }): Promise<void>;
   controlGoal(input: WebGoalControlInput): Promise<WebGoalControlResult>;
+  interruptAssistant?(): Promise<{ ok: boolean }>;
   interruptSession(nickname: string): Promise<{ ok: boolean; error?: string }>;
   openGoalAdmission(): void;
   closeGoalAdmission(): void;
@@ -118,7 +119,7 @@ export function createWebUiPhase(deps: WebUiPhaseDeps): AppPhase {
     if (target !== undefined && !NICKNAME.test(target)) return { ok: false, error: "invalid worker nickname" };
     if (target !== undefined && (!clientInputId || !UUID.test(clientInputId))) return { ok: false, error: "valid clientInputId is required for worker input" };
     const rawText = target ? `/to ${target} ${text}` : text;
-    const id = `web:${target ? clientInputId! : randomUUID()}`;
+    const id = `web:${clientInputId && UUID.test(clientInputId) ? clientInputId : randomUUID()}`;
     try {
       await deps.acceptChat(
         { id, nativeSourceId: id, binding: WEB_BINDING, rawText, attachmentIds: [], receivedAt: Date.now() },
@@ -134,6 +135,7 @@ export function createWebUiPhase(deps: WebUiPhaseDeps): AppPhase {
   const createServer = (host: string, port: number, token: string): WebServerHandle => createWebServer({
     host, port, token, staticDir: deps.staticDir,
     bus: deps.bus, reads: deps.reads, files: deps.files, ...(deps.uploads ? { uploads: deps.uploads } : {}), ...(deps.remote ? { remote: deps.remote } : {}),
+    ...(deps.interruptAssistant ? { interruptAssistant: deps.interruptAssistant } : {}),
     submitInput, controlGoal: deps.controlGoal, interruptSession: deps.interruptSession, openGoalAdmission: deps.openGoalAdmission,
     closeGoalAdmission: deps.closeGoalAdmission, waitForGoalControls: deps.waitForGoalControls, report: deps.report,
   });
