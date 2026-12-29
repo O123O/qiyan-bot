@@ -255,6 +255,7 @@ export class ClientApi implements ConversationObserver {
             type: "welcome",
             protocol: 1,
             serverVersion: APP_VERSION,
+            previewBytes: true,
             ...(device ? { presence: true } : {}),
             ...(replay ? { alertCursor: missed[0]?.before ?? this.cursor } : {}),
           });
@@ -487,7 +488,7 @@ export class ClientApi implements ConversationObserver {
     }
     return ok({ ok: true });
   }
-  async http(method: string, url: URL, body: unknown) {
+  async http(method: string, url: URL, body: unknown, access: "owner" | "control" | "read" = "control") {
     try {
       const path = url.pathname;
       if (method === "GET" && path === "/api/v1/conversations") return ok({ conversations: this.list() });
@@ -497,6 +498,41 @@ export class ClientApi implements ConversationObserver {
       const current = this.resolve(c);
       if (!current) return unknown();
       const action = route[3]!;
+      if (action === "preview" && (method === "GET" || method === "POST")) {
+        if (access === "read") return fail(403, "forbidden", "Control access required.");
+        const q = url.searchParams;
+        if (method === "GET" && (q.getAll("path").length !== 1 || q.getAll("mappingId").length !== 1))
+          return invalid();
+        const parsed = previewBody.safeParse(method === "GET"
+          ? { path: q.get("path"), mappingId: q.get("mappingId") } : body);
+        if (!parsed.success) return invalid();
+        if (parsed.data.mappingId !== current.mapping) return stale();
+        const nickname = c.kind === "worker" ? c.nickname : undefined;
+        // Only the authenticated owner can stream unrestricted files. No request
+        // parameter or representation choice grants this permission.
+        if (access === "owner" && method === "GET")
+          return { status: 200, ownerFile: { nickname, path: parsed.data.path } };
+        if (this.previewReads >= 4) return fail(503, "unavailable", "Try again shortly.");
+        this.previewReads++;
+        try {
+          const preview = await filePreview(this.deps, nickname, parsed.data.path);
+          const after = this.resolve(c);
+          if (!after || key(after) !== key(current)) return stale();
+          if (preview === "too-large") return fail(413, "too-large", "File exceeds the preview limit.");
+          if (preview === "binary") return fail(415, "invalid", "Unsupported binary file.");
+          if (preview) {
+            if (method === "GET") return { status: 200, preview };
+            // Compatibility for installed clients using the original JSON transport.
+            const { kind, bytes, truncated } = preview;
+            return ok({ kind, content: bytes.toString(kind === "text" ? "utf8" : "base64"), truncated });
+          }
+        } catch {
+          // File and SSH errors can contain private paths and connection information.
+        } finally {
+          this.previewReads--;
+        }
+        return fail(404, "unavailable", "File unavailable. Choose a file in this project or a recent upload.");
+      }
       if (method === "GET") {
         const t = this.timelines.get(url.searchParams.get("subscriptionId") ?? "");
         if (!t || !t.socket || keyOf(t.target.conversation) !== keyOf(c) || !t.valid()) return stale();
@@ -512,25 +548,6 @@ export class ClientApi implements ConversationObserver {
       if (method === "POST") {
         if (body && typeof body === "object" && "mappingId" in body && body.mappingId !== current.mapping)
           return stale();
-        if (action === "preview") {
-          const parsed = previewBody.safeParse(body);
-          if (!parsed.success) return invalid();
-          if (this.previewReads >= 4) return fail(503, "unavailable", "Try again shortly.");
-          this.previewReads++;
-          try {
-            const preview = await filePreview(this.deps, c.kind === "worker" ? c.nickname : undefined, parsed.data.path);
-            const after = this.resolve(c);
-            if (!after || key(after) !== key(current)) return stale();
-            if (preview === "too-large") return fail(413, "too-large", "File exceeds the preview limit.");
-            if (preview === "binary") return fail(415, "invalid", "Unsupported binary file.");
-            if (preview) return ok(preview);
-          } catch {
-            // File and SSH errors can contain private paths and connection information.
-          } finally {
-            this.previewReads--;
-          }
-          return fail(404, "unavailable", "File unavailable. Choose a file in this project or a recent upload.");
-        }
         if (action === "messages") return await this.send(c, body);
         if (action === "interrupt") {
           let expectedTurnId: string | undefined;

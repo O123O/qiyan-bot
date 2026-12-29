@@ -109,7 +109,7 @@ export async function fixture(
     deviceFile: join(project, "private-data", "linked-devices.json"),
     pushAndroidPath: join(project, "android-settings.json"),
     ...(push ? { push } : {}),
-    uploads: { dir, maxBytes: 1024 * 1024, ttlMs: 60000 },
+    uploads: { dir: join(dir, ".qiyan-bot", "data", "web-uploads"), maxBytes: 1024 * 1024, ttlMs: 60000 },
     token,
     port,
     bus,

@@ -340,6 +340,7 @@ export async function remotePreview(
     `[ "$root" != / ] && [ "$t" = "$root/"${q(rel)} ] && [ -f "$t" ] || exit 4`,
     'exec 3<"$t" || exit 4',
     '[ "$(realpath -e -- /proc/$$/fd/3)" = "$t" ] && [ -f /proc/$$/fd/3 ] || exit 4',
+    '[ "$(stat -Lc %h -- /proc/$$/fd/3)" = 1 ] || exit 4',
     "set -o pipefail",
     `head -c ${limit} <&3 | base64 -w 0`,
   ].join("\n");

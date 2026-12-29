@@ -206,6 +206,9 @@
             "presence": {
               "type": "boolean"
             },
+            "previewBytes": {
+              "type": "boolean"
+            },
             "alertCursor": {
               "$ref": "#/$defs/__schema1"
             }

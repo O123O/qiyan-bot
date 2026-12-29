@@ -718,3 +718,68 @@ test("control previews are confined to the current worker project and phone uplo
   assert.notEqual((await read(join(api.worker.project_dir, "..", "linked-devices.json"))).status, 200);
   assert.equal((await fetch(api.base + "/api/raw?path=Notes.md", { headers: { Authorization: "Bearer " + token } })).status, 401);
 });
+
+test("one GET preview serves browser and device bytes according to authenticated access", async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const { admin, claim, login, post } = deviceApi(api);
+  const pair = async (access: string) => {
+    const { code } = (await admin({ action: "start", origin: api.base })).data;
+    const { id } = (await claim(code)).data;
+    await admin({ action: "approve", id, access });
+    return login(id);
+  };
+  const token = await pair("control");
+  const readOnly = await pair("read");
+  const route = "/api/v1/conversations/worker:mobile/preview";
+  const url = (path: string, mappingId = api.worker.mapping_id) =>
+    api.base + route + "?" + new URLSearchParams({ path, mappingId });
+  const get = (path: string, auth = token, extra = "") =>
+    fetch(url(path) + extra, { headers: { authorization: "Bearer " + auth } });
+  assert.equal((await fetch(url("Notes.md"))).status, 401);
+  assert.equal((await get("Notes.md", readOnly, "&download=1")).status, 403);
+  assert.equal((await get("Notes.md", token, "&mappingId=other")).status, 400);
+  for (const auth of [token, api.token]) {
+    const headers = { authorization: "Bearer " + auth };
+    assert.equal((await fetch(url("Notes.md", "stale"), { headers })).status, 409);
+    const text = await get("Notes.md", auth);
+    assert.equal(text.status, 200);
+    assert.equal(text.headers.get("cache-control"), "no-store");
+    assert.equal(text.headers.get("x-qiyan-kind"), "text");
+    assert.equal(await text.text(), "# Release notes\nA project preview.");
+    for (const [path, kind, mime] of [["logo.png", "image", "image/png"], ["report.pdf", "pdf", "application/pdf"]] as const) {
+      const r = await get(path, auth);
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get("x-qiyan-kind"), kind);
+      assert.equal(r.headers.get("content-type"), mime);
+      assert.equal(r.headers.get("x-content-type-options"), "nosniff");
+      const prior = await post(route.slice(5), { path, mappingId: api.worker.mapping_id }, token);
+      assert.deepEqual(Buffer.from(await r.arrayBuffer()), Buffer.from(prior.data.content, "base64"));
+    }
+  }
+  const { link, writeFile } = await import("node:fs/promises");
+  const root = api.worker.project_dir;
+  await writeFile(join(root, "private-data/state.txt"), "private");
+  await link(join(root, "private-data/state.txt"), join(root, "alias.txt"));
+  for (const path of ["alias.txt", "private-data/state.txt", "../outside", ".env"]) {
+    assert.equal((await get(path, token, "&download=1&scope=owner&token=" + api.token)).status, 404);
+  }
+  const download = await get("private-data/state.txt", api.token, "&download=1");
+  assert.match(download.headers.get("content-disposition")!, /attachment/);
+  assert.equal(await download.text(), "private");
+  await writeFile(join(root, "long.md"), "x".repeat(150000));
+  const short = await get("long.md");
+  assert.equal(short.headers.get("x-qiyan-truncated"), "1");
+  assert.equal((await short.text()).length, 128 * 1024);
+  assert.equal((await (await get("long.md", api.token)).text()).length, 150000);
+  await writeFile(join(root, "deck.html"), "<b>test</b>");
+  assert.match((await get("deck.html")).headers.get("content-type")!, /^text\/plain/);
+  const hop = await fetch(url("deck.html") + "&token=" + api.token, { redirect: "manual" });
+  assert.equal(hop.status, 302);
+  assert.ok(!hop.headers.get("location")!.includes("token="));
+  const page = await fetch(api.base + hop.headers.get("location"), { headers: { cookie: "qiyan_web_token=" + api.token } });
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get("content-security-policy")!, /sandbox/);
+  assert.doesNotMatch(page.headers.get("content-security-policy")!, /allow-same-origin/);
+  assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+});
