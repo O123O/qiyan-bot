@@ -902,8 +902,10 @@ var TURN_ENDED = /* @__PURE__ */ Symbol("turn ended");
 var STEER_GRACE_MS = 5e3;
 var RESUME_DELAYS_MS = [2e3, 5e3, 15e3, 3e4, 6e4];
 var MAX_RESUMES = 20;
-var DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|repeated resume attempts|connection was interrupted/iu;
+var DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|repeated resume attempts|connection was interrupted|\[aborted\]|connection failed repeatedly/iu;
 var STEER_HANDOFF_MS = 5 * 6e4;
+var LOST_WAIT_MS = 10 * 6e4;
+var LOST_WAIT_NOTE = "[QiYan] The connection to Cursor kept dropping while you waited without output (for example in AwaitShell), and each reconnect started that wait over, so the wait was lost. Check the state of whatever you were waiting on and continue. Keep each wait under 10 minutes and check again as often as needed: a longer wait does not survive a dropped connection.";
 var STEER_HANDOFF_POLL_MS = 15e3;
 var CURSOR_SETTING_SOURCES = ["all"];
 var CursorSession = class {
@@ -944,6 +946,9 @@ var CursorSession = class {
   abandonRun;
   // Owner messages steered into a run that has not answered them yet; see `STEER_HANDOFF_MS`.
   waitingSteers = /* @__PURE__ */ new Set();
+  // How long the run `drain` last read had been silent when it ended, with no tool call or
+  // subagent of it open; zero when one was. See `LOST_WAIT_MS`.
+  lastRunQuietMs = 0;
   // Settles when the CURRENT run's stream ends -- which, for a turn that is then resumed, is
   // well before the turn does. What a steer's "the turn ended" grace counts from.
   runEnded;
@@ -1222,6 +1227,21 @@ var CursorSession = class {
           thrown = error instanceof Error ? error.message : String(error);
           if (DROPPED_CONNECTION.test(thrown)) dropped = thrown;
         }
+        if (dropped !== void 0 && this.lastRunQuietMs >= (this.options.lostWaitMs ?? LOST_WAIT_MS) && total < MAX_RESUMES && !this.closed && !this.stopRequested) {
+          total += 1;
+          const waiting = [...this.waitingSteers].filter((steer) => steer.run === run && steer.handoff === void 0);
+          let settle;
+          const decided = new Promise((done) => {
+            settle = done;
+          });
+          for (const steer of waiting) steer.handoff = decided;
+          handoff = {
+            texts: [LOST_WAIT_NOTE, ...waiting.map((steer) => steer.text)],
+            silentMs: this.lastRunQuietMs,
+            reason: "lost-wait",
+            settle
+          };
+        }
         endRun();
         if (streamed && run !== first) inARow = 0;
         let next;
@@ -1249,7 +1269,9 @@ var CursorSession = class {
             failure = void 0;
           } else if (handoff !== void 0) {
             status = "failed";
-            failure = { reason: "Cursor did not confirm a run with the owner's message after QiYan stopped a silent wait" };
+            failure = {
+              reason: handoff.reason === "steer" ? "Cursor did not confirm a run with the owner's message after QiYan stopped a silent wait" : `Cursor did not start a run to continue the turn after its connection kept dropping during a silent wait (${dropped})`
+            };
           } else if (thrown !== void 0) {
             this.emit({ type: "session/error", sessionId: this.options.sessionId, at: this.now, message: thrown });
           }
@@ -1306,7 +1328,7 @@ var CursorSession = class {
         type: "session/notice",
         sessionId: this.options.sessionId,
         at: this.now,
-        message: `turn ${uuid}: Cursor sent nothing for ${minutes} min while your message waited (a wait it does not report, such as AwaitShell); stopping that wait and sending your message`
+        message: handoff.reason === "steer" ? `turn ${uuid}: Cursor sent nothing for ${minutes} min while your message waited (a wait it does not report, such as AwaitShell); stopping that wait and sending your message` : `turn ${uuid}: the connection to Cursor kept dropping during a silent wait of ${minutes} min (such as AwaitShell), and resuming would only start that wait over; continuing the turn with a note that the wait was lost`
       });
       await within(Promise.race([stoppedRun.cancel().catch(() => void 0), stopped]), startWait);
       if (!agent) return void 0;
@@ -1343,7 +1365,7 @@ var CursorSession = class {
         type: "session/notice",
         sessionId: this.options.sessionId,
         at: this.now,
-        message: `turn ${uuid}: Cursor did not start a run with your message after its silent wait was stopped`
+        message: handoff.reason === "steer" ? `turn ${uuid}: Cursor did not start a run with your message after its silent wait was stopped` : `turn ${uuid}: Cursor did not start a run to continue the turn after its silent wait was lost`
       });
       return void 0;
     } finally {
@@ -1453,7 +1475,7 @@ var CursorSession = class {
           settle = done;
         });
         for (const steer of waiting) steer.handoff = decided;
-        resolve({ handoff: { texts: waiting.map((steer) => steer.text), silentMs: this.now - lastEventAt, settle } });
+        resolve({ handoff: { texts: waiting.map((steer) => steer.text), silentMs: this.now - lastEventAt, reason: "steer", settle } });
       };
       arm(check, poll);
     });
@@ -1488,6 +1510,7 @@ var CursorSession = class {
     } finally {
       clearTimeout(timer);
       this.abandonRun = void 0;
+      this.lastRunQuietMs = openCalls.size === 0 && this.tasks.size === 0 ? this.now - lastEventAt : 0;
       if (!streamDone) void Promise.resolve(events.return?.()).catch(() => void 0);
     }
   }
@@ -1654,6 +1677,7 @@ var LocalCursorHost = class _LocalCursorHost {
       ...this.options.steerGraceMs === void 0 ? {} : { steerGraceMs: this.options.steerGraceMs },
       ...this.options.resumeDelaysMs === void 0 ? {} : { resumeDelaysMs: this.options.resumeDelaysMs },
       ...this.options.steerHandoffMs === void 0 ? {} : { steerHandoffMs: this.options.steerHandoffMs },
+      ...this.options.lostWaitMs === void 0 ? {} : { lostWaitMs: this.options.lostWaitMs },
       recordPrompt: (record) => {
         const path = this.promptLogPath(record.agentId, request.cwd);
         if (path === void 0) return;

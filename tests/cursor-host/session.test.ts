@@ -447,7 +447,7 @@ class ResumableAgent extends FakeAgent {
   }
 }
 
-function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitMs?: number, steerHandoffMs?: number): {
+function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitMs?: number, steerHandoffMs?: number, lostWaitMs?: number): {
   host: LocalCursorHost; agent: () => ResumableAgent; events: CursorSessionEvent[]; said: string[];
 } {
   const agents: ResumableAgent[] = [];
@@ -463,6 +463,7 @@ function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitM
     apiKey: "key-1", report: (line) => said.push(line), resumeDelaysMs,
     ...(startWaitMs === undefined ? {} : { startWaitMs }),
     ...(steerHandoffMs === undefined ? {} : { steerHandoffMs }),
+    ...(lostWaitMs === undefined ? {} : { lostWaitMs }),
   });
   created.subscribe((event) => events.push(event));
   return { host: created, agent: () => agents[0]!, events, said };
@@ -1783,3 +1784,90 @@ test("a stop returns even when the run does not answer its cancel, and the turn 
   assert.deepEqual(completions(events), [["turn-1", "interrupted", "run-1", undefined]]);
 });
 
+
+// What the SDK ends a run with once its own reconnects run out (`transport_cap`): measured on
+// omniml-a5, a run in a 110-minute AwaitShell whose stream was closed 11 times in 7 hours.
+const ABORTED = "[aborted] aborted";
+
+test("a run that drops after its SDK reconnects run out is resumed like any other dropped run", async () => {
+  const { host: cursor, agent, events } = resumableHost([0], undefined, 0, 10_000);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+
+  agent().runs[0]!.settle({ status: "error", error: { message: ABORTED } });
+  await tick();
+
+  assert.equal(agent().resumes.length, 1, "not silent long enough to be a lost wait: resumed");
+  assert.deepEqual(agent().sent, ["hello"]);
+  agent().resumes[0]!.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
+});
+
+test("a run that drops after a long silent wait is continued with a note, not resumed into the same wait", async () => {
+  const { host: cursor, agent, events, said } = resumableHost([0], undefined, 0, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  first.push({ type: "tool_call", call_id: "c1", name: "shell", status: "completed" } as CursorStreamEvent);
+  await tick(60);
+
+  first.settle({ status: "error", error: { message: ABORTED } });
+  await until(() => agent().sent.length === 2);
+
+  assert.equal(agent().resumes.length, 0, "a resume would start the lost wait over");
+  assert.match(agent().sent[1]!, /^\[QiYan\] The connection to Cursor kept dropping while you waited/u);
+  assert.match(agent().sent[1]!, /under 10 minutes/u);
+  assert.match(said.join("\n"), /turn turn-1: the connection to Cursor kept dropping during a silent wait/u);
+  assert.deepEqual(completions(events), [], "the turn goes on");
+
+  agent().runs[1]!.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-1", undefined]]);
+});
+
+test("a run that drops while a tool call of it is open is resumed: that wait is a visible one", async () => {
+  const { host: cursor, agent } = resumableHost([0], undefined, 0, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  first.push({ type: "tool_call", call_id: "c1", name: "shell", status: "running" } as CursorStreamEvent);
+  await tick(60);
+
+  first.settle({ status: "error", error: { message: ABORTED } });
+  await until(() => agent().resumes.length === 1);
+  assert.deepEqual(agent().sent, ["hello"]);
+  agent().resumes[0]!.settle();
+});
+
+test("a failure that is not a dropped connection after a long silence fails the turn as before", async () => {
+  const { host: cursor, agent, events } = resumableHost([0], undefined, 0, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  await tick(60);
+
+  agent().runs[0]!.settle({ status: "error", error: { message: "You have reached your usage limit" } });
+  await tick();
+  assert.deepEqual(agent().sent, ["hello"]);
+  assert.deepEqual(completions(events), [["turn-1", "failed", "run-1", { reason: "You have reached your usage limit" }]]);
+});
+
+test("a message waiting on a run lost in a silent wait goes with the note, and is delivered", async () => {
+  const { host: cursor, agent, events } = resumableHost([0], undefined, 10_000, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  holdSteers(first);
+  await tick(60);
+
+  const steer = cursor.steer("s1", "are you stuck?");
+  await until(() => first.steers.length === 1);
+  first.settle({ status: "error", error: { message: ABORTED } });
+
+  assert.deepEqual(await steer, { outcome: "delivered" });
+  assert.equal(agent().sent.length, 2);
+  assert.match(agent().sent[1]!, /^\[QiYan\] [^]*\n\nare you stuck\?$/u, "the note, then the owner's message, as one run");
+  agent().runs[1]!.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-1", undefined]]);
+});
