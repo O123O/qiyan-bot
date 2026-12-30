@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { WebSocket } from "ws";
 import { fixture } from "./fixture-server.ts";
 import { DeviceAuth } from "../../src/client-api/devices.ts";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pushPayload } from "../../src/client-api/push.ts";
@@ -341,27 +341,64 @@ test("opt-in alerts encrypt a bounded final reply for that phone and keep plaint
   item("hidden", "commentary");
   finish("one");
   api.bus.observer?.blocked("local", "thread", "one");
-  const read = (i: number, event = sent[i]!.event) => {
+  const read = (i: number, event = sent[i]!.event, key = previewKey) => {
     const bytes = Buffer.from(sent[i]!.box!, "base64url");
-    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(previewKey, "base64url"), bytes.subarray(0, 12));
+    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(key, "base64url"), bytes.subarray(0, 12));
     decipher.setAAD(Buffer.from("qiyan-alert-v1\n" + id + "\n" + event));
     decipher.setAuthTag(bytes.subarray(-16));
     return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(12, -16)), decipher.final()]).toString());
   };
-  assert.deepEqual(read(0), { key: "worker:mobile", kind: "turn-failed" });
+  assert.deepEqual(read(0), { key: "worker:mobile", mappingId: "mapping", kind: "turn-failed" });
   assert.deepEqual(read(1), {
     key: "worker:mobile",
+    mappingId: "mapping",
     kind: "turn-finished",
     preview: "Private result " + "🌈".repeat(144) + "…",
   });
   assert.equal(sent.length, 3);
-  assert.deepEqual(read(2), { key: "worker:mobile", kind: "blocked" });
+  assert.deepEqual(read(2), { key: "worker:mobile", mappingId: "mapping", kind: "blocked" });
   assert.throws(() => read(1, sent[0]!.event));
   for (const data of sent) {
     assert.deepEqual(Object.keys(data).sort(), ["box", "event"]);
     assert.ok(JSON.stringify(data).length < 3500);
     assert.doesNotMatch(JSON.stringify(data), /worker:mobile|Private result|turn-failed/);
   }
+  const routeOnly = async () => (await post("device/push", { fid, routing: true, previews: false }, token)).data;
+  const { routingKey } = await routeOnly();
+  assert.equal(typeof routingKey, "string");
+  assert.notEqual(routingKey, previewKey);
+  const registry = join(api.worker.project_dir, "private-data", "linked-devices.json");
+  utimesSync(registry, 1, 1);
+  assert.deepEqual(await routeOnly(), { ok: true, routingKey });
+  assert.equal(statSync(registry).mtimeMs, 1000, "unchanged registration should not rewrite the registry");
+  assert.ok(!JSON.stringify((await admin({ action: "list" })).data).includes(routingKey));
+  // Ensure the same event has an actual excerpt for somebody else.
+  const socket = new WebSocket(api.base.replace("http", "ws") + "/ws", {
+    headers: { Authorization: "Bearer " + api.token },
+  });
+  t.after(() => socket.terminate());
+  await once(socket, "open");
+  socket.send(JSON.stringify({ type: "hello", protocol: 1, previews: true }));
+  const live: string[] = [];
+  socket.on("message", (raw) => {
+    const frame = JSON.parse(String(raw));
+    if (frame.type === "attention") live.push(frame.preview);
+  });
+  await once(socket, "message");
+  emit("item/completed", {
+    turnId: "private",
+    item: { id: "private", type: "agentMessage", text: "Private result", phase: "final_answer" },
+  });
+  finish("private");
+  t.mock.timers.tick(5000);
+  socket.ping();
+  await once(socket, "pong");
+  assert.deepEqual(live, ["Private result"]);
+  assert.deepEqual(read(3, sent[3]!.event, routingKey), {
+    key: "worker:mobile", mappingId: "mapping", kind: "turn-finished",
+  });
+  assert.throws(() => read(3));
+  assert.doesNotMatch(JSON.stringify(sent[3]), /mobile|mapping|Private result|turn-finished/);
   await register(false);
   emit("item/completed", {
     turnId: "new",
@@ -772,6 +809,17 @@ test("one GET preview serves browser and device bytes according to authenticated
   assert.equal(short.headers.get("x-qiyan-truncated"), "1");
   assert.equal((await short.text()).length, 128 * 1024);
   assert.equal((await (await get("long.md", api.token)).text()).length, 150000);
+  const report = "<h1>Report</h1>" + "x".repeat(140000);
+  await writeFile(join(root, "report.HTM"), report);
+  assert.equal((await get("report.HTM")).headers.get("x-qiyan-truncated"), "1");
+  const attachment = await get("report.HTM", token, "&download=1");
+  assert.equal(attachment.headers.get("x-qiyan-kind"), "file");
+  assert.equal(attachment.headers.get("content-type"), "application/octet-stream");
+  assert.equal(attachment.headers.get("x-qiyan-truncated"), "0");
+  assert.equal(await attachment.text(), report);
+  assert.equal((await get("report.HTM", readOnly, "&download=1")).status, 403);
+  await writeFile(join(root, "big.html"), Buffer.alloc(4 * 1024 * 1024 + 1, 65));
+  assert.equal((await get("big.html", token, "&download=1")).status, 413);
   await writeFile(join(root, "deck.html"), "<b>test</b>");
   assert.match((await get("deck.html")).headers.get("content-type")!, /^text\/plain/);
   const hop = await fetch(url("deck.html") + "&token=" + api.token, { redirect: "manual" });

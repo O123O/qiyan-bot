@@ -71,6 +71,17 @@ test("a bearer socket never receives legacy broadcasts, including before hello",
   assert.equal((await result.json()).error.code, "too-large");
 });
 
+test("subscribe rejects a worker reassigned since the alert", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const client = await connect(t, api);
+  await client.hello();
+  client.send({ type: "subscribe", conversation, mappingId: "obsolete" });
+  assert.equal((await client.next()).type, "error");
+  client.send({ type: "subscribe", conversation, mappingId: api.worker.mapping_id });
+  await client.until("subscribed");
+});
+
 test("resume replays only missed ops, reset boundary cannot be replayed", { timeout: 5000 }, async (t) => {
   const api = await fixture();
   t.after(api.stop);
@@ -459,6 +470,7 @@ test(
     t.mock.timers.tick(5000);
     const second = await resume(first.cursor);
     const missed = await second.c.until("attention");
+    assert.equal(missed.mappingId, api.worker.mapping_id);
     assert.equal(missed.turnId, "off");
     assert.ok(missed.alertCursor);
     const third = await resume(missed.alertCursor);

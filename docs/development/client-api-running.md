@@ -52,7 +52,7 @@ Successful reads return HTTP 200 with the file bytes, `Cache-Control: no-store`,
 
 - The owner can stream any readable regular file on the selected host. Browser image, document and download requests use this same route. HTML and SVG retain their sandbox and credential-stripping redirect. The Web UI clips text in its panel at 5 MB.
 - Control devices can preview worker project paths and server-named uploads. The assistant accepts uploads only. The server rejects traversal, hidden project paths, symlinks, hard links and common credential filenames. Local reads exclude configured Firebase files and the private data directory except uploads. Keep other secrets outside accessible projects. A control device can request files even without a link in chat.
-- Device text is inert UTF-8, including HTML and SVG source, clipped at a character boundary within 128 KiB. Images, PDFs and supported archives or office documents are capped at 4 MiB. A lower server limit takes precedence. Oversized binaries return 413 and unsupported binary data returns 415. Remote device reads require the existing SSH connection, Linux `/proc`, `realpath` and GNU `stat` and `base64`.
+- Device text is inert UTF-8, including HTML and SVG source, clipped at a character boundary within 128 KiB. For complete UTF-8 HTML documents, control devices can use `download=1` to receive an inert `application/octet-stream` attachment up to 4 MiB. Images, PDFs and supported archives or office documents are capped at 4 MiB. A lower server limit takes precedence. Oversized binaries return 413 and unsupported binary data returns 415. Remote device reads require the existing SSH connection, Linux `/proc`, `realpath` and GNU `stat` and `base64`.
 - Read-only devices cannot preview or download files.
 
 The server advertises `previewBytes: true` in the v1 welcome frame. For compatibility, older Android builds can still POST a JSON body with `mappingId` and `path` to the same route and receive the scoped JSON response with `kind`, `content` and `truncated`. Older browser tabs can still use the owner-only `/api/raw` alias. New clients should use GET when advertised and never retry a denied request with broader permissions.
@@ -83,6 +83,8 @@ A paired client can include `"delivery":{"mode":"automatic","urgent":false}` in 
 
 The server checks presence and registered mutes before sending a socket alert or a Google push. A paired socket suppresses the push only after hello and while it has received a client frame within 50 seconds. Normal Android WebSocket pings keep that window active. A sudden network loss can still delay an alert until replay. An event suppressed for a pairing is also excluded from that pairing's replay. Presence is memory-only. Earlier clients can omit the new fields. Earlier servers need an update for completion filtering and presence routing.
 
+Include the conversation’s `mappingId` in `subscribe` to reject a reused nickname. New servers also include it in cursor-based `attention` events so notification taps can check the original destination.
+
 A client can send an empty `alertsAfter` string in its first hello. Save the `alertCursor` returned on welcome and each attention event. On reconnect, pass the saved cursor in `alertsAfter`. The server sends conversations first and then any retained events for current session mappings. A fresh connection without this option retains the original live-only behavior.
 
 The in-memory ring holds metadata for 128 events. Replay covers gaps of up to 30 minutes while the server is running. Expired or unknown cursors start at the current position. Blocked events report permission denials that have already happened.
@@ -97,11 +99,17 @@ After a signed device challenge, `/api/device/access` includes the four client s
 
 A phone can link several servers. Each pairing has a separate signing key and can send an optional random UUID in `route` at `/api/device/push`. The server saves it with that registration and echoes it in generic and rich FCM data. It selects the phone's local profile and grants no access. Names and colors stay on the phone. Two servers using the same Firebase Android app may see the same installation ID, so operators can correlate that installation. The app only accepts untagged legacy pushes with one linked server. Update all servers before using push with multiple profiles.
 
-FCM receives the installation ID, the optional route and a random event ID with a five-minute TTL. With **Rich notifications** enabled the data also includes a padded, encrypted `box`. Google can observe project, network and timing metadata. The server keeps QiYan credentials and server URLs out of the envelope. The encrypted fields contain the conversation key, task status and an optional excerpt of the final answer for the same turn. The excerpt is limited to 160 Unicode code points including an ellipsis. It may contain sensitive information from the reply. Delivery is best effort.
+FCM receives the installation ID, the optional route and a random event ID with a five-minute TTL. Google can observe project, network and timing metadata. Conversation alerts can also carry a padded, encrypted `box` with `key`, `mappingId` and `kind`. Server addresses and access tokens stay out of the payload. Delivery is best effort.
 
-With `previews: true` and a registered installation ID, `/api/device/push` returns a random 256-bit `previewKey` over the authenticated connection. Treat the response and the device registry as secrets. The key is specific to that pairing and installation. Disabling previews on the server drops the key. For AES-256-GCM, the server pads UTF-8 JSON with spaces to 1152 bytes and authenticates the newline-separated strings `qiyan-alert-v1`, device ID and event ID as associated data. The unpadded base64url box contains the 12-byte random IV, ciphertext and 16-byte authentication tag in that order.
+With a registered installation ID, `/api/device/push` accepts the following options.
 
-Live clients request the optional `preview` field on attention events by setting `previews: true` in hello. Replay remains metadata-only. To verify push on a test instance, close the app with background monitoring off and complete a task while the phone is unlocked. Check the preview or generic alert according to the settings.
+- `routing: true` returns a 256-bit `routingKey`. The encrypted box carries just the conversation and event metadata, even when other devices request previews.
+- `previews: true` takes precedence and returns a 256-bit `previewKey`. The box can also contain `preview`, a final answer excerpt of up to 160 Unicode code points including the ellipsis.
+- Omitting both options preserves generic alerts without a box. Older servers ignore `routing`, and the phone can open the server’s list.
+
+Registration returns keys only over the authenticated connection. Treat the response and the device registry as secrets. Switching modes or changing installations replaces the key. The server pads UTF-8 JSON with spaces to 1152 bytes and uses AES-256-GCM with the newline-separated strings `qiyan-alert-v1`, device ID and event ID as associated data. The unpadded base64url box contains the 12-byte random IV, ciphertext and 16-byte authentication tag in that order.
+
+Live clients request the optional `preview` field on attention events by setting `previews: true` in hello. Replay remains metadata-only. To verify push on a test instance, close the app with background monitoring off and complete a task while the phone is unlocked. Check the server and worker, verify that excerpts appear only with previews enabled, and tap to open the conversation.
 
 ## Browser compatibility
 

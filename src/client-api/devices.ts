@@ -26,6 +26,7 @@ const origin = z
   });
 const access = z.enum(["read", "control"]);
 const fidSchema = z.string().regex(/^[A-Za-z0-9_-]{22}$/);
+const alertKey = z.string().regex(/^[A-Za-z0-9_-]{43}$/).nullish();
 const device = z.object({
   id: z.uuid(),
   name: z
@@ -40,21 +41,21 @@ const device = z.object({
   senderId: z.string().nullable().optional(),
   route: z.uuid().nullable().optional(),
   delivery: delivery.optional(),
-  previewKey: z
-    .string()
-    .regex(/^[A-Za-z0-9_-]{43}$/)
-    .nullable()
-    .optional(),
+  previewKey: alertKey,
+  routingKey: alertKey,
   muted: z.array(z.string()).optional(),
   access,
   added: z.number(),
   lastSeen: z.number(),
 });
 type Device = z.infer<typeof device>;
+const withoutPush = (device: Device): Device => ({
+  ...device, fid: null, previewKey: null, routingKey: null, route: null,
+});
 type Session = { id: string; access: Device["access"]; expires: number; sockets: Set<WebSocket> };
 const ok = (data: object = { ok: true }, status = 200) => ({ data, status });
 const denied = (status = 401) => ok({ error: "Device authorization unavailable." }, status);
-const describe = ({ publicKey, fid, muted, previewKey, senderId, route, delivery, ...rest }: Device) => ({
+const describe = ({ publicKey, fid, muted, previewKey, routingKey, senderId, route, delivery, ...rest }: Device) => ({
   ...rest,
   fingerprint: createHash("sha256")
     .update(Buffer.from(publicKey, "base64url"))
@@ -110,7 +111,7 @@ export class DeviceAuth {
         .map((d) => d.id),
     );
   }
-  notify(key: string, event: string, kind: string, preview?: string, excluded?: Set<string>) {
+  notify(key: string, mappingId: string, event: string, kind: string, preview?: string, excluded?: Set<string>) {
     const push = this.push;
     if (!push) return;
     for (const d of this.load()) {
@@ -119,8 +120,12 @@ export class DeviceAuth {
       if (d.senderId && d.senderId !== push.android?.senderId) continue;
       if (!fid || this.clock() - d.lastSeen >= idleLimit || d.muted?.includes(key) || this.delivering >= 64) continue;
       if (this.connected(d.id)) continue;
-      const box = d.previewKey
-        ? sealAlert(d.previewKey, d.id, event, { key, kind, ...(preview ? { preview } : {}) })
+      // A different recipient or an open socket may have requested an excerpt.
+      // Only a preview registration grants this device permission to receive it.
+      const encryptionKey = d.previewKey ?? d.routingKey;
+      const detail = { key, mappingId, kind };
+      const box = encryptionKey
+        ? sealAlert(encryptionKey, d.id, event, d.previewKey && preview ? { ...detail, preview } : detail)
         : undefined;
       this.delivering++;
       const delivery = d.route
@@ -131,9 +136,7 @@ export class DeviceAuth {
       void delivery
         .then((result) => {
           if (result === "invalid" && this.devices?.some((x) => x.id === d.id && x.fid === fid))
-            this.save(
-              this.devices.map((x) => (x.id === d.id ? { ...x, fid: null, previewKey: null, route: null } : x)),
-            );
+            this.save(this.devices.map((x) => (x.id === d.id ? withoutPush(x) : x)));
         })
         .catch(() => {
           /* Never log service account or Google response data. */
@@ -246,6 +249,7 @@ export class DeviceAuth {
           route: z.uuid().optional(),
           senderId: z.string().max(20).optional(),
           previews: z.boolean().default(false),
+          routing: z.boolean().default(false),
           muted: z.array(z.string().max(80)).max(128).default([]),
         })
         .safeParse(input);
@@ -257,20 +261,28 @@ export class DeviceAuth {
       if (fid && parsed.data.senderId !== undefined && parsed.data.senderId !== senderId) return denied(409);
       const current = this.approved(session.id);
       if (!current) return denied();
-      const previewKey =
-        fid && parsed.data.previews
-          ? (current.fid === fid && current.senderId === senderId && current.previewKey) || secret()
-          : null;
-      this.save(
-        this.load().map((d) =>
+      const same = current.fid === fid && current.senderId === senderId;
+      const previewKey = fid && parsed.data.previews ? (same && current.previewKey) || secret() : null;
+      const routingKey = fid && parsed.data.routing && !previewKey ? (same && current.routingKey) || secret() : null;
+      const devices = this.load();
+      const unchanged =
+        same &&
+        (current.route ?? null) === route &&
+        (current.previewKey ?? null) === previewKey &&
+        (current.routingKey ?? null) === routingKey &&
+        (current.muted?.length ?? 0) === muted.length &&
+        muted.every((key, i) => key === current.muted?.[i]) &&
+        !devices.some((d) => d.id !== session.id && fid && d.fid === fid);
+      if (!unchanged) this.save(
+        devices.map((d) =>
           d.id === session.id
-            ? { ...d, fid, muted, previewKey, senderId, route }
+            ? { ...d, fid, muted, previewKey, routingKey, senderId, route }
             : fid && d.fid === fid
-              ? { ...d, fid: null, previewKey: null, route: null }
+              ? withoutPush(d)
               : d,
         ),
       );
-      return ok(previewKey ? { ok: true, previewKey } : { ok: true });
+      return ok({ ok: true, ...(previewKey ? { previewKey } : {}), ...(routingKey ? { routingKey } : {}) });
     }
     if (path === "/api/device/claim") {
       const invite = this.invite;

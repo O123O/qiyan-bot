@@ -58,7 +58,7 @@ export function previewKind(path: string) {
     : /\.(?:zip|docx?|xlsx?|pptx?|odt|ods|odp|gz|tar|7z)$/i.test(path) ? "file" : "text";
 }
 
-export async function filePreview(deps: WebServerOptions, nickname: string | undefined, path: string) {
+export async function filePreview(deps: WebServerOptions, nickname: string | undefined, path: string, download = false) {
   if (/^[a-z][a-z0-9+.-]*:|^\/\/|[\\\p{Cc}\p{Cf}]/iu.test(path) || path.split("/").includes("..")) return;
   const target = previewTarget(deps, nickname, path);
   if (!target || !isAbsolute(target.projectDir) || resolve(target.projectDir) === "/") return;
@@ -67,7 +67,9 @@ export async function filePreview(deps: WebServerOptions, nickname: string | und
   if (!rel || rel.split("/").some((part) => part.startsWith(".")) ||
       /(?:^|\/)(?:id_(?:rsa|ed25519|dsa|ecdsa)|credentials|google-services\.json|linked-devices\.json)$|\.(?:key|p12|pfx|jks|pem)$/i.test(rel)) return;
   const kind = previewKind(rel);
-  const limit = Math.min(deps.files.maxFileBytes, kind === "text" ? 128 * 1024 : 4 * 1024 * 1024);
+  // The browser must receive a complete document. Keep the normal UTF-8 checks.
+  const html = download && /\.html?$/i.test(rel);
+  const limit = Math.min(deps.files.maxFileBytes, kind === "text" && !html ? 128 * 1024 : 4 * 1024 * 1024);
   const remote = target.transport === "remote" ? deps.remote?.() : undefined;
   const bytes = target.transport === "remote"
     ? remote && target.host ? await remotePreview(remote, target.host, root, rel, limit + 1) : undefined
@@ -78,9 +80,11 @@ export async function filePreview(deps: WebServerOptions, nickname: string | und
     if (truncated) return "too-large";
     return { kind, bytes, truncated };
   }
+  if (html && truncated) return "too-large";
   if (bytes.includes(0)) return "binary";
   let end = Math.min(bytes.length, limit);
   if (truncated) while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
   if (!isUtf8(bytes.subarray(0, end))) return "binary";
+  if (html) return { kind: "file" as const, bytes, truncated };
   return { kind: "text" as const, bytes: bytes.subarray(0, end), truncated };
 }

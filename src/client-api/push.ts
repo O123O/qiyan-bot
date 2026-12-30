@@ -53,12 +53,16 @@ export function sealAlert(
   secret: string,
   device: string,
   event: string,
-  detail: { key: string; kind: string; preview?: string },
+  detail: { key: string; mappingId: string; kind: string; preview?: string },
 ) {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", Buffer.from(secret, "base64url"), iv);
   cipher.setAAD(Buffer.from(["qiyan-alert-v1", device, event].join("\n")));
-  const json = Buffer.from(JSON.stringify(detail));
+  let json = Buffer.from(JSON.stringify(detail));
+  if (json.length > 1152 && detail.preview) {
+    const { preview, ...route } = detail;
+    json = Buffer.from(JSON.stringify(route));
+  }
   if (json.length > 1152) return;
   const body = Buffer.alloc(1152, 32);
   json.copy(body);

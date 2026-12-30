@@ -115,7 +115,7 @@ qiyan-bot
 2. For a test, choose **Delivery → Always**, unmute the conversation and check quiet hours. Turn off **Background monitoring** and leave the app normally. Force-stopping the app can block notifications.
 3. Complete a short worker task from the browser. Allow five seconds of idle time after the final answer plus delivery time. Check the phone and restore your preferred delivery mode. **Automatic** can suppress alerts while you use the Web UI.
 
-Generic pushes include installation, route and event identifiers. Rich pushes add an encrypted, padded payload with conversation status and up to 160 characters of the final answer. Google can observe network and timing metadata. Details visible on the phone may be sensitive. See the [protocol and privacy notes](development/client-api-running.md#optional-google-push).
+Google receives the installation, route and event identifiers. Updated phones request an encrypted payload identifying the worker and its conversation mapping. Tapping an alert opens that conversation after any required unlock. **Rich notifications** also permits up to 160 characters of the final reply. To see the server and worker without reply text on a secure lock screen, configure Android to hide sensitive content. Google can observe network and timing metadata. See the [protocol and privacy notes](development/client-api-running.md#optional-google-push).
 
 ## Troubleshooting
 

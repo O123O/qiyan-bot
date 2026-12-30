@@ -111,6 +111,9 @@
             "conversation": {
               "$ref": "#/$defs/__schema2"
             },
+            "mappingId": {
+              "$ref": "#/$defs/__schema0"
+            },
             "historyLimit": {
               "type": "integer",
               "minimum": 1,
@@ -303,6 +306,9 @@
             "type": {
               "type": "string",
               "const": "attention"
+            },
+            "mappingId": {
+              "$ref": "#/$defs/__schema0"
             },
             "alertCursor": {
               "$ref": "#/$defs/__schema1"

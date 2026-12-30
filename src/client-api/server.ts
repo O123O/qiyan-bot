@@ -285,7 +285,7 @@ export class ClientApi implements ConversationObserver {
         if (old) this.drop(old);
         if (cmd.type === "unsubscribe") return;
         const target = this.resolve(cmd.conversation);
-        if (!target) {
+        if (!target || (cmd.mappingId !== undefined && target.mapping !== cmd.mappingId)) {
           transmit(socket, {
             type: "error",
             code: "unknown-conversation",
@@ -350,12 +350,12 @@ export class ClientApi implements ConversationObserver {
     }
     const before = this.cursor;
     this.cursor = crypto.randomUUID();
-    const tagged = { ...event, alertCursor: this.cursor };
+    const tagged = { ...event, mappingId: target.mapping, alertCursor: this.cursor };
     const conversation = keyOf(event.conversation);
     const excluded = this.devices?.excluded(conversation, (id, settings) =>
       this.presence.suppress(id, conversation, settings, event.kind !== "turn-finished"),
     );
-    this.devices?.notify(conversation, this.cursor, event.kind, preview, excluded);
+    this.devices?.notify(conversation, target.mapping, this.cursor, event.kind, preview, excluded);
     this.alerts.push({ before, target: key(target), event: tagged, excluded });
     if (this.alerts.length > 128) this.alerts.shift();
     for (const socket of this.sockets) {
@@ -533,7 +533,7 @@ export class ClientApi implements ConversationObserver {
         if (this.previewReads >= 4) return fail(503, "unavailable", "Try again shortly.");
         this.previewReads++;
         try {
-          const preview = await filePreview(this.deps, nickname, parsed.data.path);
+          const preview = await filePreview(this.deps, nickname, parsed.data.path, method === "GET" && q.get("download") === "1");
           const after = this.resolve(c);
           if (!after || key(after) !== key(current)) return stale();
           if (preview === "too-large") return fail(413, "too-large", "File exceeds the preview limit.");

@@ -86,6 +86,7 @@ export const command = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("subscribe"),
     conversation,
+    mappingId: id.optional(),
     historyLimit: z.int().min(1).max(20).optional(),
     cached: z.array(revision).max(6).optional(),
     resume: z.object({ ...sub, afterSeq: count }).optional(),
@@ -112,6 +113,7 @@ export const event = z.discriminatedUnion("type", [
   z.object({ type: z.literal("activity"), conversation, at: count, lastReplyAt: count.optional() }),
   z.object({
     type: z.literal("attention"),
+    mappingId: id.optional(),
     alertCursor: uuid.optional(),
     preview: z.string().max(320).optional(),
     conversation,

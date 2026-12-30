@@ -504,6 +504,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
         const path = url.searchParams.get("path")!;
         // Scoped HTML and SVG are inert UTF-8 source, never executable documents.
         const type = kind === "text" ? "text/plain; charset=utf-8"
+          : kind === "file" && /\.html?$/i.test(path) ? "application/octet-stream"
           : RAW_CONTENT_TYPES[extname(path).toLowerCase()] ?? "application/octet-stream";
         response.writeHead(200, {
           "content-type": type, "content-length": bytes.length, "x-content-type-options": "nosniff",
