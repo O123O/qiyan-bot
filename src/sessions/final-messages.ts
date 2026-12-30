@@ -27,7 +27,18 @@ interface TerminalTurn {
 }
 
 export class FinalMessageStore {
-  constructor(private readonly db: Database) {}
+  private readonly latestReply;
+
+  constructor(private readonly db: Database) {
+    this.latestReply = db.prepare(`SELECT ${NORM} AS at FROM logical_final_messages
+      WHERE endpoint_id = ? AND thread_id = ? AND terminal_status = 'completed'
+      ORDER BY ${NORM} DESC LIMIT 1`);
+  }
+
+  latestReplyAt(endpointId: string, threadId: string): number | undefined {
+    const row = this.latestReply.get(endpointId, threadId);
+    return row ? Number(row.at) : undefined;
+  }
 
   persistTerminalTurn(endpointId: string, threadId: string, turn: TerminalTurn, observedAt: number): LogicalFinalMessage[] {
     if (!new Set(["completed", "failed", "interrupted"]).has(turn.status)) return [];

@@ -129,12 +129,13 @@ export class ClientApi implements ConversationObserver {
     };
   }
   private list() {
+    return this.deps.reads.readBatch(() => this.readList());
+  }
+  private readList() {
     const reads = this.deps.reads;
-    const { assistant, sessions, registry } = reads.readBatch(() => ({
-      assistant: reads.assistantSession(),
-      sessions: listSessions(reads),
-      registry: reads.registrySnapshot(),
-    }));
+    const assistant = reads.assistantSession();
+    const sessions = listSessions(reads);
+    const registry = reads.registrySnapshot();
     const targets = new Map<string, Target>();
     const idle = new Set<string>();
     const make = (s: WebSessionSummary, conversation: Conversation): Summary => {
@@ -147,6 +148,10 @@ export class ClientApi implements ConversationObserver {
       };
       targets.set(keyOf(conversation), target);
       const activity = this.activity.get(key(target));
+      // The stream can finish before persistence. A saved reply can also arrive while no client is watching.
+      const lastReplyAt = conversation.kind === "worker"
+        ? Math.max(activity?.lastReplyAt ?? 0, reads.latestWorkerReplyAt?.(target.endpoint, target.thread) ?? 0)
+        : undefined;
       const status = workerStatus(s).label;
       if (status === "idle") idle.add(key(target));
       return {
@@ -163,7 +168,7 @@ export class ClientApi implements ConversationObserver {
         goal: s.goal ?? undefined,
         options: s.options,
         lastActivityAt: activity?.at,
-        lastReplyAt: conversation.kind === "worker" ? (activity?.lastReplyAt ?? 0) : undefined,
+        lastReplyAt,
       };
     };
     const conversations = [make(assistant, qiyan), ...sessions.map((s) => make(s, worker(s.nickname)))];
@@ -391,7 +396,8 @@ export class ClientApi implements ConversationObserver {
         if (reply || at !== previous?.at) {
           const lastReplyAt = reply ? now : (previous?.lastReplyAt ?? 0);
           this.activity.set(id, { at, lastReplyAt, replyTurn: result?.replyTurn ?? previous?.replyTurn });
-          this.publish({ type: "activity", conversation, at, lastReplyAt });
+          // Ordinary activity must preserve the reply timestamp from the client's snapshot.
+          this.publish({ type: "activity", conversation, at, ...(reply ? { lastReplyAt } : {}) });
         }
       }
     }

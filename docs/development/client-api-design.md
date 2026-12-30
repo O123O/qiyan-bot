@@ -139,7 +139,8 @@ Per worker, not per subscription:
   dropped. They are lost on a bot restart. They are never cleared because a turn ended: a message
   queued behind the running turn is still waiting.
 
-The list also keeps the last activity and reply times (§6) and the existing status line in memory per worker.
+The list keeps live activity, replies and status in memory per worker. It also reads saved reply
+times (§6) in the same database transaction as the worker list.
 
 Estimated cost: a few hundred KB per open conversation in normal use. The bound per subscription
 is the replay buffer (2 MB) plus the live-row store (2 MB); the acceptance criteria cap the total
@@ -292,10 +293,12 @@ interface ConversationSummary {
 
 - `status` is computed on the server with today's `worker-status.ts` rule, which moves there.
 - `lastActivityAt` tracks item completions, status updates and replies in 10-second buckets.
-- `lastReplyAt` is the server time in milliseconds when a worker completed a turn with a final
-  answer. Zero means no reply has been observed for this mapping since server startup. Clients
-  can fall back to `lastActivityAt` when older servers omit the field.
-- Both times travel in small `activity { conversation, at, lastReplyAt? }` events. A final reply
+- `lastReplyAt` is the latest successful final answer time in milliseconds. Each snapshot uses
+  the later of the live reply time and the saved completion time for that endpoint and thread.
+  Zero means neither source has a reply. Clients can fall back to `lastActivityAt` when older
+  servers omit the field.
+- In `activity { conversation, at, lastReplyAt? }` events, an omitted `lastReplyAt` preserves
+  the previous value. A final reply
   updates the list even within the same bucket and regardless of notification settings. This
   avoids rebuilding the list from the database snapshot on each update.
 - A client resubscribes when a conversation's `mappingId` changes, as the Web UI does today.

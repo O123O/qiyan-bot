@@ -9,6 +9,7 @@ export interface WebReadsDeps {
   dashboardSnapshot(): SessionDashboardDocument;
   assistantSession(): WebSessionSummary;
   nativeSession(endpointId: string, threadId: string, mappingId: string): NativeSessionView | undefined;
+  latestWorkerReplyAt?(endpointId: string, threadId: string): number | undefined;
   onSessionsChanged?(listener: () => void): () => void;
   // Bounded durable history for the active Web UI subscription. The mapping identity is validated
   // before and after the read; inactive workers are never scanned or tracked.

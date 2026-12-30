@@ -954,4 +954,10 @@ export const migrations: readonly Migration[] = [
       marked_at INTEGER NOT NULL,
       PRIMARY KEY (endpoint_id, thread_id, mapping_id)
     );`,
+  // Match the normalized completion time in FinalMessageStore.latestReplyAt so each worker
+  // needs only the first index entry, even when a provider has changed timestamp units.
+  `CREATE INDEX IF NOT EXISTS logical_final_latest_reply_idx ON logical_final_messages (
+      endpoint_id, thread_id,
+      (CASE WHEN completed_at < 1000000000000 THEN completed_at * 1000 ELSE completed_at END) DESC
+    ) WHERE terminal_status = 'completed';`,
 ];

@@ -4,6 +4,8 @@ import { on, once } from "node:events";
 import { WebSocket } from "ws";
 import { fixture } from "./fixture-server.ts";
 import { randomUUID } from "node:crypto";
+import { createTestDatabase } from "../../src/storage/database.ts";
+import { FinalMessageStore } from "../../src/sessions/final-messages.ts";
 
 test(
   "native client can list, open, page, trace, stream, control and switch conversations",
@@ -88,6 +90,57 @@ test(
     assert.equal((await until("ended")).reason, "remapped");
   },
 );
+
+test("worker list restores saved replies before opening a conversation", { timeout: 5000 }, async (t) => {
+  const db = createTestDatabase();
+  t.after(() => db.close());
+  const writer = new FinalMessageStore(db);
+  const saved = 1_750_000_000_000;
+  const save = (id: string, completedAt: number, status = "completed", endpoint = "local", thread = "thread") =>
+    writer.persistTerminalTurn(endpoint, thread, {
+      id, status, completedAt,
+      items: [{ type: "agentMessage", id, text: "test", phase: "final_answer" }],
+    }, saved);
+  save("old", saved - 1);
+  save("recent", saved / 1000);
+  save("failed", saved + 1, "failed");
+  save("interrupted", saved + 2, "interrupted");
+  save("other", saved + 3, "completed", "remote");
+  save("owner", saved + 4, "completed", "local", "owner");
+
+  const api = await fixture();
+  t.after(api.stop);
+  const reader = new FinalMessageStore(db);
+  api.reads.latestWorkerReplyAt = (endpoint, thread) => reader.latestReplyAt(endpoint, thread);
+  api.reads.readWorkerTurns = async () => assert.fail("listing workers must not fetch native transcripts");
+  const headers = { Authorization: "Bearer " + api.token };
+  const summary = async () =>
+    (await (await fetch(api.base + "/api/v1/conversations", { headers })).json()).conversations[1];
+  assert.equal((await summary()).lastReplyAt, saved);
+  save("while-away", saved + 500);
+
+  const socket = new WebSocket(api.base.replace("http", "ws") + "/ws", { headers });
+  t.after(() => socket.terminate());
+  const stream = on(socket, "message");
+  const read = async () => JSON.parse(String((await stream.next()).value![0]));
+  await once(socket, "open");
+  socket.send(JSON.stringify({ type: "hello", protocol: 1 }));
+  assert.equal((await read()).type, "welcome");
+  const list = (await read()).conversations;
+  assert.equal(list[0].lastReplyAt, undefined);
+  assert.equal(list[1].lastReplyAt, saved + 500);
+  assert.equal(list[1].lastActivityAt, undefined);
+  api.stream.handleNotification("local", "item/completed", {
+    threadId: "thread", turnId: "new", item: { id: "new", type: "agentMessage", phase: "commentary", text: "test" },
+  });
+  const activity = await read();
+  assert.equal(activity.type, "activity");
+  assert.equal(activity.lastReplyAt ?? list[1].lastReplyAt, saved + 500);
+  assert.equal((await summary()).lastReplyAt, saved + 500);
+  api.worker.thread_id = "empty";
+  api.worker.mapping_id = "replacement";
+  assert.equal((await summary()).lastReplyAt, 0);
+});
 
 test("worker reply times track final answers independently of activity and alerts", { timeout: 5000 }, async (t) => {
   const api = await fixture();

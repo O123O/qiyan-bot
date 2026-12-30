@@ -4848,6 +4848,7 @@ export async function buildProductionApp(
         dashboardSnapshot: () => dashboard.snapshot(),
         readBatch: (action) => inReadTransaction(db, action),
         assistantSession: assistantSessionSummary,
+        latestWorkerReplyAt: (endpointId, threadId) => finals.latestReplyAt(endpointId, threadId),
         nativeSession: (endpointId, threadId, mappingId) => nativeSessions.view({ endpointId, threadId, mappingId }),
         onSessionsChanged: (listener) => {
           const unsubscribeNative = nativeSessions.onChange(() => listener());
