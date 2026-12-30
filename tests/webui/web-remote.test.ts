@@ -217,3 +217,61 @@ test("mobile remote previews preserve binary data and refuse non-project files",
   await link(join(root, file), join(root, "alias.png"));
   assert.equal(await remotePreview(d, "preview-test", root, "alias.png", 10), undefined);
 });
+
+test("scoped streaming reads large SSH files from the checked descriptor", async (t) => {
+  const { remotePreviewStream } = await import("../../src/webui/web-remote.ts");
+  const { symlink, rm, link } = await import("node:fs/promises");
+  const d = await deps();
+  const root = await mkdtemp(join(tmpdir(), "qiyan-stream-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = "spaces and 'quote.pdf";
+  const size = 5 * 1024 * 1024;
+  await writeFile(join(root, file), Buffer.alloc(size, 42));
+  const open = (name: string) => remotePreviewStream(d, "stream-test", root, name, new AbortController().signal, size);
+  const result = await open(file);
+  assert.equal(result.size, size);
+  let total = 0;
+  for await (const chunk of result.chunks) {
+    assert.ok(chunk.length < size);
+    assert.ok(chunk.every((n: number) => n === 42));
+    total += chunk.length;
+  }
+  assert.equal(total, size);
+  result.close();
+  const tooBig = await remotePreviewStream(d, "stream-test", root, file, new AbortController().signal, 1);
+  assert.equal(tooBig.size, size);
+  try {
+    for await (const _ of tooBig.chunks) assert.fail("oversized file body crossed SSH");
+  } finally {
+    tooBig.close();
+  }
+  await symlink(file, join(root, "alias.pdf"));
+  await assert.rejects(open("alias.pdf"));
+  await link(join(root, file), join(root, "second.pdf"));
+  await assert.rejects(open(file));
+});
+
+test("the final bytes of an SSH download wait for a successful exit and exact size", async () => {
+  const { streamPreview } = await import("../../src/client-api/file-preview.ts");
+  const d = await deps();
+  const config = {
+    files: {
+      maxFileBytes: 100,
+      fileTarget: () => ({ transport: "remote", host: "short-read", projectDir: "/work" }),
+    },
+    remote: () => d,
+  } as unknown as import("../../src/webui/web-server.ts").WebServerOptions;
+  for (const [count, status] of [[9, 0], [3, 1]]) {
+    await writeFile(d.sshBinary, `#!/bin/bash
+if [ "$1" = "-G" ]; then printf 'hostname localhost\\nuser u\\nport 22\\ncontrolmaster no\\n'; exit 0; fi
+printf '${count}\\nabc'
+exit ${status}
+`);
+    let delivered = 0;
+    await assert.rejects(streamPreview(config, "test", "foo.pdf", {
+      signal: new AbortController().signal,
+      async write(_kind, _size, bytes) { delivered += bytes.length; },
+    }, () => true));
+    assert.ok(delivered < count!);
+  }
+});

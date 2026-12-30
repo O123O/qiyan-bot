@@ -121,7 +121,7 @@ export async function fixture(
     files: {
       fileTarget: (name) => name === "mobile" ? { transport: "local", projectDir: project } : undefined,
       projectDir: (name) => name === "mobile" ? project : undefined,
-      maxFileBytes: 4 * 1024 * 1024,
+      maxFileBytes: 8 * 1024 * 1024,
     },
     openGoalAdmission() {},
     closeGoalAdmission() {},
@@ -199,20 +199,26 @@ export async function fixture(
 if (import.meta.main) {
   const ports = process.env.QIYAN_TEST_SECOND_SERVER === "1" ? [18765, 18766] : [18765];
   const servers = await Promise.all(ports.map((port) => fixture(port, "fixture-only")));
+  const root = servers[0]!.worker.project_dir;
+  const padding = "x".repeat(5 * 1024 * 1024);
+  await writeFile(join(root, "big-report.htm"), "<!--" + padding + "--><h1>QiYan browser fixture</h1>");
+  await writeFile(join(root, "big-report.pdf"), samplePdf(padding));
+  await writeFile(join(root, "big-notes.txt"), padding + "end");
+  await writeFile(join(root, "big-archive.zip"), Buffer.alloc(5 * 1024 * 1024, 92));
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => void Promise.all(servers.map((server) => server.stop())));
   }
 }
 
 // Two small pages with different content for native PDF rendering tests.
-function samplePdf() {
+function samplePdf(padding = "") {
   const page = (stream: number) =>
     `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 440] /Contents ${stream} 0 R >>`;
   const fill = (rgb: string) => {
     const data = `${rgb} rg 20 20 280 400 re f\n`;
     return `<< /Length ${data.length} >>\nstream\n${data}endstream`;
   };
-  let pdf = "%PDF-1.4\n";
+  let pdf = "%PDF-1.4\n" + (padding ? "%" + padding + "\n" : "");
   const entries = ["0000000000 65535 f "];
   for (const part of ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>",
     page(5), page(6), fill("0 0.2 0.4"), fill("0.9 0.3 0.1")]) {

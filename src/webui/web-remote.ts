@@ -331,16 +331,22 @@ export async function remoteDiscover(deps: RemoteDeps, host: string, root: strin
 
 // Unlike the owner-only raw route, the mobile preview must remain beneath the worker root.
 // Check the opened descriptor too. Never forward stderr or fall back to local files.
-export async function remotePreview(
-  deps: RemoteDeps, host: string, root: string, rel: string, limit: number,
-): Promise<Buffer | undefined> {
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 4 * 1024 * 1024 + 1) return;
-  const script = [
+function previewGuard(root: string, rel: string) {
+  return [
     guard(root, rel, false),
     `[ "$root" != / ] && [ "$t" = "$root/"${q(rel)} ] && [ -f "$t" ] || exit 4`,
     'exec 3<"$t" || exit 4',
     '[ "$(realpath -e -- /proc/$$/fd/3)" = "$t" ] && [ -f /proc/$$/fd/3 ] || exit 4',
     '[ "$(stat -Lc %h -- /proc/$$/fd/3)" = 1 ] || exit 4',
+  ];
+}
+
+export async function remotePreview(
+  deps: RemoteDeps, host: string, root: string, rel: string, limit: number,
+): Promise<Buffer | undefined> {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 4 * 1024 * 1024 + 1) return;
+  const script = [
+    ...previewGuard(root, rel),
     "set -o pipefail",
     `head -c ${limit} <&3 | base64 -w 0`,
   ].join("\n");
@@ -350,4 +356,60 @@ export async function remotePreview(
   if (result.code !== 0 || result.timedOut || result.truncated) return;
   const data = Buffer.from(result.stdout, "base64");
   if (data.length <= limit && data.toString("base64") === result.stdout) return data;
+}
+
+// The first line supplies the size of the already checked descriptor. Do not
+// reuse the owner stream, which allows paths outside the selected project.
+export async function remotePreviewStream(
+  deps: RemoteDeps, host: string, root: string, rel: string, signal: AbortSignal, limit: number,
+) {
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid maximum file size");
+  const plan = await planFor(deps, host);
+  signal.throwIfAborted();
+  const script = [
+    ...previewGuard(root, rel),
+    'n=$(stat -Lc %s -- /proc/$$/fd/3) || exit 4',
+    'echo "$n"',
+    `[ "$n" -le ${limit} ] || exit 0`,
+    'exec head -c "$n" <&3',
+  ].join("\n");
+  const child = spawn(deps.sshBinary, sshArgs(plan, script), { stdio: ["ignore", "pipe", "ignore"] });
+  const ended = new Promise<boolean>((resolve) => {
+    child.once("error", () => resolve(false));
+    child.once("close", (code) => resolve(code === 0));
+  });
+  const close = () => {
+    signal.removeEventListener("abort", close);
+    child.stdout.destroy();
+    if (child.exitCode === null && !child.killed) child.kill("SIGKILL");
+  };
+  signal.addEventListener("abort", close, { once: true });
+  try {
+    const reader = child.stdout[Symbol.asyncIterator]();
+    let header = "";
+    for (;;) {
+      const part = await reader.next();
+      if (part.done) throw new Error("Missing file size");
+      const data: Buffer = part.value;
+      const end = data.indexOf(10);
+      if (header.length + (end < 0 ? data.length : end) > 16) throw new Error("Invalid file size");
+      header += data.toString("latin1", 0, end < 0 ? data.length : end);
+      if (end < 0) continue;
+      const size = Number(header);
+      if (!/^\d+$/.test(header) || !Number.isSafeInteger(size)) throw new Error("Invalid file size");
+      async function* read() {
+        if (end + 1 < data.length) yield data.subarray(end + 1);
+        for (;;) {
+          const next = await reader.next();
+          if (next.done) break;
+          yield next.value as Buffer;
+        }
+        if (!await ended) throw new Error("Remote read interrupted");
+      }
+      return { size, chunks: read(), close };
+    }
+  } catch (error) {
+    close();
+    throw error;
+  }
 }

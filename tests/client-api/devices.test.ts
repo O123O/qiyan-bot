@@ -820,6 +820,56 @@ test("one GET preview serves browser and device bytes according to authenticated
   assert.equal((await get("report.HTM", readOnly, "&download=1")).status, 403);
   await writeFile(join(root, "big.html"), Buffer.alloc(4 * 1024 * 1024 + 1, 65));
   assert.equal((await get("big.html", token, "&download=1")).status, 413);
+  const stream = "&download=1&stream=1";
+  const save = stream + "&save=1";
+  const binary = Buffer.from([0, 254, 255, 37]);
+  for (const name of ["release.keystore", "client.PKCS12", "prod.jks", "auth.p8"]) {
+    await writeFile(join(root, name), binary);
+    assert.equal((await get(name, token, save)).status, 404);
+  }
+  await writeFile(join(root, "data.bin"), binary);
+  assert.equal((await get("data.bin", token, stream)).status, 415);
+  const saved = await get("data.bin", token, save);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.headers.get("x-qiyan-kind"), "file");
+  assert.equal(saved.headers.get("content-disposition"), "attachment");
+  assert.deepEqual(Buffer.from(await saved.arrayBuffer()), binary);
+  assert.equal((await get("data.bin", readOnly, save)).status, 403);
+  assert.equal((await get("alias.txt", token, save)).status, 404);
+  assert.equal((await get("private-data/state.txt", token, save)).status, 404);
+  assert.equal((await get("logo.png", token, save)).headers.get("x-qiyan-kind"), "file");
+  const big = await get("big.html", token, stream);
+  assert.equal(big.status, 200);
+  assert.equal(big.headers.get("content-length"), String(4 * 1024 * 1024 + 1));
+  assert.equal(big.headers.get("content-type"), "application/octet-stream");
+  assert.equal(big.headers.get("content-disposition"), "attachment");
+  assert.equal(big.headers.get("x-qiyan-truncated"), "0");
+  assert.equal(big.headers.get("cache-control"), "no-store, no-transform");
+  assert.equal((await big.arrayBuffer()).byteLength, 4 * 1024 * 1024 + 1);
+  assert.equal((await get("big.html", readOnly, stream)).status, 403);
+  await writeFile(join(root, "private-data/ordinary.txt"), "private");
+  await writeFile(join(root, "android-settings.json"), "{}");
+  assert.equal((await get("private-data/ordinary.txt", token, stream)).status, 404);
+  assert.equal((await get("alias.txt", token, stream)).status, 404);
+  assert.equal((await get("android-settings.json", token, stream)).status, 404);
+  await writeFile(join(root, "manual.pdf"), Buffer.alloc(5 * 1024 * 1024, 123));
+  assert.equal((await get("manual.pdf")).status, 413);
+  // Closing downloads early must release the four active preview slots.
+  for (let i = 0; i < 6; i++) {
+    const interrupted = await get("manual.pdf", token, stream);
+    assert.equal(interrupted.status, 200);
+    await interrupted.body!.cancel();
+  }
+  const pdf = await get("manual.pdf", token, stream);
+  assert.equal(pdf.headers.get("x-qiyan-kind"), "pdf");
+  assert.equal((await pdf.arrayBuffer()).byteLength, 5 * 1024 * 1024);
+  assert.equal(await (await get("report.HTM", token, stream)).text(), report);
+  await writeFile(join(root, "huge.zip"), Buffer.alloc(8 * 1024 * 1024 + 1));
+  assert.equal((await get("huge.zip", token, stream)).status, 413);
+  await writeFile(join(root, "empty.txt"), "");
+  assert.equal((await get("empty.txt", token, stream)).headers.get("content-length"), "0");
+  await writeFile(join(root, "bad.html"), Buffer.from([0, 1]));
+  assert.equal((await get("bad.html", token, stream)).status, 415);
   await writeFile(join(root, "deck.html"), "<b>test</b>");
   assert.match((await get("deck.html")).headers.get("content-type")!, /^text\/plain/);
   const hop = await fetch(url("deck.html") + "&token=" + api.token, { redirect: "manual" });

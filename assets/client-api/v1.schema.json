@@ -224,6 +224,9 @@
             "previewBytes": {
               "type": "boolean"
             },
+            "previewStream": {
+              "type": "boolean"
+            },
             "alertCursor": {
               "$ref": "#/$defs/__schema1"
             }

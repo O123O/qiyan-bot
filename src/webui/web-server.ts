@@ -1,4 +1,5 @@
 import { startMobileHttps, type MobileHttps } from "./mobile-https.ts";
+import { once } from "node:events";
 import type { Duplex } from "node:stream";
 import {firebaseSender,type PushSender} from "../client-api/push.ts";
 import { DeviceAuth } from "../client-api/devices.ts";
@@ -486,7 +487,30 @@ export function createWebServer(options: WebServerOptions): WebServer {
         catch { json(response, 400, { error: { code: "invalid", message: "Invalid JSON." } }); return; }
       }
       if (device && !devices?.authorize(request.headers.authorization)) { json(response, 401, {error:{code:"unauthorized",message:"Device session ended."}}); return; }
-      const result = await api.http(request.method ?? "", url, body, device?.access ?? "owner");
+      const streaming = device && request.method === "GET" && url.pathname.endsWith("/preview") &&
+        url.searchParams.get("stream") === "1";
+      const controller = streaming ? new AbortController() : undefined;
+      if (controller) {
+        response.setHeader("cache-control", "no-store, no-transform");
+        response.once("close", () => controller.abort());
+        response.setTimeout(45_000, () => response.destroy());
+        if (response.destroyed) controller.abort();
+      }
+      const result = await api.http(request.method ?? "", url, body, device?.access ?? "owner", controller && {
+        signal: controller.signal,
+        async write(kind, size, chunk) {
+          controller.signal.throwIfAborted();
+          if (!devices?.authorize(request.headers.authorization)) throw new Error("Device session ended");
+          if (!response.headersSent) response.writeHead(200, {
+            "content-type": "application/octet-stream", "content-length": size,
+            "content-disposition": "attachment", "x-content-type-options": "nosniff",
+            "x-qiyan-kind": kind, "x-qiyan-truncated": "0", "x-qiyan-stream": "1",
+          });
+          if (!response.write(chunk)) await once(response, "drain", { signal: controller.signal });
+        },
+      });
+      if ("streamed" in result) { response.end(); return; }
+      if (response.headersSent || response.destroyed) { response.destroy(); return; }
       if (url.pathname.endsWith("/preview")) {
         response.setHeader("cache-control", "no-store");
         if (device && !devices?.authorize(request.headers.authorization)) {

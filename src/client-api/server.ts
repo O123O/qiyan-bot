@@ -1,4 +1,4 @@
-import { filePreview } from "./file-preview.ts";
+import { filePreview, streamPreview, type DownloadSink } from "./file-preview.ts";
 import { Presence, Results } from "./notification-policy.ts";
 import type { DeviceAuth } from "./devices.ts";
 import type { WebSocket } from "ws";
@@ -263,6 +263,7 @@ export class ClientApi implements ConversationObserver {
             protocol: 1,
             serverVersion: APP_VERSION,
             previewBytes: true,
+            previewStream: true,
             ...(device ? { presence: true } : {}),
             ...(replay ? { alertCursor: missed[0]?.before ?? this.cursor } : {}),
           });
@@ -506,7 +507,7 @@ export class ClientApi implements ConversationObserver {
     }
     return ok({ ok: true });
   }
-  async http(method: string, url: URL, body: unknown, access: "owner" | "control" | "read" = "control") {
+  async http(method: string, url: URL, body: unknown, access: "owner" | "control" | "read" = "control", sink?: DownloadSink) {
     try {
       const path = url.pathname;
       if (method === "GET" && path === "/api/v1/conversations") return ok({ conversations: this.list() });
@@ -533,6 +534,18 @@ export class ClientApi implements ConversationObserver {
         if (this.previewReads >= 4) return fail(503, "unavailable", "Try again shortly.");
         this.previewReads++;
         try {
+          if (method === "GET" && q.get("stream") === "1") {
+            if (!sink || q.get("download") !== "1") return invalid();
+            const result = await streamPreview(this.deps, nickname, parsed.data.path, sink, () => {
+              const after = this.resolve(c);
+              return !!after && key(after) === key(current);
+            }, q.get("save") === "1");
+            if (result === "stale") return stale();
+            if (result === "too-large") return fail(413, "too-large", "File exceeds the configured limit.");
+            if (result === "binary") return fail(415, "invalid", "Unsupported binary file.");
+            if (result === "complete") return { status: 200, streamed: true };
+            return unknown();
+          }
           const preview = await filePreview(this.deps, nickname, parsed.data.path, method === "GET" && q.get("download") === "1");
           const after = this.resolve(c);
           if (!after || key(after) !== key(current)) return stale();
