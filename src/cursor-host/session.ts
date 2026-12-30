@@ -149,8 +149,11 @@ const MAX_RESUMES = 20;
 // end: a stream the far side closed mid-run ("Stream ended without turnEnded"), retried by the SDK
 // until its transport budget ran out (`transport_cap`, 10 retries that saved no step). Measured on
 // omniml-a5 (2026-12-29), a run waiting in `AwaitShell` was closed 11 times in 7 hours and failed
-// with exactly that message.
-const DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|repeated resume attempts|connection was interrupted|\[aborted\]|connection failed repeatedly/iu;
+// in its log. What reaches the run's result is shorter: its error message is the bare innermost
+// cause, `aborted` (measured 2026-12-30: the run's terminal status event and the turn's failure
+// both said "aborted"), so the bare word is matched whole as well. A run the owner cancels ends
+// "cancelled", not in error, so this cannot mistake a stop for a drop.
+const DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|repeated resume attempts|connection was interrupted|\[aborted\]|^\s*aborted\s*$|connection failed repeatedly/iu;
 // A run can wait in silence, and an owner's message waits with it. Cursor's `AwaitShell` tool
 // (the model calls it to wait on a background command, or simply to wait) blocks for as long as
 // the model asks -- measured on omniml-a5 (2026-12-28), `block_until_ms: 4500000`, 75 minutes --

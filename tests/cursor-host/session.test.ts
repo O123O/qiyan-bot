@@ -1794,6 +1794,9 @@ test("a stop returns even when the run does not answer its cancel, and the turn 
 // What the SDK ends a run with once its own reconnects run out (`transport_cap`): measured on
 // omniml-a5, a run in a 110-minute AwaitShell whose stream was closed 11 times in 7 hours.
 const ABORTED = "[aborted] aborted";
+// What the run's result actually carries for that failure: the bare innermost cause. Measured on
+// omniml-a5 (2026-12-30); the bracketed form above appears only in the SDK's log line.
+const ABORTED_RESULT = "aborted";
 
 test("a run that drops after its SDK reconnects run out is resumed like any other dropped run", async () => {
   const { host: cursor, agent, events } = resumableHost([0], undefined, 0, 10_000);
@@ -1998,4 +2001,43 @@ test("a reconnect a silent run recovered from does not end its silence: the wait
   await until(() => agent().sent.length === 2);
   assert.equal(agent().resumes.length, 0, "a lost wait, not a busy run");
   agent().runs[1]!.settle();
+});
+
+test("a run whose result says only \"aborted\" after a long silent wait is continued with a note", async () => {
+  const { host: cursor, agent, events } = resumableHost([0], undefined, 0, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  await tick(60);
+
+  agent().runs[0]!.settle({ status: "error", error: { message: ABORTED_RESULT } });
+  await until(() => agent().sent.length === 2);
+  assert.equal(agent().resumes.length, 0);
+  assert.match(agent().sent[1]!, /^\[QiYan\] The connection to Cursor kept dropping/u);
+  agent().runs[1]!.settle();
+  await tick();
+  assert.deepEqual(completions(events), [["turn-1", "completed", "run-1", undefined]]);
+});
+
+test("a run whose result says only \"aborted\" while busy is resumed", async () => {
+  const { host: cursor, agent } = resumableHost([0], undefined, 0, 10_000);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+
+  agent().runs[0]!.settle({ status: "error", error: { message: ABORTED_RESULT } });
+  await until(() => agent().resumes.length === 1);
+  assert.deepEqual(agent().sent, ["hello"]);
+  agent().resumes[0]!.settle();
+});
+
+test("an error that merely mentions an abort is not taken for a dropped connection", async () => {
+  const { host: cursor, agent, events } = resumableHost([0], undefined, 0, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  await tick(60);
+
+  agent().runs[0]!.settle({ status: "error", error: { message: "Tool call aborted by policy" } });
+  await tick();
+  assert.equal(agent().resumes.length, 0);
+  assert.deepEqual(agent().sent, ["hello"]);
+  assert.equal((completions(events)[0] as unknown[])[1], "failed");
 });
