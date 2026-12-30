@@ -88,3 +88,49 @@ test(
     assert.equal((await until("ended")).reason, "remapped");
   },
 );
+
+test("worker reply times track final answers independently of activity and alerts", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const headers = { Authorization: "Bearer " + api.token };
+  const socket = new WebSocket(api.base.replace("http", "ws") + "/ws", { headers });
+  t.after(() => socket.terminate());
+  const stream = on(socket, "message");
+  const read = async () => JSON.parse(String((await stream.next()).value![0]));
+  const summary = async () =>
+    (await (await fetch(api.base + "/api/v1/conversations", { headers })).json()).conversations[1];
+  await once(socket, "open");
+  socket.send(JSON.stringify({ type: "hello", protocol: 1 }));
+  assert.equal((await read()).type, "welcome");
+  assert.equal((await read()).conversations[1].lastReplyAt, 0);
+
+  const emit = (turnId: string, method: string, params: object) =>
+    api.stream.handleNotification("local", method, { threadId: "thread", turnId, ...params });
+  const item = (id: string, phase: string) =>
+    emit(id, "item/completed", { item: { id, type: "agentMessage", phase, text: "example" } });
+  const finish = (id: string, status = "completed") =>
+    emit(id, "turn/completed", { turn: { id, status } });
+  const bucket = Math.ceil(Date.now() / 10000) * 10000;
+  t.mock.timers.enable({ apis: ["Date"], now: bucket });
+  item("first", "commentary");
+  finish("first");
+  assert.equal((await read()).type, "activity");
+  assert.equal((await summary()).lastReplyAt, 0);
+  item("second", "final_answer");
+  t.mock.timers.tick(123);
+  finish("second");
+  const reply = await read();
+  assert.equal(reply.type, "activity");
+  assert.equal(reply.at, bucket);
+  assert.equal(reply.lastReplyAt, bucket + 123);
+  assert.equal((await summary()).lastReplyAt, reply.lastReplyAt);
+  t.mock.timers.tick(200);
+  item("second", "final_answer");
+  finish("second");
+  item("third", "final_answer");
+  finish("third", "interrupted");
+  assert.equal((await summary()).lastReplyAt, reply.lastReplyAt);
+  api.worker.mapping_id = "replacement";
+  api.notify();
+  assert.equal((await summary()).lastReplyAt, 0);
+});

@@ -539,3 +539,172 @@ test(
     assert.equal((await replay.until("attention")).preview, undefined);
   },
 );
+
+test("compact subscriptions page consistently and only merge changed messages", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const client = await connect(t, api);
+  await client.hello();
+  const snapshot = async () => {
+    const begin = await client.until("reset-begin");
+    const ids: string[] = [];
+    for (;;) {
+      const item = await client.next();
+      if (item.type === "reset-end") return { ...begin, ids, seq: item.seq };
+      assert.equal(item.type, "upsert");
+      ids.push(item.row.id);
+    }
+  };
+
+  client.send({ type: "subscribe", conversation });
+  assert.equal((await snapshot()).ids.length, 20);
+  for (const historyLimit of [0, 1.5, 21]) {
+    client.send({ type: "subscribe", conversation, historyLimit });
+    assert.equal((await client.next()).type, "error");
+  }
+  client.send({ type: "subscribe", conversation, historyLimit: 6 });
+  const { subscriptionId, olderCursor, ids, seq } = await snapshot();
+  assert.deepEqual(ids, ["a:26", "a:27", "a:28", "a:29", "a:30", "a:31"]);
+  const query = new URLSearchParams({ subscriptionId, before: olderCursor! });
+  const response = await fetch(api.base + "/api/v1/conversations/worker:mobile/rows?" + query, {
+    headers: { Authorization: "Bearer " + api.token },
+  });
+  assert.deepEqual(page.parse(await response.json()).rows.map((r) => r.id), ["a:20", "a:21", "a:22", "a:23", "a:24", "a:25"]);
+
+  const original = api.reads.readWorkerTurns;
+  api.reads.readWorkerTurns = async (...args) => {
+    const result = await original(...args);
+    return { ...result, messages: result.messages.map((row) => row.id === "a:31" ? { ...row, body: "Updated" } : row) };
+  };
+  api.stream.handleNotification("local", "turn/completed", { ...params, turn: { id: "t", status: "completed" } });
+  const changed = await client.until("upsert");
+  assert.equal(changed.seq, seq + 1);
+  assert.equal(changed.row.body, "Updated");
+  client.send({ type: "refresh" });
+  const refreshed = await snapshot();
+  assert.deepEqual(refreshed.ids, ids);
+  assert.equal(refreshed.seq, changed.seq + 8);
+});
+
+test("compact reconciliation keeps long turns in order without resending completed live items", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const client = await connect(t, api);
+  await client.hello();
+  client.send({ type: "subscribe", conversation, historyLimit: 6 });
+  await client.until("reset-end");
+  const messages = Array.from({ length: 8 }, (_, i) => ({
+    id: "a:item" + i, body: "part " + i, turnId: "t", completedAt: Date.now(),
+    turnOrder: 0, itemOrder: i, terminalStatus: "completed" as const,
+  }));
+  api.reads.readWorkerTurns = async (_, __, ___, limit) => ({
+    messages: messages.slice(-limit), hasOlder: limit < messages.length, openTurnIds: [], terminalTurnIds: ["t"],
+  });
+  const orders = new Map<string, string>();
+  for (const row of messages) {
+    api.stream.handleNotification("local", "item/completed", {
+      ...params, item: { id: row.id.slice(2), type: "agentMessage", text: row.body, phase: "commentary" },
+    });
+    const { row: live } = await client.until("upsert");
+    orders.set(live.id, live.order);
+  }
+  api.stream.handleNotification("local", "turn/completed", { ...params, turn: { id: "t", status: "completed" } });
+  let bodies = 0;
+  while (orders.get("a:item7")!.startsWith("z")) {
+    const item = await client.next();
+    if (item.type === "upsert") {
+      orders.set(item.row.id, item.row.order);
+      bodies++;
+    } else if (item.type === "reorder") orders.set(item.id, item.order);
+  }
+  assert.deepEqual([...orders].sort((a, b) => a[1].localeCompare(b[1])).map(([id]) => id), messages.map((m) => m.id));
+  assert.ok(bodies <= messages.length);
+});
+
+test("reopening a compact chat reuses only matching complete rows from the new page", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const client = await connect(t, api);
+  await client.hello();
+  const open = (cached?: string[]) => client.send({ type: "subscribe", conversation, historyLimit: 6, cached });
+  const snapshot = async () => {
+    const begin = await client.until("reset-begin");
+    const sent = [];
+    const reused = [];
+    let seq = begin.seq;
+    for (;;) {
+      const item = await client.next();
+      assert.ok("seq" in item);
+      assert.equal(item.seq, ++seq);
+      if (item.type === "reset-end") return { sent, reused };
+      if (item.type === "reuse") reused.push(item.revision);
+      else {
+        assert.equal(item.type, "upsert");
+        sent.push(item);
+      }
+    }
+  };
+  open([]);
+  const first = await snapshot();
+  const versions = first.sent.map((item) => {
+    assert.ok(item.revision);
+    return item.revision;
+  });
+  assert.equal(versions.length, 6);
+  client.send({ type: "unsubscribe" });
+  open(versions);
+  assert.deepEqual(await snapshot(), { sent: [], reused: versions });
+
+  const original = api.reads.readWorkerTurns;
+  api.reads.readWorkerTurns = async (...args) => {
+    const result = await original(...args);
+    return { ...result, messages: result.messages.slice(1).map((row) =>
+      row.id === "a:31" ? { ...row, body: "Corrected" } : row) };
+  };
+  open(versions);
+  const updated = await snapshot();
+  assert.deepEqual(updated.reused, versions.slice(1, 5));
+  assert.deepEqual(updated.sent.map((item) => item.row.body), ["Corrected"]);
+  client.send({ type: "refresh" });
+  assert.equal((await snapshot()).sent.length, 5);
+  open();
+  assert.ok((await snapshot()).sent.every((item) => !item.revision));
+  open([...versions, versions[0]!]);
+  assert.equal((await client.next()).type, "error");
+});
+
+test("resuming a pending history read discards the previous socket's cache hints", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const first = await connect(t, api);
+  await first.hello();
+  const cmd = { type: "subscribe", conversation, historyLimit: 6 };
+  first.send({ ...cmd, cached: [] });
+  const { revision } = await first.until("upsert");
+  await first.until("reset-end");
+  assert.ok(revision);
+  const gate = gatePromise();
+  const started = gatePromise();
+  const original = api.reads.readWorkerTurns;
+  let reads = 0;
+  api.reads.readWorkerTurns = async (...args) => {
+    reads++;
+    started.resolve();
+    await gate.promise;
+    return original(...args);
+  };
+  first.send({ ...cmd, cached: [revision] });
+  const { subscriptionId } = await first.until("subscribed");
+  await started.promise;
+  first.socket.close();
+  await once(first.socket, "close");
+  const next = await connect(t, api);
+  await next.hello();
+  next.send({ ...cmd, resume: { subscriptionId, afterSeq: 0 } });
+  assert.equal((await next.until("subscribed")).subscriptionId, subscriptionId);
+  gate.resolve();
+  await next.until("reset-begin");
+  assert.equal((await next.next()).type, "upsert");
+  await next.until("reset-end");
+  assert.equal(reads, 1);
+});

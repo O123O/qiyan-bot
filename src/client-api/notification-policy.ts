@@ -136,7 +136,8 @@ export class Results {
     candidate.timer.unref();
   }
 
-  worker(id: string, event: WorkerChatEvent, previews: boolean) {
+  // The list can show a completed reply immediately, even if its alert is delayed or suppressed.
+  worker(id: string, event: WorkerChatEvent, previews: boolean): { replyTurn: string } | void {
     if (event.kind === "tasks-updated") return this.check(id);
     if (event.kind === "turn-started" || event.kind === "stream-discontinuity") return this.clear(id);
     const turn = event.turnId;
@@ -170,5 +171,6 @@ export class Results {
     const preview = final !== undefined ? (previews ? excerpt(final) : undefined) : answer?.preview;
     this.pending.set(id, { turn, preview, idle: false });
     this.check(id);
+    return { replyTurn: turn };
   }
 }

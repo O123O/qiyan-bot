@@ -141,5 +141,11 @@
     "type": "error",
     "code": "protocol",
     "message": "Expected hello."
+  },
+  {
+    "type": "reuse",
+    "revision": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "subscriptionId": "6bd16d11-19ee-4f47-90e9-2b590c01f27b",
+    "seq": 9
   }
 ]

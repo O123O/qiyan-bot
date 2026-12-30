@@ -139,8 +139,7 @@ Per worker, not per subscription:
   dropped. They are lost on a bot restart. They are never cleared because a turn ended: a message
   queued behind the running turn is still waiting.
 
-Plus two small in-memory facts per worker for the conversation list: last activity time (§6) and
-the existing status line.
+The list also keeps the last activity and reply times (§6) and the existing status line in memory per worker.
 
 Estimated cost: a few hundred KB per open conversation in normal use. The bound per subscription
 is the replay buffer (2 MB) plus the live-row store (2 MB); the acceptance criteria cap the total
@@ -152,9 +151,10 @@ Sequenced operations, each carrying the subscription's `seq`:
 
 | Op | Meaning |
 |---|---|
-| `reset-begin { from, hasOlder, olderCursor }` | a reset starts; the rows follow as `upsert` |
+| `reset-begin { from, hasOlder, olderCursor }` | starts a snapshot of `upsert` and optional `reuse` operations |
 | `reset-end` | the reset is complete |
-| `upsert { row }` | insert or replace the row with this id |
+| `upsert { row, revision? }` | insert or replace the row and its optional revision |
+| `reuse { revision }` | add the matching cached row to the first reset |
 | `reorder { id, order }` | the row moves; its content is unchanged |
 | `append { id, text }` | append to a streaming row; always preceded by an `upsert` of that row |
 | `remove { id }` | the row is gone |
@@ -182,7 +182,8 @@ subscription for the 30 s resume window, so the client reconnects and resumes.
 **The client's whole rule.** It holds `rows: Map<id, Row>`, a set `paged` of ids it received from
 `GET …/rows?before=` (older pages), `lastSeq`, `olderCursor`, `hasOlder` and the latest `state`.
 
-1. Apply `upsert`, `reorder`, `append`, `remove` to the map. Display rows sorted by `order`.
+1. Apply `upsert`, `reorder`, `append`, `remove` to the map. Discard a row's revision whenever
+   it changes unless the server supplies a new revision. Display rows sorted by `order`.
 2. On `reset-begin { from }`, collect the rows until `reset-end`, then:
    - `from: null` (full reset): replace the whole map, clear `paged`, take `olderCursor` and
      `hasOlder`.
@@ -221,9 +222,29 @@ subscription for the 30 s resume window, so the client reconnects and resumes.
 
 ### 5. Requests (client → server)
 
-WebSocket commands: `hello`, `subscribe { conversation, resume?: { subscriptionId, afterSeq } }`
+WebSocket commands: `hello`, `subscribe { conversation, historyLimit?: number, cached?: string[], resume?: { subscriptionId, afterSeq } }`
 → `subscribed { subscriptionId, conversation }` then a reset or the replay, `unsubscribe`, and
 `refresh` (asks for a full reset; used after a stale cursor).
+
+The optional `historyLimit` sets the subscription's page size from 1 to 20 messages. It defaults
+to 20. Android requests six. A resumed subscription keeps its original size. The server also uses
+this size for older pages unless the client supplies `limit`. Older servers ignore the hint.
+For smaller pages the server compares row fingerprints during turn reconciliation and sends
+only changes. When a long turn outgrows the page, reconciliation can read up to 50 messages
+to apply the recorded order to live rows. A reset still covers the whole requested page and
+any live or queued rows.
+
+A compact client opts into reuse by including `cached: []` on subscribe. The server can then
+attach an opaque revision to each complete history row. On reopening, the client can supply up
+to six such revisions for that server, conversation and mapping. The server reads the authorized
+page as usual. Only the first reset of a new timeline can reference matches with `reuse`.
+Other rows arrive in full, including changed text or metadata. Omitted rows disappear when the
+snapshot commits. Older servers ignore `cached` and return the ordinary snapshot.
+
+Keep the offered rows unchanged until `reset-end`, even if live edits arrive before `reset-begin`.
+If a reference cannot be resolved, subscribe again with an empty array and no resume cursor.
+A reconnect during the initial read uses the new socket's hints. After initialization, resume
+uses the normal sequence replay or reset without references to an earlier cache.
 
 HTTP, under `/api/v1/`, JSON, errors as `{ error: { code, message } }`:
 
@@ -261,6 +282,7 @@ interface ConversationSummary {
   mappingId: string;
   status: "working" | "waiting" | "idle" | "error" | "unavailable";
   lastActivityAt?: number;
+  lastReplyAt?: number;
   goal?: { objective: string; status: string };
   options?: Array<{ name: string; settable: boolean; requested: string | null; applied: string | null; maxModeValues?: string[] }>;
   model?: string; effort?: string;
@@ -269,10 +291,13 @@ interface ConversationSummary {
 ```
 
 - `status` is computed on the server with today's `worker-status.ts` rule, which moves there.
-- `lastActivityAt` is the last item completion or status-line update, kept in memory per worker
-  and coarsened to 10 s. It travels as a separate small `activity { conversation, at }` message,
-  not by rebuilding the list: the list is built from the database snapshot, which on an NFS-hosted
-  database costs a lock cycle per read.
+- `lastActivityAt` tracks item completions, status updates and replies in 10-second buckets.
+- `lastReplyAt` is the server time in milliseconds when a worker completed a turn with a final
+  answer. Zero means no reply has been observed for this mapping since server startup. Clients
+  can fall back to `lastActivityAt` when older servers omit the field.
+- Both times travel in small `activity { conversation, at, lastReplyAt? }` events. A final reply
+  updates the list even within the same bucket and regardless of notification settings. This
+  avoids rebuilding the list from the database snapshot on each update.
 - A client resubscribes when a conversation's `mappingId` changes, as the Web UI does today.
 
 ### 7. Attention events

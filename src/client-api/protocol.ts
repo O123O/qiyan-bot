@@ -3,6 +3,7 @@ import { z } from "zod";
 export const protocol = 1;
 const id = z.string().min(1);
 const count = z.int().nonnegative();
+const revision = z.string().regex(/^[A-Za-z0-9+/]{43}=$/u);
 const uuid = z.uuid();
 // Owner input and goal receipts use the same canonical UUIDs as the Web UI.
 const requestId = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
@@ -21,6 +22,7 @@ const summary = z.object({
   projectDir: z.string(),
   status: z.enum(["working", "waiting", "idle", "error", "unavailable"]),
   lastActivityAt: count.optional(),
+  lastReplyAt: count.optional(),
   goal: z.object({ objective: z.string(), status: z.string() }).optional(),
   model: z.string().optional(),
   effort: z.string().optional(),
@@ -84,6 +86,8 @@ export const command = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("subscribe"),
     conversation,
+    historyLimit: z.int().min(1).max(20).optional(),
+    cached: z.array(revision).max(6).optional(),
     resume: z.object({ ...sub, afterSeq: count }).optional(),
   }),
   z.object({ type: z.literal("unsubscribe") }),
@@ -105,7 +109,7 @@ export const event = z.discriminatedUnion("type", [
   }),
   error.extend({ type: z.literal("error") }),
   z.object({ type: z.literal("conversations"), conversations: z.array(summary) }),
-  z.object({ type: z.literal("activity"), conversation, at: count }),
+  z.object({ type: z.literal("activity"), conversation, at: count, lastReplyAt: count.optional() }),
   z.object({
     type: z.literal("attention"),
     alertCursor: uuid.optional(),
@@ -126,7 +130,8 @@ export const event = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("reset-begin"), ...seq, ...paging, from: id.nullable() }),
   z.object({ type: z.literal("reset-end"), ...seq }),
-  z.object({ type: z.literal("upsert"), ...seq, row }),
+  z.object({ type: z.literal("upsert"), ...seq, row, revision: revision.optional() }),
+  z.object({ type: z.literal("reuse"), ...seq, revision }),
   z.object({ type: z.literal("reorder"), ...seq, id, order: id }),
   z.object({ type: z.literal("append"), ...seq, id, text: z.string() }),
   z.object({ type: z.literal("remove"), ...seq, id }),

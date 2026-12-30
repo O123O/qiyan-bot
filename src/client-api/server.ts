@@ -42,7 +42,7 @@ export class ClientApi implements ConversationObserver {
   private timelines = new Map<string, Timeline>();
   private pending = new Map<string, Pending>();
   private targets = new Map<string, Target>();
-  private activity = new Map<string, number>();
+  private activity = new Map<string, { at: number; lastReplyAt: number; replyTurn: string | undefined }>();
   private alertClients = new Set<WebSocket>();
   private previewClients = new Set<WebSocket>();
   readonly presence = new Presence();
@@ -146,6 +146,7 @@ export class ClientApi implements ConversationObserver {
         mapping: s.mappingId,
       };
       targets.set(keyOf(conversation), target);
+      const activity = this.activity.get(key(target));
       const status = workerStatus(s).label;
       if (status === "idle") idle.add(key(target));
       return {
@@ -161,7 +162,8 @@ export class ClientApi implements ConversationObserver {
         effort: s.effort ?? undefined,
         goal: s.goal ?? undefined,
         options: s.options,
-        lastActivityAt: this.activity.get(key(target)),
+        lastActivityAt: activity?.at,
+        lastReplyAt: conversation.kind === "worker" ? (activity?.lastReplyAt ?? 0) : undefined,
       };
     };
     const conversations = [make(assistant, qiyan), ...sessions.map((s) => make(s, worker(s.nickname)))];
@@ -185,7 +187,7 @@ export class ClientApi implements ConversationObserver {
     for (const k of this.pending.keys()) if (!keys.has(k)) this.pending.delete(k);
     this.results.keep(keys);
     for (const k of this.activity.keys()) if (!keys.has(k)) this.activity.delete(k);
-    const data = JSON.stringify(conversations.map(({ lastActivityAt: _, ...rest }) => rest));
+    const data = JSON.stringify(conversations.map(({ lastActivityAt: _, lastReplyAt: __, ...rest }) => rest));
     if (data !== this.lastList) this.publish({ type: "conversations", conversations });
     this.lastList = data;
   }
@@ -289,7 +291,7 @@ export class ClientApi implements ConversationObserver {
         const id = key(target);
         const resumed = cmd.resume && this.timelines.get(cmd.resume.subscriptionId);
         if (resumed && !resumed.socket && key(resumed.target) === id) {
-          resumed.attach(socket, cmd.resume!.afterSeq);
+          resumed.attach(socket, cmd.resume!.afterSeq, cmd.cached);
           return;
         }
         const pending = this.pendingFor(target);
@@ -302,9 +304,10 @@ export class ClientApi implements ConversationObserver {
             return !timeline.abort.signal.aborted && !!current && key(current) === id;
           },
           (clientId) => this.ack(target, clientId),
+          cmd.historyLimit,
         );
         this.timelines.set(timeline.subscriptionId, timeline);
-        timeline.attach(socket);
+        timeline.attach(socket, undefined, cmd.cached);
       } catch {
         transmit(socket, { type: "error", code: "protocol", message: "Expected a v1 command." });
       }
@@ -373,15 +376,24 @@ export class ClientApi implements ConversationObserver {
       const { conversation } = target;
       if ("item" in event && event.item.type === "user-message" && event.item.clientId)
         this.ack(target, event.item.clientId);
-      if (event.kind === "status-updated" || event.kind === "item-completed") {
-        const at = Math.floor(Date.now() / 10000) * 10000;
-        if (at !== this.activity.get(key(target))) {
-          this.activity.set(key(target), at);
-          this.publish({ type: "activity", conversation, at });
+      const id = key(target);
+      const canPreview = event.kind === "item-completed" || event.kind === "turn-completed";
+      const result = this.results.worker(
+        id,
+        event,
+        canPreview && (!!this.previewClients.size || !!this.devices?.wantsPreviews),
+      );
+      if (result || event.kind === "status-updated" || event.kind === "item-completed") {
+        const previous = this.activity.get(id);
+        const now = Date.now();
+        const at = Math.floor(now / 10000) * 10000;
+        const reply = result && result.replyTurn !== previous?.replyTurn;
+        if (reply || at !== previous?.at) {
+          const lastReplyAt = reply ? now : (previous?.lastReplyAt ?? 0);
+          this.activity.set(id, { at, lastReplyAt, replyTurn: result?.replyTurn ?? previous?.replyTurn });
+          this.publish({ type: "activity", conversation, at, lastReplyAt });
         }
       }
-      const canPreview = event.kind === "item-completed" || event.kind === "turn-completed";
-      this.results.worker(key(target), event, canPreview && (!!this.previewClients.size || !!this.devices?.wantsPreviews));
     }
     for (const t of this.timelines.values())
       if (t.target.endpoint === endpoint && t.target.thread === thread) {
@@ -538,7 +550,7 @@ export class ClientApi implements ConversationObserver {
         if (!t || !t.socket || keyOf(t.target.conversation) !== keyOf(c) || !t.valid()) return stale();
         if (action === "rows") {
           const before = url.searchParams.get("before");
-          const limit = Number(url.searchParams.get("limit") ?? 20);
+          const limit = Number(url.searchParams.get("limit") ?? t.historyLimit);
           if (!before || !Number.isInteger(limit) || limit < 1 || limit > 50) return invalid();
           return ok(await t.older(limit, before));
         }

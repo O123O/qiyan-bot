@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import type { WebSocket } from "ws";
 import type { WorkerChatEvent } from "../webui/worker-stream.ts";
 import type { WebServerOptions } from "../webui/web-server.ts";
@@ -66,12 +66,16 @@ export class Timeline {
   private queuedRefresh: Refresh | undefined;
   private arrival = 0;
   private initialized = false;
+  private readingInitial = false;
+  private cached: string[] | undefined;
+  private historyDigests = new Map<string, string>();
   constructor(
     readonly target: Target,
     private deps: WebServerOptions,
     readonly pending: Pending,
     readonly valid: () => boolean,
     private acknowledge: (clientId: string) => void,
+    readonly historyLimit = 20,
   ) {}
 
   close() {
@@ -79,12 +83,15 @@ export class Timeline {
     this.abort.abort();
     this.socket = undefined;
   }
-  attach(socket: WebSocket, after?: number) {
+  attach(socket: WebSocket, after?: number, cached?: string[]) {
+    // A resumed reader may have evicted its preview while the first read was in flight.
+    this.cached = this.initialized && cached ? [] : cached;
     clearTimeout(this.expiry);
     this.socket = socket;
     const subscriptionId = this.subscriptionId;
     transmit(socket, { type: "subscribed", subscriptionId, conversation: this.target.conversation });
     this.state();
+    if (this.readingInitial) return;
     if (after === undefined || !this.initialized || after < this.floor || after > this.seq) {
       this.refresh(after === undefined || !this.initialized || after > this.seq ? "full" : "range");
     } else {
@@ -109,7 +116,11 @@ export class Timeline {
   // Only operations after the most recent reset can be replayed. A client which
   // lost part of a reset needs a new snapshot, never a suffix of that reset.
   private emit(op: Payload<Op>, reset = false) {
+    // A live edit invalidates the comparison with the previous history page.
+    if (op.type === "reset-begin") this.historyDigests.clear();
+    else if ("id" in op) this.historyDigests.delete(op.id);
     if (op.type === "upsert") {
+      this.historyDigests.delete(op.row.id);
       const body = socketBody(op.row.body);
       if (body !== op.row.body) op = { ...op, row: { ...op.row, body } };
     }
@@ -127,6 +138,23 @@ export class Timeline {
       }
     }
     transmit(this.socket, data);
+  }
+  // A turn completion reconciles the whole page. Compact clients only need the
+  // changed rows. Retain bounded fingerprints instead of a second copy of the text.
+  private sendHistory(row: Row, reset: boolean) {
+    if (this.historyLimit === 20) return this.emit({ type: "upsert", row }, reset);
+    const body = socketBody(row.body);
+    if (body !== row.body) row = { ...row, body };
+    const digest = hash("sha256", JSON.stringify(row), "base64");
+    const unchanged = this.historyDigests.get(row.id) === digest;
+    // Compare against the newly authorized page. A hint cannot select records.
+    const revision = this.cached && row.state === "complete" ? digest : undefined;
+    if (reset && revision && this.cached?.includes(revision)) this.emit({ type: "reuse", revision }, true);
+    else if (reset || !unchanged) this.emit({ type: "upsert", row, revision }, reset);
+    this.historyDigests.delete(row.id);
+    this.historyDigests.set(row.id, digest);
+    if (this.historyDigests.size > this.historyLimit)
+      this.historyDigests.delete(this.historyDigests.keys().next().value!);
   }
   private forget(id: string) {
     this.liveBytes -= this.live.get(id)?.bytes ?? 0;
@@ -197,7 +225,10 @@ export class Timeline {
       for (const item of [...this.live.values()])
         if (item.row.turnId === event.turnId) {
           const row = { ...item.row, state: "complete" as const, turnStatus: terminal(event.status) };
-          this.put(row);
+          // A successful, already complete item needs no intermediate body.
+          // The history merge supplies its final ordering and timestamp.
+          if (this.historyLimit === 20 || item.row.state !== "complete" || row.turnStatus !== "completed")
+            this.put(row);
           this.remember(row, item.phase);
         }
       this.state();
@@ -324,8 +355,14 @@ export class Timeline {
       .then(async () => {
         const mode = this.queuedRefresh!;
         this.queuedRefresh = undefined;
+        this.readingInitial = !this.initialized;
         const start = this.seq;
-        const page = await this.page(20);
+        // Reconcile the entire live turn when it outgrows a phone page. Otherwise
+        // its earliest items keep temporary "z" keys and sort after the final answer.
+        const limit = mode === "merge" && this.historyLimit < 20
+          ? Math.max(this.historyLimit, Math.min(50, this.live.size))
+          : this.historyLimit;
+        const page = await this.page(limit);
         if (!this.valid()) return;
         const rows = new Map<string, Row>();
         const owner = this.target.conversation.kind === "qiyan";
@@ -352,7 +389,7 @@ export class Timeline {
           } else {
             this.forget(row.id);
             rows.set(row.id, row);
-            if (mode === "merge") this.put(row);
+            if (mode === "merge") this.sendHistory(row, false);
           }
         }
         if (mode === "merge") return;
@@ -369,7 +406,9 @@ export class Timeline {
         this.replay = [];
         this.bytes = 0;
         this.emit({ type: "reset-begin", from, hasOlder: page.hasOlder, olderCursor: page.olderCursor }, true);
-        for (const row of rows.values()) this.emit({ type: "upsert", row }, true);
+        for (const row of rows.values()) this.sendHistory(row, true);
+        // Only the first reset can reference the snapshot supplied at subscribe time.
+        if (this.cached) this.cached = [];
         this.emit({ type: "reset-end" }, true);
         this.initialized = true;
       })
@@ -380,6 +419,9 @@ export class Timeline {
             code: "unavailable",
             message: "Could not read conversation history.",
           });
+      })
+      .finally(() => {
+        this.readingInitial = false;
       });
   }
 }
