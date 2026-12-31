@@ -69,6 +69,7 @@ export class Timeline {
   private readingInitial = false;
   private cached: string[] | undefined;
   private historyDigests = new Map<string, string>();
+  private recordedSends = new Set<string>();
   constructor(
     readonly target: Target,
     private deps: WebServerOptions,
@@ -209,9 +210,38 @@ export class Timeline {
     this.put(row);
     this.remember(row);
   }
+  // Legacy Codex user_message records have a file offset instead of the live
+  // item id. Match only these records by send id. Native items keep their own
+  // keys even if the send id is missing on some events or reused in history.
+  private trackRecordedSend(key: string) {
+    // Retain only bounded identifiers for late events, never a second body.
+    if (key.length > 512) return;
+    this.recordedSends.add(key);
+    if (this.recordedSends.size > 500) this.recordedSends.delete(this.recordedSends.values().next().value!);
+  }
+  private reconcileCodexSends(rows: Row[], older: boolean) {
+    const prefix = "u:" + this.target.thread + ":";
+    const saved = new Map<string, Row>();
+    for (const row of rows) {
+      if (row.role !== "you" || !row.clientId || !row.id.startsWith(prefix) || !/^\d+$/.test(row.id.slice(prefix.length))) continue;
+      saved.set(row.clientId, row);
+      this.trackRecordedSend("send:" + row.clientId);
+    }
+    if (!saved.size) return;
+    for (const { row } of this.live.values()) {
+      if (row.role !== "you" || !row.clientId) continue;
+      const replacement = saved.get(row.clientId);
+      if (!replacement || replacement.id === row.id) continue;
+      this.trackRecordedSend(row.id);
+      this.remove(row.id);
+      // HTTP pagination can be cancelled independently of this socket.
+      if (older) this.put(replacement);
+    }
+  }
   worker(event: WorkerChatEvent) {
     if (event.kind === "stream-discontinuity") {
       this.live.clear();
+      this.recordedSends.clear();
       this.liveBytes = 0;
       this.refresh("full");
       return;
@@ -240,9 +270,15 @@ export class Timeline {
     const item = "item" in event ? event.item : undefined;
     const user = item?.type === "user-message" ? item : undefined;
     if (owner && user) return;
-    const id =
-      (user ? (user.selfStarted ? "e:" : "u:") : "a:") + ("itemId" in event ? event.itemId : event.item.id);
+    const itemId = "itemId" in event ? event.itemId : event.item.id;
+    const id = !user ? "a:" + itemId : user.selfStarted ? "e:" + itemId : "u:" + itemId;
     const old = this.live.get(id);
+    if (user && !user.selfStarted && (this.recordedSends.has(id) ||
+      (user.clientId && this.recordedSends.has("send:" + user.clientId)))) {
+      this.trackRecordedSend(id);
+      if (old) this.remove(id);
+      return;
+    }
     const done = event.kind === "item-completed";
     if (old?.row.state === "complete" && !done) return;
     const at = old?.row.at ?? (!owner && "atMs" in event ? event.atMs : undefined) ?? Date.now();
@@ -295,7 +331,7 @@ export class Timeline {
       this.abort.signal,
     );
     if (!this.valid()) throw new Error("stale");
-    return {
+    const result: Page & { open: string[] } = {
       hasOlder: page.hasOlder,
       olderCursor: page.nextCursor ?? null,
       open: page.openTurnIds,
@@ -311,6 +347,8 @@ export class Timeline {
         ...(page.openTurnIds.includes(m.turnId) ? {} : { turnStatus: terminal(m.terminalStatus) }),
       })),
     };
+    if (this.deps.reads.provider(endpoint) === "codex") this.reconcileCodexSends(result.rows, before !== undefined);
+    return result;
   }
   older(limit: number, before: string) {
     if (this.pagesPending >= maxRequests) return Promise.reject(new Error("history queue full"));

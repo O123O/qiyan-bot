@@ -598,6 +598,156 @@ test("compact subscriptions page consistently and only merge changed messages", 
   assert.equal(refreshed.seq, changed.seq + 8);
 });
 
+test("Codex keeps one native item through missing send IDs and preserves distinct steers", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  api.reads.provider = () => "codex";
+  const history: Awaited<ReturnType<typeof api.reads.readWorkerTurns>>["messages"] = [];
+  api.reads.readWorkerTurns = async () => ({
+    messages: history, hasOlder: false, openTurnIds: [], terminalTurnIds: [],
+  });
+  const client = await connect(t, api);
+  await client.hello();
+  client.send({ type: "subscribe", conversation, historyLimit: 6 });
+  await client.until("reset-end");
+  const rows = new Map<string, string>();
+  // Exercise all combinations of clientId on start, completion and history.
+  for (let i = 0; i < 8; i++) {
+    const id = "item" + i;
+    const body = "steer " + i;
+    const clientId = "send" + i;
+    for (const [method, bit] of [["item/started", 1], ["item/completed", 2]] as const) {
+      api.stream.handleNotification("local", method, {
+        ...params, item: { type: "userMessage", id, clientId: i & bit ? clientId : null, content: [{ type: "text", text: body }] },
+      });
+      const { row } = await client.until("upsert");
+      rows.set(row.id, row.body);
+    }
+    history.push({
+      id: "u:" + id, body, role: "you", turnId: "t", completedAt: 100 + i,
+      turnOrder: 0, itemOrder: i, terminalStatus: "completed", ...(i & 4 ? { clientId } : {}),
+    });
+  }
+  assert.equal(rows.size, 8);
+  api.stream.handleNotification("local", "turn/completed", { ...params, turn: { id: "t", status: "completed" } });
+  for (let i = 0; i < history.length; i++) {
+    const { row } = await client.until("upsert");
+    assert.ok(!row.order.startsWith("z"));
+    rows.set(row.id, row.body);
+  }
+  assert.deepEqual([...rows.values()], history.map((row) => row.body));
+  // Even if imported history reuses a correlation ID, native items stay distinct.
+  history[0]!.clientId = history[7]!.clientId!;
+  client.send({ type: "refresh" });
+  await client.until("reset-begin");
+  const ids = new Set<string>();
+  for (let i = 0; i < history.length; i++) ids.add((await client.until("upsert")).row.id);
+  assert.equal(ids.size, history.length);
+});
+
+test("Codex live sends and legacy rollout rows occupy one position per send across compact merges", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  api.reads.provider = () => "codex";
+  const history: Awaited<ReturnType<typeof api.reads.readWorkerTurns>>["messages"] = [];
+  api.reads.readWorkerTurns = async (_, __, ___, limit, before) => {
+    const end = before ? Number(before) : history.length;
+    const start = Math.max(0, end - limit);
+    return {
+      messages: history.slice(start, end), hasOlder: start > 0, nextCursor: String(start),
+      openTurnIds: [], terminalTurnIds: [],
+    };
+  };
+  const client = await connect(t, api);
+  await client.hello();
+  client.send({ type: "subscribe", conversation, historyLimit: 6 });
+  await client.until("reset-end");
+  const rows = new Map<string, { order: string; body: string }>();
+  const expected: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const turnId = "turn" + i;
+    const clientId = "to:web:" + randomUUID();
+    const body = "same question";
+    const answer = "reply " + i;
+    const at = 1000 + i * 10;
+    const emit = (method: string, extra: object) =>
+      api.stream.handleNotification("local", method, { threadId: "thread", turnId, ...extra });
+    const item = { type: "userMessage", id: "live" + i, content: [{ type: "text", text: body }] };
+    emit("item/started", { startedAtMs: at, item: { ...item, clientId: i % 2 ? clientId : null } });
+    emit("item/completed", { completedAtMs: at, item: { ...item, clientId: i % 2 ? null : clientId } });
+    emit("item/completed", { completedAtMs: at + 1, item: { type: "agentMessage", id: turnId, text: answer } });
+    const common = { turnId, turnOrder: i, terminalStatus: "completed" };
+    history.push(
+      { ...common, role: "you", id: "u:thread:" + i, clientId, body, completedAt: at, itemOrder: 0 },
+      { ...common, id: "a:" + turnId, body: answer, completedAt: at + 1, itemOrder: 1 },
+    );
+    emit("turn/completed", { turn: { id: turnId, status: "completed" } });
+    for (;;) {
+      const item = await client.next();
+      if (item.type === "remove") rows.delete(item.id);
+      if (item.type === "upsert") {
+        rows.set(item.row.id, item.row);
+        if (item.row.id === "a:" + turnId && item.row.turnStatus === "completed") break;
+      }
+    }
+    expected.push(body, answer);
+    assert.deepEqual([...rows.values()].sort((a, b) => a.order.localeCompare(b.order)).map((r) => r.body), expected);
+    // A delayed replay may also omit the send ID after its live row was replaced.
+    emit("item/completed", { completedAtMs: at, item: { ...item, clientId: i % 2 ? null : clientId } });
+    emit("thread/status/updated", { text: "barrier" });
+    for (;;) {
+      const event = await client.next();
+      assert.notEqual(event.type, "upsert");
+      if (event.type === "state") break;
+    }
+  }
+  // A reopened conversation and its older HTTP page must agree with the live view.
+  client.send({ type: "subscribe", conversation, historyLimit: 6 });
+  const { subscriptionId, olderCursor } = await client.until("reset-begin");
+  const newest = [];
+  for (let i = 0; i < 6; i++) newest.push((await client.until("upsert")).row);
+  await client.until("reset-end");
+  const query = new URLSearchParams({ subscriptionId, before: olderCursor! });
+  const response = await fetch(api.base + "/api/v1/conversations/worker:mobile/rows?" + query, {
+    headers: { Authorization: "Bearer " + api.token },
+  });
+  const older = page.parse(await response.json()).rows;
+  const displayed = [...rows].sort((a, b) => a[1].order.localeCompare(b[1].order)).map(([id]) => id);
+  assert.deepEqual([...older, ...newest].map((row) => row.id), displayed);
+});
+
+test("paging reconciles a legacy Codex send even if the HTTP result is discarded", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  api.reads.provider = () => "codex";
+  const client = await connect(t, api);
+  await client.hello();
+  client.send({ type: "subscribe", conversation, historyLimit: 6 });
+  const { subscriptionId, olderCursor } = await client.until("reset-begin");
+  await client.until("reset-end");
+  const clientId = "to:web:" + randomUUID();
+  const item = { type: "userMessage", id: "live", clientId, content: [{ type: "text", text: "steer" }] };
+  api.stream.handleNotification("local", "item/completed", { ...params, item });
+  const live = await client.until("upsert");
+  api.reads.readWorkerTurns = async () => ({
+    messages: [{
+      id: "u:thread:42", role: "you", turnId: "t", body: "steer", completedAt: 123,
+      itemOrder: 42, turnOrder: 42, terminalStatus: "completed", clientId,
+    }],
+    hasOlder: false, openTurnIds: [], terminalTurnIds: ["t"],
+  });
+  const query = new URLSearchParams({ subscriptionId, before: olderCursor! });
+  const response = await fetch(api.base + "/api/v1/conversations/worker:mobile/rows?" + query, {
+    headers: { Authorization: "Bearer " + api.token },
+  });
+  assert.equal(response.status, 200);
+  await response.body?.cancel();
+  assert.equal((await client.until("remove")).id, live.row.id);
+  const saved = await client.until("upsert");
+  assert.equal(saved.row.id, "u:thread:42");
+  assert.ok(!saved.row.order.startsWith("z"));
+});
+
 test("compact reconciliation keeps long turns in order without resending completed live items", { timeout: 5000 }, async (t) => {
   const api = await fixture();
   t.after(api.stop);

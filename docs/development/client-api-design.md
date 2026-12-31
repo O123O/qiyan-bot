@@ -79,7 +79,10 @@ interface Row {
 }
 ```
 
-**Ids.** Worker rows keep the provider-native keys the parity tests pin (`u|a|e:<itemId>`).
+**Ids.** Worker rows keep provider-native keys (`u|a|e:<itemId>`) even if the send ID is missing
+from some events. Older Codex rollouts identify a user message by its thread and file offset.
+When the saved row and a live item share a send ID, the server removes the temporary live row
+and supplies the saved row at its recorded position. Clients treat every row ID as opaque.
 QiYan rows use the owner transcript's ids (`assistant:<turnId>`, `assistant-commentary:<turn>:<item>`,
 the owner's own rows), and the assistant's live rows keep `a:<itemId>` until the durable row lands
 (§3). Pending rows are `pending:<clientId>`.
@@ -209,8 +212,8 @@ subscription for the 30 s resume window, so the client reconnects and resumes.
   rule the client keeps only what the reset names.
 - Resume past the replay buffer, or a seq gap on the server's side: range reset from the newest
   page's lowest position.
-- Turn completed: the one merge-only newest read that today's panel triggers, sent as plain
-  `upsert`s and `reorder`s, never `remove`s, whatever the page's `hasOlder`.
+- Turn completed: merge the newest page with `upsert` and `reorder`. A matching legacy Codex
+  send can also trigger `remove` for its live copy. A missing row alone never triggers removal.
 - A page row the subscription heard live after the read began: `reorder` only, so the live content
   wins and the row takes the page's position (today's `atSeq` rule).
 - A pending send: `upsert` of `pending:<clientId>` when accepted; `remove` of it plus `upsert` of
