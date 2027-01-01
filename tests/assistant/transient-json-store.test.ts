@@ -23,3 +23,15 @@ test("transient JSON results are private, bounded, and removed on stop", async (
   await store.stop();
   await assert.rejects(access(root));
 });
+
+test("writes in the same millisecond retain the last 32 results in insertion order", async (context) => {
+  context.mock.method(Date, "now", () => 1_800_000_000_000);
+  const store = new TransientJsonStore();
+  await store.start();
+  context.after(() => store.stop());
+  const paths: string[] = [];
+  for (let i = 0; i < 48; i++) paths.push(await store.write({ i }));
+  const root = dirname(paths[0]!);
+  const remaining = (await readdir(root)).sort().map(name => join(root, name));
+  assert.deepEqual(remaining, paths.slice(-32));
+});

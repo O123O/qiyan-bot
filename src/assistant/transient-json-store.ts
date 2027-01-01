@@ -8,6 +8,7 @@ const FILE_NAME = /^tool-result-\d{13}-[0-9a-f-]{36}\.json$/u;
 
 export class TransientJsonStore {
   private root: string | undefined;
+  private lastStamp = 0;
 
   constructor(private readonly parentDir = tmpdir()) {}
 
@@ -22,7 +23,9 @@ export class TransientJsonStore {
   async write(value: unknown): Promise<string> {
     const root = this.root;
     if (!root) throw new Error("transient JSON store is not started");
-    const path = join(root, `tool-result-${Date.now().toString().padStart(13, "0")}-${randomUUID()}.json`);
+    // Pruning sorts by name. A UUID alone breaks ties randomly on fast writes.
+    this.lastStamp = Math.max(Date.now(), this.lastStamp + 1);
+    const path = join(root, `tool-result-${this.lastStamp.toString().padStart(13, "0")}-${randomUUID()}.json`);
     const handle = await open(path, "wx", 0o600);
     try { await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, "utf8"); }
     catch (error) { await unlink(path).catch(() => undefined); throw error; }
