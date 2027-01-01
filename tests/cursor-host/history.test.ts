@@ -1468,6 +1468,21 @@ test("a turn's reasoning is read back in order, with the moment of each entry", 
   ]);
 });
 
+test("Cursor trace groups streamed fragments but keeps consecutive titled summaries distinct", async () => {
+  const entries = await readTurnTrace(store(
+    [{ runId: "run-1", turnNumber: 1, status: "finished" }],
+    { "run-1": ["Read", "ing", " ", "two files", "", "Comparing", " them.", "",
+      "**First**\n\nOne", "**Second**\n\nTwo"].map((text, i) =>
+      sdkMessage({ type: "thinking", text }, 4_000 + i * 100)) },
+  ), "agent-1", "run-1");
+  assert.deepEqual(entries, [
+    { text: "Reading two files", atMs: 4_000 },
+    { text: "Comparing them.", atMs: 4_500 },
+    { text: "**First**\n\nOne", atMs: 4_800 },
+    { text: "**Second**\n\nTwo", atMs: 4_900 },
+  ]);
+});
+
 // A turn with no reasoning is an empty trace, not a failure. The panel says so rather than
 // showing an error for a model that simply does not emit any.
 test("a turn that recorded no reasoning reads as an empty trace", async () => {

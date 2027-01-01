@@ -700,6 +700,7 @@ test("a steer Cursor answers late without taking it tells the owner to send it a
   const notice = notes.find(({ method, params }) => method === "item/completed" && params.item.type === "agentMessage");
   assert.ok(notice, "the owner is told");
   assert.equal(notice.params.turnId, "t1");
+  assert.equal(notice.params.item.unsettledClientId, "to:web:2");
   assert.match(notice.params.item.text, /"late thought" was not delivered.*send it again/u);
 });
 
@@ -718,6 +719,7 @@ test("a steer that is never confirmed tells the owner to check before sending it
 
   const notice = notes.find(({ method, params }) => method === "item/completed" && params.item.type === "agentMessage");
   assert.ok(notice);
+  assert.equal(notice.params.item.unsettledClientId, "to:web:2");
   assert.match(notice.params.item.text, /"check the logs" was not confirmed.*If it does not appear/u);
   assert.doesNotMatch(notice.params.item.text, /not delivered/u);
 });
@@ -1709,4 +1711,18 @@ test("Cursor live items and re-keyed history give each message the same id, role
   assert.deepEqual(byId(reloaded.filter((row) => row.id !== "u:run-2:request")), byId(live));
   assert.deepEqual(reloaded.find((row) => row.id === "u:run-2:request"),
     { id: "u:run-2:request", role: "you", body: "skip the changelog", clientId: "to:web:4" });
+});
+
+test("Cursor task details reach the worker stream without internal task identifiers", async () => {
+  const { endpoint, plugin, notes } = await runtime();
+  await endpoint.request("thread/start", { cwd: "/w" });
+  plugin.emitRaw({ type: "task/set", sessionId: sessionIdOf(plugin), at: 2, tasks: [
+    { taskId: "a", startedAt: 1, model: "small" },
+    { taskId: "b", startedAt: 2, description: "Review", model: "large" },
+  ] });
+  assert.deepEqual(normalize(notes.at(-1)!.method, notes.at(-1)!.params), {
+    kind: "tasks-updated", background: 0, subagents: 2, descriptions: ["Review"],
+    agents: [{ model: "small" }, { description: "Review", model: "large" }],
+  });
+  await endpoint.closeConnection();
 });

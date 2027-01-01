@@ -361,6 +361,59 @@ function runInProgress(status) {
   return value === "running" || value === "queued" || value === "creating" || value === "waiting_for_background_work";
 }
 
+// src/cursor-host/thinking.ts
+var CursorThinking = class {
+  constructor(mode, publish) {
+    this.mode = mode;
+    this.publish = publish;
+  }
+  mode;
+  publish;
+  text = "";
+  started;
+  lastUpdate = 0;
+  shown = "";
+  push(event, atMs) {
+    if (event.type !== "thinking") {
+      if (event.type === "assistant" || event.type === "tool_call" || event.type === "user" || event.type === "summary" || event.type === "result") this.finish();
+      return;
+    }
+    const part = event.text;
+    if (typeof part !== "string" || !part) {
+      this.finish();
+      return;
+    }
+    const titled = /^\s*\*\*[^*\n]+\*\*(?:\s|$)/u.test(part);
+    if (titled) this.finish();
+    if (!this.text) {
+      this.started = atMs;
+      this.lastUpdate = atMs ?? 0;
+    }
+    if (this.mode === "trace") this.text += part;
+    else {
+      this.text += part.slice(0, 2048 - this.text.length);
+      if (titled || this.text.length >= 32 && atMs !== void 0 && atMs - this.lastUpdate >= 500) {
+        this.show();
+        this.lastUpdate = atMs ?? 0;
+      }
+    }
+    if (typeof event.thinking_duration_ms === "number") this.finish();
+  }
+  finish() {
+    if (!this.text) return;
+    this.show();
+    this.text = "";
+    this.shown = "";
+  }
+  show() {
+    const text2 = this.text.replace(/[\uD800-\uDBFF]$/u, "").trim();
+    if (text2 && text2 !== this.shown) {
+      this.shown = text2;
+      this.publish(text2, this.started);
+    }
+  }
+};
+
 // src/cursor-host/history.ts
 function isContinuation(run) {
   if (typeof run.resume !== "string" || run.resume.length === 0) return false;
@@ -708,20 +761,16 @@ async function readTurnTrace(store, agentId, runId) {
     if (!isContinuation(run)) break;
     turnRuns.push(run);
   }
-  const events = [];
-  for (const run of turnRuns) events.push(...await listRunEvents(store, run.runId));
   const entries = [];
-  for (const event of events) {
-    const payload = event.payload;
-    if (typeof payload !== "object" || payload === null) continue;
-    const message = payload.message;
-    if (typeof message !== "object" || message === null) continue;
-    const typed = message;
-    if (typed.type !== "thinking" || typeof typed.text !== "string") continue;
-    const text2 = typed.text.trim();
-    if (text2.length === 0) continue;
-    const at = eventMs(event);
-    entries.push({ text: text2, ...at === void 0 ? {} : { atMs: at } });
+  for (const run of turnRuns) {
+    const thinking = new CursorThinking("trace", (text2, atMs) => {
+      entries.push({ text: text2, ...atMs === void 0 ? {} : { atMs } });
+    });
+    for (const event of await listRunEvents(store, run.runId)) {
+      const message = event.payload?.message;
+      if (typeof message === "object" && message !== null) thinking.push(message, eventMs(event));
+    }
+    thinking.finish();
   }
   return entries;
 }
@@ -1167,7 +1216,9 @@ var CursorSession = class {
     if (!agent) throw new AppError("UNKNOWN_SESSION", `cursor session is not open: ${this.options.sessionId}`);
     if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
     const run = await agent.summarize();
-    for await (const event of run.stream()) this.project(event);
+    const thinking = this.liveThinking();
+    for await (const event of run.stream()) this.project(event, thinking);
+    thinking.finish();
     await run.wait();
   }
   async close() {
@@ -1498,6 +1549,7 @@ var CursorSession = class {
     const gaveUp = Promise.race([handedOff, abandoned]);
     const endedCalls = /* @__PURE__ */ new Set();
     const events = run.stream()[Symbol.asyncIterator]();
+    const thinking = this.liveThinking();
     let streamDone = false;
     try {
       for (; ; ) {
@@ -1518,8 +1570,9 @@ var CursorSession = class {
           } else if (!endedCalls.has(event.call_id)) openCalls.add(event.call_id);
         }
         onEvent();
-        this.project(event);
+        this.project(event, thinking);
       }
+      thinking.finish();
       return await Promise.race([run.wait().then((value) => ({ outcome: value })), gaveUp]);
     } finally {
       clearTimeout(timer);
@@ -1528,7 +1581,13 @@ var CursorSession = class {
       if (!streamDone) void Promise.resolve(events.return?.()).catch(() => void 0);
     }
   }
-  project(event) {
+  liveThinking() {
+    return new CursorThinking("live", (text2) => {
+      this.emit({ type: "content/thinking", sessionId: this.options.sessionId, at: this.now, text: text2 });
+    });
+  }
+  project(event, thinking) {
+    thinking.push(event, this.now);
     if (event.type === "summary") {
       if (event.status === "running") return;
       if (event.status === "error") {
@@ -1540,12 +1599,6 @@ var CursorSession = class {
     }
     if (event.type === "task") {
       this.trackTask(event);
-      return;
-    }
-    if (event.type === "thinking") {
-      const text2 = typeof event.text === "string" ? event.text.trim() : "";
-      if (text2.length === 0) return;
-      this.emit({ type: "content/thinking", sessionId: this.options.sessionId, at: this.now, text: text2 });
       return;
     }
     if (event.type === "user") {
@@ -1590,21 +1643,28 @@ var CursorSession = class {
   // diffs". The message shape is kept because the SDK declares it and this host pins no version.
   trackTask(event) {
     const text2 = typeof event.text === "string" ? event.text : "";
-    this.setTask(text2 || "task", text2, typeof event.status === "string" ? event.status : "running");
+    this.setTask(text2 || "task", text2, event.status, event.model);
   }
   trackTaskCall(event) {
     const callId = typeof event.call_id === "string" ? event.call_id : void 0;
     if (callId === void 0) return;
     const args = event.args;
-    const description = typeof args === "object" && args !== null && typeof args.description === "string" ? args.description : "";
-    this.setTask(callId, description, typeof event.status === "string" ? event.status : "running");
+    this.setTask(callId, args?.description, event.status, args?.model);
   }
-  setTask(key, description, status) {
+  setTask(key, label, status, selection) {
     if (status === "completed" || status === "done" || status === "error" || status === "cancelled") {
       if (!this.tasks.delete(key)) return;
     } else {
-      if (this.tasks.has(key)) return;
-      this.tasks.set(key, { taskId: key, ...description ? { description } : {}, startedAt: this.now });
+      const old = this.tasks.get(key);
+      const description = typeof label === "string" && label.trim() || old?.description;
+      const model = typeof selection === "string" && selection.trim() || old?.model;
+      if (old && old.description === description && old.model === model) return;
+      this.tasks.set(key, {
+        taskId: key,
+        startedAt: old?.startedAt ?? this.now,
+        ...description ? { description } : {},
+        ...model ? { model } : {}
+      });
     }
     this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [...this.tasks.values()] });
   }

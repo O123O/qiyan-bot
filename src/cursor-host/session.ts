@@ -1,6 +1,7 @@
 import { AppError } from "../core/errors.ts";
 import type { CursorAgent, CursorModelSelection, CursorRun, CursorSdk, CursorStreamEvent } from "./sdk.ts";
 import { runTerminal, type CursorTerminal } from "./terminal.ts";
+import { CursorThinking } from "./thinking.ts";
 
 // One Cursor session: an `Agent` plus whichever run is live on it.
 //
@@ -8,13 +9,15 @@ import { runTerminal, type CursorTerminal } from "./terminal.ts";
 // a session IS, so the shapes core sees — accepted, completed, interrupted, with a uuid the
 // caller chose — stay the same and the dispatcher above never learns which it has.
 
+type CursorTask = { taskId: string; description?: string; model?: string; startedAt: number };
+
 export type CursorSessionEvent =
   | { type: "session/init"; sessionId: string; at: number; message: Record<string, unknown> }
   // Compaction happened — automatically, or because `summarize()` asked for it. QiYan drives
   // compaction through a tool and needs the boundary to know the command actually took effect.
   | { type: "session/compacted"; sessionId: string; at: number; trigger: string }
   // The live task set after any change, so a consumer never maintains its own counters.
-  | { type: "task/set"; sessionId: string; at: number; tasks: Array<{ taskId: string; description?: string; startedAt: number }> }
+  | { type: "task/set"; sessionId: string; at: number; tasks: CursorTask[] }
   | { type: "session/error"; sessionId: string; at: number; message: string }
   // For the operator's log only (see `LocalCursorHost`): something the session did on its own,
   // such as resuming a turn whose connection dropped. Not an error, and not forwarded as one.
@@ -233,7 +236,7 @@ export class CursorSession {
   // The live task set, keyed so a repeat report replaces rather than appends. The SDK's task
   // message carries no id of its own, so the key is its text — which is what distinguishes one
   // task from another in the only information the message provides.
-  private readonly tasks = new Map<string, { taskId: string; description?: string; startedAt: number }>();
+  private readonly tasks = new Map<string, CursorTask>();
   private readonly listeners = new Set<(event: CursorSessionEvent) => void>();
   private settling: Promise<void> | undefined;
   // Set by a stop or a close, so a turn whose connection dropped is not resumed after the owner
@@ -507,7 +510,9 @@ export class CursorSession {
     const run = await agent.summarize();
     // Drained so the summary message is seen and projected before this returns: the caller is
     // waiting for evidence that compaction actually happened, not for the request to be sent.
-    for await (const event of run.stream()) this.project(event);
+    const thinking = this.liveThinking();
+    for await (const event of run.stream()) this.project(event, thinking);
+    thinking.finish();
     await run.wait();
   }
 
@@ -849,6 +854,7 @@ export class CursorSession {
     // ended is remembered: a late repeat must not reopen it and hold off a handoff for good.
     const endedCalls = new Set<string>();
     const events = run.stream()[Symbol.asyncIterator]();
+    const thinking = this.liveThinking();
     let streamDone = false;
     try {
       for (;;) {
@@ -864,8 +870,9 @@ export class CursorSession {
           else if (!endedCalls.has(event.call_id)) openCalls.add(event.call_id);
         }
         onEvent();
-        this.project(event);
+        this.project(event, thinking);
       }
+      thinking.finish();
       return await Promise.race([run.wait().then((value) => ({ outcome: value })), gaveUp]);
     } finally {
       clearTimeout(timer);
@@ -876,7 +883,14 @@ export class CursorSession {
     }
   }
 
-  private project(event: CursorStreamEvent): void {
+  private liveThinking(): CursorThinking {
+    return new CursorThinking("live", text => {
+      this.emit({ type: "content/thinking", sessionId: this.options.sessionId, at: this.now, text });
+    });
+  }
+
+  private project(event: CursorStreamEvent, thinking: CursorThinking): void {
+    thinking.push(event, this.now);
     // Compaction, automatic or asked for. Only the completion is published: a boundary that has
     // not happened yet is not a boundary.
     if (event.type === "summary") {
@@ -891,15 +905,6 @@ export class CursorSession {
     }
     if (event.type === "task") {
       this.trackTask(event);
-      return;
-    }
-    if (event.type === "thinking") {
-      const text = typeof event.text === "string" ? event.text.trim() : "";
-      // An empty one is the model closing a thought, not starting one. Forwarding it would
-      // blank the status line between updates, which reads as the worker stopping -- measured,
-      // 2 of the 89 on that turn were empty, including the very last one before the answer.
-      if (text.length === 0) return;
-      this.emit({ type: "content/thinking", sessionId: this.options.sessionId, at: this.now, text });
       return;
     }
     if (event.type === "user") {
@@ -954,26 +959,27 @@ export class CursorSession {
   // diffs". The message shape is kept because the SDK declares it and this host pins no version.
   private trackTask(event: CursorStreamEvent): void {
     const text = typeof event.text === "string" ? event.text : "";
-    this.setTask(text || "task", text, typeof event.status === "string" ? event.status : "running");
+    this.setTask(text || "task", text, event.status, event.model);
   }
 
   private trackTaskCall(event: CursorStreamEvent): void {
     const callId = typeof event.call_id === "string" ? event.call_id : undefined;
     if (callId === undefined) return;
-    const args = event.args;
-    const description = typeof args === "object" && args !== null
-      && typeof (args as { description?: unknown }).description === "string"
-      ? (args as { description: string }).description
-      : "";
-    this.setTask(callId, description, typeof event.status === "string" ? event.status : "running");
+    const args = event.args as { description?: unknown; model?: unknown } | undefined;
+    this.setTask(callId, args?.description, event.status, args?.model);
   }
 
-  private setTask(key: string, description: string, status: string): void {
+  private setTask(key: string, label: unknown, status: unknown, selection: unknown): void {
     if (status === "completed" || status === "done" || status === "error" || status === "cancelled") {
       if (!this.tasks.delete(key)) return;
     } else {
-      if (this.tasks.has(key)) return;
-      this.tasks.set(key, { taskId: key, ...(description ? { description } : {}), startedAt: this.now });
+      // Repeated running frames can fill in the arguments of an earlier task.
+      const old = this.tasks.get(key);
+      const description = (typeof label === "string" && label.trim()) || old?.description;
+      const model = (typeof selection === "string" && selection.trim()) || old?.model;
+      if (old && old.description === description && old.model === model) return;
+      this.tasks.set(key, { taskId: key, startedAt: old?.startedAt ?? this.now,
+        ...(description ? { description } : {}), ...(model ? { model } : {}) });
     }
     this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [...this.tasks.values()] });
   }

@@ -44,6 +44,7 @@ import {
   failWorkerHistory,
   receiveWorkerEvent,
   receiveWorkerState,
+  receiveWorkerPending,
   reconcilePendingSends,
   removeOptimisticWorkerMessage,
   resetWorkerHistory,
@@ -53,6 +54,7 @@ import {
   type WorkerSnapshot,
   type WorkerStateEnvelope,
   type WorkerStreamState,
+  type WorkerTasks,
 } from "./worker-chat-stream";
 
 const QIYAN_LOGO = new URL("./favicon.png", import.meta.url).href;
@@ -168,7 +170,7 @@ function optionCells(session: Session): Array<{ name: string; label: string; val
     }];
   });
 }
-interface Msg { id?: string; turnId?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker" | "event"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; }
+interface Msg { optimistic?: boolean; id?: string; turnId?: string; body: string; completedAt?: number; terminalStatus?: string; role?: "you" | "assistant" | "worker" | "event"; at?: number; worker?: string; origin?: string; phase?: string; streaming?: boolean; }
 type FileResult = { kind: "dir"; path: string; entries: Array<{ name: string; type: "dir" | "file" | "other" }> } | { kind: "file"; path: string; content: string; truncated: boolean; encoding: string } | { error: string };
 interface GitStatus { branch: string; ahead: number; behind: number; staged: string[]; changes: string[]; untracked: string[] }
 type Preview = { path?: string; session?: string | null; mappingId?: string } & (
@@ -309,7 +311,7 @@ function escapeHtml(value: string): string {
 }
 
 const when = (m: Msg) => m.completedAt ?? m.at ?? 0;
-// The worker's rows keep the order the timeline gave them (native position, then arrival); the
+// The worker's rows keep the order the timeline gave them. The
 // panel's own cards (command output, errors) are slotted in by time without reordering those.
 function interleaveByTime(rows: Msg[], cards: Msg[]): Msg[] {
   const merged: Msg[] = [];
@@ -319,6 +321,31 @@ function interleaveByTime(rows: Msg[], cards: Msg[]): Msg[] {
     merged.push(row);
   }
   return card < cards.length ? [...merged, ...cards.slice(card)] : merged;
+}
+
+function TaskStatus({ tasks }: { tasks: WorkerTasks }) {
+  const summary = <>
+    <span className="tasks-spinner" aria-hidden="true" />
+    <span className="tasks-label" aria-live="polite">{describeWorkerTasks(tasks)}</span>
+  </>;
+  const title = tasks.descriptions.join("\n");
+  if (!tasks.subagents) return <div className="tasks-row" title={title}>{summary}</div>;
+  const count = Math.min(tasks.subagents, 32);
+  return <details className="agent-details">
+    <summary className="tasks-row" title={title}>{summary}</summary>
+    <ul>
+      {Array.from({ length: count }, (_, i) => {
+        const agent = tasks.agents?.[i];
+        // Older providers can mix background commands and agents in descriptions.
+        const label = agent?.description ?? (!tasks.agents && !tasks.background ? tasks.descriptions[i] : undefined);
+        return <li key={i}>
+          <span>{label || `Subagent ${i + 1}`}</span>
+          <strong>{agent?.model || "Model not reported"}</strong>
+        </li>;
+      })}
+      {tasks.subagents > count && <li>+{tasks.subagents - count} more</li>}
+    </ul>
+  </details>;
 }
 
 export function App() {
@@ -701,11 +728,17 @@ export function App() {
           const current = workerRef.current;
           if (!current || current.nickname !== m.nickname || current.requestId !== m.requestId || typeof m.subscriptionId !== "string") return;
           const acknowledged = acknowledgeWorkerSubscription(current, m.subscriptionId, typeof m.mappingId === "string" ? m.mappingId : "", {
-            resumed: m.resumed === true, replayGap: m.replayGap === true,
+            sharedPending: m.sharedPending === true, resumed: m.resumed === true, replayGap: m.replayGap === true,
             latestSeq: Number.isSafeInteger(m.latestSeq) ? m.latestSeq : undefined,
           });
+          if (acknowledged.sharedPending) pendingSendsRef.current.delete(workerPendingKey(acknowledged.nickname, acknowledged.mappingId));
           replaceWorker(acknowledged);
           if (acknowledged.reloadPending) void workerPageLoaderRef.current?.(m.nickname, m.subscriptionId);
+        } else if (m.type === "worker/pending") {
+          const current = workerRef.current;
+          if (!current) return;
+          const next = receiveWorkerPending(current, m);
+          if (next !== current) replaceWorker(next);
         } else if (m.type === "worker/event") {
           const current = workerRef.current;
           if (!current) return;
@@ -1037,9 +1070,11 @@ export function App() {
         ? active
         : beginWorkerSubscription(target, session?.provider ?? "codex", createBrowserUuid(), mappingId);
       const sentAt = Date.now();
-      const pendingKey = workerPendingKey(target, mappingId);
-      const queued = pendingSendsRef.current.get(pendingKey) ?? [];
-      pendingSendsRef.current.set(pendingKey, [...queued, { clientId: `to:web:${clientInputId}`, body, at: sentAt }]);
+      if (!timeline.sharedPending) {
+        const pendingKey = workerPendingKey(target, mappingId);
+        const queued = pendingSendsRef.current.get(pendingKey) ?? [];
+        pendingSendsRef.current.set(pendingKey, [...queued, { clientId: `to:web:${clientInputId}`, body, at: sentAt }]);
+      }
       replaceWorker(addOptimisticWorkerMessage(timeline, `to:web:${clientInputId}`, body, sentAt));
     } else if (inputDisplayMode === "ephemeral") {
       push(key, {
@@ -1077,7 +1112,7 @@ export function App() {
       setText((current) => { const next = current ? current : t; writeDraft(key, next); return next; });
     };
     try { const r = await api<{ ok: boolean; error?: string; clientUserMessageId?: string }>("/api/input", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: body, target, ...(clientInputId ? { clientInputId } : {}), ...(selected === null && redirect ? { echoInAssistant: true } : {}) }) });
-      if (!r.ok) { restore(); push(key, { role: "assistant", body: `[send failed: ${r.error ?? ""} — your message is back in the box]`, at: Date.now() }); }
+      if (!r.ok) { restore(); removeRejectedOptimisticMessage(); push(key, { role: "assistant", body: `[send failed: ${r.error ?? ""} — your message is back in the box]`, at: Date.now() }); }
       else if (composerTabRef.current === key) setText((current) => { writeDraft(key, current); return current; });
       else if (readDraft(key).trim() === t) writeDraft(key, ""); }
     catch (e) { removeRejectedOptimisticMessage(); restore(); push(key, { role: "assistant", body: `[send error: ${(e as { error?: string }).error ?? e} — your message is back in the box]`, at: Date.now() }); }
@@ -1463,7 +1498,9 @@ export function App() {
               const showSource = rendersMarkdown && sourceRows.has(rowKey);
               return <div key={rowKey} className={`msg ${m.role === "you" || m.role === "event" ? m.role : presentation?.className ?? ""}`}
                 onDoubleClick={relayWorker ? () => targetWorkerFromRelay(relayWorker) : undefined}>
-                <div className="when">{m.role === "you" ? "you" : m.role === "event"
+                <div className="when">{m.role === "you"
+                  ? m.optimistic ? liveWorker?.provider === "cursor" ? "you · Waiting for Cursor" : "you · Waiting for worker" : "you"
+                  : m.role === "event"
                   // Neither you nor the worker wrote this: its harness raised the prompt itself.
                   ? `notice · ${m.completedAt ? new Date(m.completedAt).toLocaleString() : ""}`
                   : m.role === "assistant"
@@ -1520,11 +1557,7 @@ export function App() {
             <span className="status-text">{plainStatusText(liveActivity.text)}</span>
             <span className="status-age">{describeAge(liveActivity.atMs, statusNow)}</span>
           </div>}
-          {workerTasks && <div className="tasks-row" aria-label={`${selected} background work`} aria-live="polite"
-            title={workerTasks.descriptions.join("\n")}>
-            <span className="tasks-spinner" aria-hidden="true" />
-            <span className="tasks-label">{describeWorkerTasks(workerTasks)}</span>
-          </div>}
+          {workerTasks && <TaskStatus key={liveWorker?.requestId} tasks={workerTasks} />}
           {workerSchedule && <div className="tasks-row schedule-row" aria-label={`${selected} scheduled prompts`} aria-live="polite">
             <span className="schedule-dot" aria-hidden="true" />
             <span className="tasks-label">{describeSchedule(workerSchedule, statusNow)}</span>

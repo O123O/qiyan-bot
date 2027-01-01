@@ -870,3 +870,90 @@ test("resuming a pending history read discards the previous socket's cache hints
   await next.until("reset-end");
   assert.equal(reads, 1);
 });
+
+test("agent models survive subscription and clear with the task state", { timeout: 5000 }, async t => {
+  const api = await fixture();
+  t.after(api.stop);
+  const tasks = (agents: object[]) => api.stream.handleNotification("local", "thread/tasks/updated", {
+    threadId: "thread", background: 0, subagents: agents.length, descriptions: [], agents,
+  });
+  tasks([{ description: "Check", model: "small", prompt: "private" }, { model: "large" }]);
+  const client = await connect(t, api);
+  await client.hello();
+  client.send({ type: "subscribe", conversation });
+  assert.deepEqual((await client.until("state")).tasks?.agents,
+    [{ description: "Check", model: "small" }, { model: "large" }]);
+  tasks([]);
+  assert.equal((await client.until("state")).tasks, undefined);
+});
+
+test("browser sends stay pending on native reconnect until the exact worker acknowledgement", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const phone = async () => {
+    const client = await connect(t, api);
+    await client.hello();
+    client.send({ type: "subscribe", conversation });
+    const rows = [];
+    for (;;) {
+      const message = await client.next();
+      if (message.type === "reset-end") return { client, rows };
+      if (message.type === "upsert" && message.row.state === "pending") rows.push(message.row.clientId);
+    }
+  };
+  const post = async (clientInputId: string, text = "queue") => fetch(api.base + "/api/input", {
+    method: "POST", headers: { cookie: "qiyan_web_token=" + api.token, "content-type": "application/json" },
+    body: JSON.stringify({ text, clientInputId, target: "mobile" }),
+  });
+  const { client } = await phone();
+  const first = randomUUID(), second = randomUUID();
+  const stamp = "to:web:" + first;
+  assert.equal((await post(first)).status, 200);
+  assert.equal((await post(second)).status, 200);
+  const resumed = await phone();
+  assert.deepEqual(resumed.rows.sort(), [stamp, "to:web:" + second].sort());
+  assert.equal((await client.until("upsert")).row.clientId, stamp);
+  api.stream.handleNotification("local", "item/completed", {
+    ...params, item: { type: "userMessage", id: first, clientId: stamp, content: [{ type: "text", text: "queue" }] },
+  });
+  assert.equal((await resumed.client.until("remove")).id, "pending:" + stamp);
+  assert.equal((await resumed.client.until("upsert")).row.state, "complete");
+  assert.equal((await post(randomUUID(), "reject")).status, 400);
+  assert.deepEqual((await phone()).rows, ["to:web:" + second]);
+  api.stream.handleNotification("local", "item/completed", {
+    ...params, item: { type: "agentMessage", id: "late", phase: "commentary", text: "Not confirmed",
+      unsettledClientId: "to:web:" + second },
+  });
+  assert.deepEqual((await phone()).rows, []);
+  assert.equal((await post(randomUUID())).status, 200);
+  api.worker.mapping_id = "new";
+  api.notify();
+  assert.deepEqual((await phone()).rows, []);
+});
+
+test("a recent identical message from before the send cannot acknowledge it on refresh", { timeout: 5000 }, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  const at = Date.now() - 5000;
+  const clientId = randomUUID();
+  const request = await fetch(api.base + "/api/input", {
+    method: "POST", headers: { cookie: "qiyan_web_token=" + api.token, "content-type": "application/json" },
+    body: JSON.stringify({ clientInputId: clientId, target: "mobile", text: "queue" }),
+  });
+  assert.equal(request.status, 200);
+  api.reads.readWorkerTurns = async () => ({
+    messages: [{ id: "u:old", role: "you", turnId: "old", completedAt: at, body: "queue",
+      turnOrder: 1, itemOrder: 0, terminalStatus: "completed" }],
+    openTurnIds: [], terminalTurnIds: [], hasOlder: false,
+  });
+  const client = await connect(t, api);
+  await client.hello();
+  client.send({ type: "subscribe", conversation });
+  const ids = [];
+  for (;;) {
+    const event = await client.next();
+    if (event.type === "reset-end") break;
+    if (event.type === "upsert") ids.push(event.row.id);
+  }
+  assert.deepEqual(ids, ["u:old", "pending:to:web:" + clientId]);
+});

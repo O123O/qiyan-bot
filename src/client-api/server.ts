@@ -5,7 +5,8 @@ import type { WebSocket } from "ws";
 import { APP_VERSION } from "../version.ts";
 import type { WebServerOptions } from "../webui/web-server.ts";
 import { listSessions, type WebSessionSummary } from "../webui/web-reads.ts";
-import type { ConversationObserver, WebEvent } from "../webui/web-bus.ts";
+import type { ConversationObserver, WebEvent, WorkerSubscription } from "../webui/web-bus.ts";
+import type { WorkerHistoryMessage } from "../webui/worker-history-reader.ts";
 import type { WorkerChatEvent } from "../webui/worker-stream.ts";
 import {
   command,
@@ -18,9 +19,10 @@ import {
   type Summary,
   type Row,
 } from "./protocol.ts";
-import { Timeline, keyOf, ownerOrder, transmit, type Target, type Pending } from "./timeline.ts";
+import { Timeline, keyOf, ownerOrder, transmit, type Target, Pending } from "./timeline.ts";
 import { workerStatus } from "./worker-status.ts";
 
+type Submission = Awaited<ReturnType<WebServerOptions["submitInput"]>>;
 type Alert = Extract<Event, { type: "attention" }>;
 const retention = 30 * 60 * 1000;
 const qiyan: Conversation = { kind: "qiyan" };
@@ -323,13 +325,42 @@ export class ClientApi implements ConversationObserver {
     const id = key(target);
     let queue = this.pending.get(id);
     if (!queue) {
-      queue = new Map();
+      queue = new Pending();
       this.pending.set(id, queue);
     }
     return queue;
   }
+  private browserTarget(subscription: WorkerSubscription): Target {
+    const { nickname, endpointId, threadId, mappingId } = subscription;
+    return { conversation: worker(nickname), endpoint: endpointId, thread: threadId, mapping: mappingId };
+  }
+  reconcileBrowserHistory(subscription: WorkerSubscription, messages: WorkerHistoryMessage[]) {
+    const target = this.browserTarget(subscription);
+    const queue = this.pending.get(key(target));
+    if (!queue?.size) return;
+    let recovered = false;
+    for (const row of messages) {
+      if (row.role !== "you") continue;
+      const match = queue.match(row.id, row.clientId, row.body, row.completedAt);
+      if (match) {
+        this.ack(target, match);
+        recovered = true;
+      }
+    }
+    // A missed live event also left open phones without the confirmed row.
+    if (recovered) for (const t of this.timelines.values()) if (key(t.target) === key(target)) t.refresh("merge");
+  }
+  replayPending(subscription: WorkerSubscription) {
+    const queue = this.pending.get(key(this.browserTarget(subscription)));
+    if (!queue) return;
+    for (const [clientId, row] of queue)
+      this.deps.bus.publishPending(subscription, clientId, { body: row.body, at: row.at! }, subscription.subscriptionId);
+  }
   private ack(target: Target, clientId: string) {
     if (!this.pending.get(key(target))?.delete(clientId)) return;
+    if (target.conversation.kind === "worker") this.deps.bus.publishPending({
+      nickname: target.conversation.nickname, endpointId: target.endpoint, threadId: target.thread, mappingId: target.mapping,
+    }, clientId);
     for (const t of this.timelines.values()) if (key(t.target) === key(target)) t.remove("pending:" + clientId);
     this.releaseQueue(target);
   }
@@ -382,6 +413,8 @@ export class ClientApi implements ConversationObserver {
       const { conversation } = target;
       if ("item" in event && event.item.type === "user-message" && event.item.clientId)
         this.ack(target, event.item.clientId);
+      if (event.kind === "item-completed" && event.item.type === "agent-message" && event.item.unsettledClientId)
+        this.ack(target, event.item.unsettledClientId);
       const id = key(target);
       const canPreview = event.kind === "item-completed" || event.kind === "turn-completed";
       const result = this.results.worker(
@@ -432,34 +465,45 @@ export class ClientApi implements ConversationObserver {
   private owner(row: Row) {
     for (const t of this.timelines.values()) if (t.target.conversation.kind === "qiyan") t.message(row);
   }
-  private sending = new Map<string, { conversation: string; text: string; result: Promise<ReturnType<typeof ok>> }>();
+  private sending = new Map<string, { conversation: string; text: string; echo: boolean; result: Promise<Submission> }>();
   private async send(conversation: Conversation, body: unknown) {
     const parsed = sendBody.safeParse(body);
     if (!parsed.success) return invalid();
     const { clientId, text } = parsed.data;
+    const result = await this.sendInput(conversation, clientId, text);
+    return result.ok ? ok({ ok: true }) : fail(400, "invalid", "Message rejected.");
+  }
+  // The browser has a different HTTP response format but shares admission, in-flight
+  // retries and the pending queue with native clients.
+  async sendInput(conversation: Conversation, clientId: string, text: string, echo = false): Promise<Submission> {
     // The provider may acknowledge a row before submitInput resolves. The pending
     // queue therefore cannot tell a retry whether the first HTTP request succeeded.
     const active = this.sending.get(clientId);
-    if (active) return active.conversation === keyOf(conversation) && active.text === text ? active.result : invalid();
-    const result = this.submit(conversation, clientId, text).finally(() => this.sending.delete(clientId));
-    this.sending.set(clientId, { conversation: keyOf(conversation), text, result });
+    if (active) return active.conversation === keyOf(conversation) && active.text === text && active.echo === echo
+      ? active.result : { ok: false, error: "Message ID already in use." };
+    const result = this.submit(conversation, clientId, text, echo).finally(() => this.sending.delete(clientId));
+    this.sending.set(clientId, { conversation: keyOf(conversation), text, echo, result });
     return result;
   }
-  private async submit(conversation: Conversation, clientId: string, text: string) {
+  private async submit(conversation: Conversation, clientId: string, text: string, echo: boolean): Promise<Submission> {
     const mention = conversation.kind === "qiyan" && /^@([a-z0-9][a-z0-9_-]{0,63})\s+([\s\S]+)$/.exec(text.trim());
     const redirect = mention && this.resolve(worker(mention[1]!));
     const target = conversation.kind === "worker" ? this.resolve(conversation) : redirect || undefined;
     const nickname = target?.conversation.kind === "worker" ? target.conversation.nickname : undefined;
     const content = redirect && mention ? mention[2]! : text.trim();
-    const previous = this.deps.reads.previousWebInput?.(clientId, content, nickname, !!redirect);
-    if (previous !== undefined) return previous ? ok({ ok: true }) : fail(400, "invalid", "Message rejected.");
-    const at = Date.now();
+    if (conversation.kind === "worker" && !target) return { ok: false, error: "Unknown worker." };
     const stamp = "to:web:" + clientId;
+    const duplicate = (matches: boolean): Submission => matches
+      ? { ok: true, ...(target ? { clientUserMessageId: stamp } : {}) }
+      : { ok: false, error: "Message rejected." };
+    const previous = this.deps.reads.previousWebInput?.(clientId, content, nickname, echo || !!redirect);
+    if (previous !== undefined) return duplicate(previous);
+    const at = Date.now();
     if (target) {
       this.targets.set(keyOf(target.conversation), target);
       const queue = this.pendingFor(target);
       const queued = queue.get(stamp);
-      if (queued) return queued.body === content ? ok({ ok: true }) : invalid();
+      if (queued) return duplicate(queued.body === content);
       if (queue.size >= 20) this.ack(target, queue.keys().next().value!);
       const row: Row = {
         id: "pending:" + stamp,
@@ -471,13 +515,16 @@ export class ClientApi implements ConversationObserver {
         clientId: stamp,
       };
       queue.set(stamp, row);
+      this.deps.bus.publishPending({
+        nickname: nickname!, endpointId: target.endpoint, threadId: target.thread, mappingId: target.mapping,
+      }, stamp, { body: content, at });
       for (const t of this.timelines.values()) if (key(t.target) === key(target)) t.put(row);
     }
-    let accepted = false;
+    let result: Submission | undefined;
     try {
-      accepted = (await this.deps.submitInput(content, nickname, clientId, !!redirect)).ok;
+      result = await this.deps.submitInput(content, nickname, clientId, echo || !!redirect);
     } finally {
-      if (!accepted && target) {
+      if (!result?.ok && target) {
         this.ack(target, stamp);
         for (const t of this.timelines.values())
           if (key(t.target) === key(target)) {
@@ -492,7 +539,7 @@ export class ClientApi implements ConversationObserver {
           }
       }
     }
-    if (!accepted) return fail(400, "invalid", "Message rejected.");
+    if (!result.ok) return result;
     if (conversation.kind === "qiyan") {
       const id = "web:" + clientId;
       this.owner({
@@ -505,7 +552,7 @@ export class ClientApi implements ConversationObserver {
         state: "complete",
       });
     }
-    return ok({ ok: true });
+    return result;
   }
   async http(method: string, url: URL, body: unknown, access: "owner" | "control" | "read" = "control", sink?: DownloadSink) {
     try {

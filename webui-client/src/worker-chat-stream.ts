@@ -1,7 +1,7 @@
 export type WorkerProvider = "codex" | "claude" | string;
 
 // A row's place in its native record, as the history reader orders it. Live-only rows have none
-// until a history page carries them; they follow every positioned row, in arrival order.
+// until a history page carries them. Keep their place relative to rows already seen live.
 export type WorkerRowPosition = readonly [completedAt: number, turnOrder: number, itemOrder: number];
 
 export interface WorkerChatMessage {
@@ -42,11 +42,18 @@ export type WorkerChatEvent =
 
 // State, not history: only the newest means anything. Sent outside the numbered stream and re-sent
 // by the server on every (re)subscribe.
+export interface WorkerTasks {
+  background: number;
+  subagents: number;
+  descriptions: string[];
+  agents?: { description?: string; model?: string }[];
+}
+
 export type WorkerStateEvent =
   // Claude's own background work, shown as a live indicator beside the composer rather
   // than as conversation. Providers that report none simply never send this.
   // `schedules`/`nextScheduledAt`: prompts the worker scheduled for itself, and when the next is due.
-  | { kind: "tasks-updated"; background: number; subagents: number; descriptions: string[]; schedules?: number; nextScheduledAt?: number }
+  | (WorkerTasks & { kind: "tasks-updated"; schedules?: number; nextScheduledAt?: number })
   | { kind: "status-updated"; turnId: string; text: string; atMs?: number };
 
 export interface WorkerEventEnvelope {
@@ -67,6 +74,15 @@ export interface WorkerStateEnvelope {
   requestId: string;
   subscriptionId: string;
   event: WorkerStateEvent;
+}
+
+export interface WorkerPendingEnvelope {
+  type: "worker/pending";
+  nickname: string;
+  requestId: string;
+  subscriptionId: string;
+  clientId: string;
+  message?: { body: string; at: number };
 }
 
 export interface WorkerSnapshot {
@@ -96,8 +112,9 @@ export interface WorkerStreamState {
   provider: WorkerProvider;
   requestId: string;
   subscriptionId?: string;
+  sharedPending?: boolean;
   lastSeq: number;
-  // Rows in display order: positioned rows by their native position, then live-only rows by arrival.
+  // Rows in display order. The next history merge uses this order for rows outside its page.
   messages: WorkerChatMessage[];
   arrivals: number;
   // The newest page must be (re)read: a new subscription, a replay gap or a stream discontinuity.
@@ -116,7 +133,7 @@ export interface WorkerStreamState {
   reloadFailures: number;
   // Live count of the work Claude started for itself. Session-scoped, not turn-scoped: it
   // outlives the turn that began it, so it is not part of the message list.
-  tasks?: { background: number; subagents: number; descriptions: string[] };
+  tasks?: WorkerTasks;
   // Prompts the worker scheduled for itself: between them it is waiting, not stopped.
   schedule?: { count: number; nextAt?: number };
   // What the worker says it is doing right now, and which turn is saying it. ONE line, replaced
@@ -167,11 +184,17 @@ export function acknowledgeWorkerSubscription(
   state: WorkerStreamState,
   subscriptionId: string,
   mappingId = state.mappingId,
-  replay: { resumed?: boolean; replayGap?: boolean; latestSeq?: number } = {},
+  replay: { resumed?: boolean; replayGap?: boolean; latestSeq?: number; sharedPending?: boolean } = {},
 ): WorkerStreamState {
   // The server re-sends the current status line and task counts after this reply; whatever the
   // panel held may have ended while it was away.
   const { status: _status, tasks: _tasks, schedule: _schedule, ...base } = state;
+  // A reconnect can miss a withdrawal, even when the sequenced transcript has no gap.
+  // Servers that own the queue always resend the outstanding rows after subscribing.
+  if (replay.sharedPending) {
+    base.sharedPending = true;
+    base.messages = state.messages.filter((message) => !message.optimistic);
+  } else delete base.sharedPending;
   if (mappingId !== state.mappingId) {
     return {
       ...base, mappingId, subscriptionId, lastSeq: 0, messages: [],
@@ -186,7 +209,7 @@ export function acknowledgeWorkerSubscription(
   // A new subscription numbers from 1 again: no seq this panel holds means anything against it.
   return {
     ...base, subscriptionId, lastSeq: 0,
-    messages: state.messages.map((message) => message.seq === 0 ? message : { ...message, seq: 0 }),
+    messages: base.messages.map((message) => message.seq === 0 ? message : { ...message, seq: 0 }),
     reloadPending: true, replacePending: true, replaceAll: true, missedDuringRead: true,
   };
 }
@@ -217,6 +240,16 @@ export function addOptimisticWorkerMessage(state: WorkerStreamState, clientId: s
   };
   const messages = state.messages.filter((candidate) => candidate.clientId !== clientId);
   return { ...state, arrivals, messages: capMessages([...messages, message]) };
+}
+
+export function receiveWorkerPending(state: WorkerStreamState, envelope: WorkerPendingEnvelope): WorkerStreamState {
+  if (envelope.nickname !== state.nickname || envelope.requestId !== state.requestId
+    || envelope.subscriptionId !== state.subscriptionId) return state;
+  const { clientId, message } = envelope;
+  if (!message) return removeOptimisticWorkerMessage(state, clientId);
+  // Either the sending tab already drew its bubble or a history read confirmed the ID.
+  if (state.messages.some((row) => row.clientId === clientId)) return state;
+  return addOptimisticWorkerMessage(state, clientId, message.body, message.at);
 }
 
 export function removeOptimisticWorkerMessage(state: WorkerStreamState, clientId: string): WorkerStreamState {
@@ -266,11 +299,24 @@ function comparePosition(left: WorkerRowPosition, right: WorkerRowPosition): num
   return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
 }
 
-function compareMessages(left: WorkerChatMessage, right: WorkerChatMessage): number {
-  if (left.pos && right.pos) return comparePosition(left.pos, right.pos) || left.arrival - right.arrival;
-  if (left.pos) return -1;
-  if (right.pos) return 1;
-  return left.arrival - right.arrival;
+function orderMessages(messages: WorkerChatMessage[], previousArrivals: number): WorkerChatMessage[] {
+  // A partial history page positions only the end of a long live turn. Keep the
+  // unpositioned prefix ahead of every previously visible row that followed it.
+  // In particular, a queued send may have moved to a later turn in history.
+  const positioned = messages.filter(m => m.pos);
+  positioned.sort((a, b) => comparePosition(a.pos!, b.pos!) || a.arrival - b.arrival);
+  const rank = new Map(positioned.map((message, index) => [message, index]));
+  const before: WorkerChatMessage[][] = Array.from({ length: positioned.length + 1 }, () => []);
+  let anchor = positioned.length;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (!message.pos) before[anchor]!.push(message);
+    // Rows first discovered by this read have no prior display order.
+    else if (message.arrival <= previousArrivals) anchor = Math.min(anchor, rank.get(message)!);
+  }
+  const ordered: WorkerChatMessage[] = [];
+  for (const [i, message] of positioned.entries()) ordered.push(...before[i]!.reverse(), message);
+  return ordered.concat(before[positioned.length]!.reverse());
 }
 
 function capMessages(messages: WorkerChatMessage[]): WorkerChatMessage[] {
@@ -390,7 +436,8 @@ export function receiveWorkerState(state: WorkerStreamState, envelope: WorkerSta
   return {
     ...rest,
     ...(event.background === 0 && event.subagents === 0 ? {} : {
-      tasks: { background: event.background, subagents: event.subagents, descriptions: event.descriptions },
+      tasks: { background: event.background, subagents: event.subagents, descriptions: event.descriptions,
+        ...(event.agents ? { agents: event.agents } : {}) },
     }),
     ...(event.schedules === undefined || event.schedules <= 0 ? {} : {
       schedule: { count: event.schedules, ...(event.nextScheduledAt === undefined ? {} : { nextAt: event.nextScheduledAt }) },
@@ -454,12 +501,14 @@ export function applyWorkerSnapshot(state: WorkerStreamState, snapshot: WorkerSn
       return message.streaming && message.seq > 0 && open.has(message.turnId);
     });
   }
-  const resetCursor = !state.historyLoaded || !newest || replaceAll;
+  // A gap can discard live-only rows outside the newest page. Restart paging at
+  // its boundary so scrolling can recover them even if we previously hit the top.
+  const resetCursor = !state.historyLoaded || !newest || replacing;
   // A status line whose turn the replacing page shows finished lost its turn-completed.
   const { status: _ended, ...withoutStatus } = state;
   const base = replacing && state.status && snapshot.terminalTurnIds.includes(state.status.turnId) ? withoutStatus : state;
   return {
-    ...base, arrivals, messages: capMessages(messages.sort(compareMessages)),
+    ...base, arrivals, messages: capMessages(orderMessages(messages, state.arrivals)),
     replacePending: replacing ? false : state.replacePending,
     replaceAll: replacing ? false : state.replaceAll,
     reloadFailures: newest ? 0 : state.reloadFailures,

@@ -125,8 +125,13 @@ and the browser inserts the row by that position -- not by when the upsert arriv
 - Every history row carries an **absolute** position in its record: the byte offset (Codex, Claude),
   the entry index counted from the start of the file (Pi), or the store's own sequence (Cursor).
   Never a position counted from the end, which shifts as the record grows.
-- A row with a history position sorts by it. A live-only row (not yet seen in any history read)
-  follows every positioned row, in arrival order.
+- A row with a history position sorts by it. When a long turn ends, the newest page can
+  cover only the last part of the turn. Keep earlier live rows in order immediately before
+  the earliest history position among their former successors. A queued send that moves
+  to the next turn therefore cannot drag earlier rows past the reply. Live rows with no such neighbour
+  stay at the end in arrival order. Rows first discovered in history cannot establish
+  that relationship. After a sequence gap, restart pagination at the replacement page
+  so older messages can be recovered even if the previous cursor was exhausted.
 - Within the range a snapshot covers, the snapshot's order wins: a live row it contains takes its
   position from it.
 - Ties are broken by position or arrival, **never by key** (keys are random strings; `:10` sorts
@@ -161,14 +166,20 @@ into one upsert inside the buffer.
 
 ### 4. The owner's sends
 
-The browser shows a send immediately as a pending row keyed by its `clientId`, and drops it when a
-row with that `clientId` arrives. That is the only client-side matching, and it is exact.
+The sending tab draws an optimistic row immediately. A server advertising `sharedPending` on
+`worker/subscribed` supplies the same queue to every browser panel and native subscriber.
+After subscription or resume, the browser drops stale optimistic rows and receives current
+`worker/pending` frames, one per outstanding send. A frame with a message adds a bubble by
+`clientId`. A frame without a message removes only that optimistic bubble. Confirmed history wins.
+These frames use the current subscription and request IDs and consume no replay slots. The server
+also checks the newest history page for a missed acknowledgment. See
+[the client API design](client-api-design.md) for the queue limits and fallback matching rules.
 
 Each runtime stamps the clientId on the owner rows it sent. The one place that cannot is a Cursor run
 the SDK resumed after a dropped stream, whose prompt the store does not record. There is no stored
 owner row to stamp: the prompt exists only as the live row the runtime emitted, with its clientId,
-and on reload it is absent (§7). Nothing matches text in the
-browser, and nothing matches across workers.
+and on reload it is absent (§7). With shared pending enabled the browser matches only by ID.
+Older servers retain the sending tab's local fallback. Nothing matches across workers.
 
 ### 5. History read cost
 

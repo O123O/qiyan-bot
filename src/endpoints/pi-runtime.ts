@@ -136,6 +136,7 @@ interface ThreadState {
   agentStarted: boolean;
   // mypi's status lines (`schedule`, `tasks`), as last set: non-empty ones keep the process running.
   statuses: Map<string, string>;
+  agents: Map<string, { description?: string; model?: string }>;
   // QiYan `/goal` commands in flight: what mypi notifies meanwhile is their answer, not news.
   ownCommands: number;
   // Whether this process has mypi (its `/goal` command), learned when it starts.
@@ -748,6 +749,9 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     const schedule = scheduleOf(state);
     this.emit("thread/tasks/updated", {
       threadId, background: activity?.backgroundTasks ?? 0, subagents: activity?.subagents ?? 0, descriptions: [],
+      // The status count and the child entry can arrive in either order. Never
+      // guess which child ended when the two snapshots are out of step.
+      ...(activity?.subagents && state.agents.size === activity.subagents ? { agents: [...state.agents.values()] } : {}),
       ...(schedule ? { schedules: schedule.count, ...(schedule.nextAt === undefined ? {} : { nextScheduledAt: schedule.nextAt }) } : {}),
     });
   }
@@ -861,6 +865,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     state.process = pi;
     // mypi sets its status lines again as the session starts.
     state.statuses.clear();
+    state.agents.clear();
     try {
       // Several steers sent during one tool call arrive together rather than one per step.
       await pi.request({ type: "set_steering_mode", mode: "all" });
@@ -950,6 +955,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
       state.steers = [];
       state.steeringQueued = 0;
       state.statuses.clear();
+      state.agents.clear();
     } else if (!ownedTurn) {
       return;
     }
@@ -1123,6 +1129,22 @@ export class PiRuntime implements ManagedAppServerEndpoint {
           if (data?.self === true && typeof data.turnId === "string") state.pendingSelf = data.turnId;
           return;
         }
+        if (entry?.type === "custom" && entry.customType === "mypi-agent") {
+          const child = entry.data as Record<string, unknown> | undefined;
+          if (child?.owner !== threadId || typeof child.id !== "string" || !child.id) return;
+          const { id, status, model, label } = child;
+          if (status === "queued" || status === "running") {
+            const previous = state.agents.get(id);
+            const detail = {
+              ...(typeof label === "string" ? { description: label } : {}),
+              ...(typeof model === "string" ? { model } : {}),
+            };
+            if (previous && previous.description === detail.description && previous.model === detail.model) return;
+            state.agents.set(id, detail);
+          } else if (!state.agents.delete(id)) return;
+          if (activityOf(state)?.subagents === state.agents.size && state.agents.size) this.publishTasks(threadId, state);
+          return;
+        }
         if (entry?.type === "custom" && entry.customType === GOAL_ENTRY) {
           const goal = parseGoal(entry.data);
           state.goalVersion += 1;
@@ -1138,6 +1160,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
           const before = state.statuses.get(event.statusKey) ?? "";
           if (text.length > 0) state.statuses.set(event.statusKey, text); else state.statuses.delete(event.statusKey);
           if (event.statusKey === "tasks" && before !== text) {
+            if (!activityOf(state)?.subagents) state.agents.clear();
             this.publishTasks(threadId, state);
             this.publishActivity(threadId, state);
           }
@@ -1344,7 +1367,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
     return {
       cwd, busy: 0, items: [], ordinal: 0, userMessages: 0, customs: 0, compactions: new Map(), steers: [], steeringQueued: 0,
       thinking: "", statusAt: Number.NEGATIVE_INFINITY, losses: [], goalVersion: 0, placed: new Map(),
-      selfTurn: false, agentStarted: false, statuses: new Map(), ownCommands: 0,
+      selfTurn: false, agentStarted: false, statuses: new Map(), agents: new Map(), ownCommands: 0,
       usage: { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0 },
       ...(threadSource === undefined ? {} : { threadSource }),
     };

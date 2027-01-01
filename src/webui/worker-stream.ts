@@ -4,7 +4,7 @@ import type { WebBus } from "./web-bus.ts";
 export type WorkerChatItem =
   // selfStarted: a prompt neither you nor the worker wrote (mypi's own message); shown as a notice.
   | { type: "user-message"; id: string; clientId?: string; selfStarted?: true; text: string }
-  | { type: "agent-message"; id: string; text: string; phase?: string };
+  | { type: "agent-message"; id: string; text: string; phase?: string; unsettledClientId?: string };
 
 export type WorkerChatEvent =
   | { kind: "stream-discontinuity" }
@@ -16,7 +16,7 @@ export type WorkerChatEvent =
   // than as conversation. Absent for providers that report no such work.
   // `schedules`/`nextScheduledAt`: prompts the worker scheduled for itself (mypi's), and when the
   // next is due. Absent for providers that have none.
-  | { kind: "tasks-updated"; background: number; subagents: number; descriptions: string[]; schedules?: number; nextScheduledAt?: number }
+  | { kind: "tasks-updated"; background: number; subagents: number; descriptions: string[]; agents?: { description?: string; model?: string }[]; schedules?: number; nextScheduledAt?: number }
   // What the worker says it is doing, right now. Replaces whatever stood there before: this is
   // a status, not a message, and only the newest one means anything. It is never stored and
   // never delivered to chat -- it exists so a turn spent in tool calls does not read as dead.
@@ -56,7 +56,9 @@ function mapItem(value: unknown): WorkerChatItem | undefined {
   }
   if (item.type === "agentMessage" && typeof item.text === "string") {
     const phase = string(item.phase);
-    return { type: "agent-message", id, text: item.text, ...(phase ? { phase } : {}) };
+    const unsettledClientId = string(item.unsettledClientId);
+    return { type: "agent-message", id, text: item.text, ...(phase ? { phase } : {}),
+      ...(unsettledClientId ? { unsettledClientId } : {}) };
   }
   return undefined;
 }
@@ -70,10 +72,19 @@ export function normalize(method: string, params: Record<string, unknown>): Work
     const descriptions = Array.isArray(params.descriptions)
       ? params.descriptions.filter((entry): entry is string => typeof entry === "string")
       : [];
+    // Keep labels and models together even if one is absent. Never forward
+    // provider task objects (they can include prompts and workspace paths).
+    const agents = Array.isArray(params.agents) ? params.agents.slice(0, Math.min(32, subagents)).map(value => {
+      const agent = record(value);
+      const description = string(agent?.description)?.trim().slice(0, 256);
+      const model = string(agent?.model)?.trim().slice(0, 128);
+      return { ...(description ? { description } : {}), ...(model ? { model } : {}) };
+    }) : [];
     const schedules = number(params.schedules) ?? 0;
     const nextScheduledAt = number(params.nextScheduledAt);
     return {
       kind: "tasks-updated", background, subagents, descriptions,
+      ...(agents.length ? { agents } : {}),
       ...(schedules > 0 ? { schedules, ...(nextScheduledAt === undefined ? {} : { nextScheduledAt }) } : {}),
     };
   }

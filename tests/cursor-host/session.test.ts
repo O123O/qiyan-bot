@@ -9,6 +9,7 @@ import { LocalCursorHost } from "../../src/cursor-host/host.ts";
 import type { CursorAgent, CursorRun, CursorRunResult, CursorSdk, CursorStreamEvent, SteerAckOutcome } from "../../src/cursor-host/sdk.ts";
 import type { LocalAgentStoreLike } from "../../src/cursor-host/history.ts";
 import type { CursorSessionEvent } from "../../src/cursor-host/session.ts";
+import { CursorThinking } from "../../src/cursor-host/thinking.ts";
 
 class FakeRun implements CursorRun {
   readonly steers: string[] = [];
@@ -1415,6 +1416,45 @@ test("what the model says it is doing is forwarded while it is doing it", async 
     ["**Analyzing Mismatch Script**\n\nreading the first 260 lines"]);
 });
 
+test("long Cursor status streams update at a bounded rate and flush the final text once", () => {
+  const updates: string[] = [];
+  const thinking = new CursorThinking("live", text => updates.push(text));
+  const first = "Checking the file and comparing the results";
+  thinking.push({ type: "thinking", text: "Checking" }, 0);
+  thinking.push({ type: "thinking", text: first.slice(8) }, 500);
+  thinking.push({ type: "thinking", text: " with" }, 600);
+  thinking.push({ type: "thinking", text: " yesterday" }, 700);
+  assert.deepEqual(updates, [first]);
+  thinking.push({ type: "thinking", text: "." }, 1000);
+  thinking.push({ type: "thinking", text: "" }, 1001);
+  thinking.finish();
+  assert.deepEqual(updates, [first, first + " with yesterday."]);
+  thinking.push({ type: "thinking", text: "a".repeat(2047) + "📁" }, 2000);
+  thinking.finish();
+  assert.equal(updates.at(-1), "a".repeat(2047));
+});
+
+test("a burst of Cursor thinking fragments produces one readable status, preserving spaces and split words", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "go");
+  const run = fake.agents[0]!.runs[0]!;
+  const statuses = () => events.filter(event => event.type === "content/thinking").map(event => event.text);
+  for (const text of ["Check", "ing", " ", "the", " file", "."]) run.push({ type: "thinking", text });
+  await tick();
+  assert.deepEqual(statuses(), []);
+  run.push({ type: "thinking", text: "", thinking_duration_ms: 100 });
+  await tick();
+  assert.deepEqual(statuses(), ["Checking the file."]);
+  run.push({ type: "thinking", text: "Next" });
+  run.push({ type: "tool_call", call_id: "c", name: "read", status: "running" });
+  run.push({ type: "thinking", text: "Final" });
+  run.push({ type: "thinking", text: " check" });
+  run.settle();
+  await tick();
+  assert.deepEqual(statuses(), ["Checking the file.", "Next", "Final check"]);
+});
+
 // `SDKTaskMessage` is declared, and measured over every run of a real worker -- 1342 events --
 // it NEVER arrives: 0 messages of type "task", while 18 `tool_call` frames named "task" do. So
 // the subagent count this host published was always zero and the panel's indicator was dead.
@@ -2040,4 +2080,47 @@ test("an error that merely mentions an abort is not taken for a dropped connecti
   assert.equal(agent().resumes.length, 0);
   assert.deepEqual(agent().sent, ["hello"]);
   assert.equal((completions(events)[0] as unknown[])[1], "failed");
+});
+
+test("Cursor task details keep a late model paired with its description without exposing prompts", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "t", "go");
+  const run = fake.agents[0]!.runs[0]!;
+  const call = (id: string, args: object, status = "running") =>
+    run.push({ type: "tool_call", name: "task", call_id: id, status, args });
+  call("a", { description: "Review", prompt: "private" });
+  call("b", { model: "second" });
+  call("a", { model: "first" });
+  call("a", { model: "first" });
+  call("b", {}, "completed");
+  await tick();
+  const sets = events.filter(e => e.type === "task/set");
+  assert.equal(sets.length, 4);
+  assert.deepEqual(sets.at(-1)!.tasks.map(({ startedAt, ...rest }) => rest),
+    [{ taskId: "a", description: "Review", model: "first" }]);
+  run.settle();
+});
+
+test("an open task does not delay run.steer or pause the parent stream while Cursor decides", async () => {
+  const { host: cursor, fake, events } = host();
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "start");
+  const run = fake.agents[0]!.runs[0]!;
+  run.push({ type: "tool_call", call_id: "child", name: "task", status: "running", args: { description: "Review" } });
+  await until(() => events.some(e => e.type === "task/set" && e.tasks.length === 1));
+  let answer!: () => void;
+  run.steer = (text) => new Promise(resolve => {
+    run.steers.push(text);
+    answer = () => resolve("complete_delivered");
+  });
+  const pending = cursor.steer("s1", "change plans");
+  await until(() => run.steers.length === 1);
+  run.push({ type: "assistant", message: { role: "assistant", content: "Progress" } });
+  await until(() => events.some(e => e.type === "content/assistant"));
+  assert.deepEqual(run.steers, ["change plans"]);
+  assert.equal(run.cancelled, false);
+  answer();
+  assert.deepEqual(await pending, { outcome: "delivered" });
+  run.settle();
 });

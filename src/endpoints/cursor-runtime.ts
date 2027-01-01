@@ -499,7 +499,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // ends the process.
       void request.then(
         (answer) => { this.settleLateSteer(threadId, running, clientId, text, answer); },
-        (error: unknown) => { this.lateSteerUnconfirmed(threadId, text, error instanceof Error ? error.message : String(error)); },
+        (error: unknown) => { this.lateSteerUnconfirmed(threadId, clientId, text, error instanceof Error ? error.message : String(error)); },
       ).catch(() => undefined);
       if (confirmOnly) {
         throw new AppError("OPERATION_UNCERTAIN",
@@ -560,17 +560,17 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       if (clientId !== undefined && answer.followUpTurnId !== undefined) remember(state.followUpIds, answer.followUpTurnId, clientId);
       return;
     }
-    this.lateSteerNotice(threadId, text, "was not delivered: Cursor did not take it into the turn. Please send it again.");
+    this.lateSteerNotice(threadId, clientId, text, "was not delivered: Cursor did not take it into the turn. Please send it again.");
   }
 
   // No answer at all -- the turn ended first, or the plugin went away. Cursor may still have taken
   // the text, so the owner is told to look before sending it again, not simply to resend.
-  private lateSteerUnconfirmed(threadId: string, text: string, reason: string): void {
-    this.lateSteerNotice(threadId, text, `was not confirmed by Cursor (${reason}). If it does not appear in the conversation, send it again.`);
+  private lateSteerUnconfirmed(threadId: string, clientId: string | undefined, text: string, reason: string): void {
+    this.lateSteerNotice(threadId, clientId, text, `was not confirmed by Cursor (${reason}). If it does not appear in the conversation, send it again.`);
   }
 
   // Live only: the notice is not part of the stored conversation, so it does not survive a reload.
-  private lateSteerNotice(threadId: string, text: string, what: string): void {
+  private lateSteerNotice(threadId: string, clientId: string | undefined, text: string, what: string): void {
     const state = this.threads.get(threadId);
     const turnId = state?.running[0] ?? state?.lastTurnId;
     if (!state || turnId === undefined) return;
@@ -580,6 +580,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       threadId, turnId,
       item: {
         type: "agentMessage", id: `${turnId}:steer-notice:${state.lateSteerNotices}`, phase: "commentary",
+        ...(clientId ? { unsettledClientId: clientId } : {}),
         text: `[Your message "${quoted}" ${what}]`,
       },
     });
@@ -1269,6 +1270,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     if (event.type === "task/set") {
       this.emitter.emit("notification", "thread/tasks/updated", {
         threadId, background: 0, subagents: event.tasks.length,
+        agents: event.tasks.map(({ description, model }) => ({ description, model })),
         descriptions: event.tasks.flatMap((task) => (task.description ? [task.description] : [])),
       });
       return;

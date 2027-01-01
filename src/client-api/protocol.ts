@@ -128,7 +128,12 @@ export const event = z.discriminatedUnion("type", [
     type: z.literal("state"),
     ...sub,
     activity: z.object({ turnId: id, text: z.string(), atMs: count.optional() }).optional(),
-    tasks: z.object({ background: count, subagents: count, descriptions: z.array(z.string()) }).optional(),
+    tasks: z.object({
+      background: count, subagents: count, descriptions: z.array(z.string()),
+      agents: z.array(z.object({
+        description: z.string().max(256).optional(), model: z.string().max(128).optional(),
+      })).max(32).optional(),
+    }).optional(),
     schedule: z.object({ count, nextAt: count.optional() }).optional(),
   }),
   z.object({ type: z.literal("reset-begin"), ...seq, ...paging, from: id.nullable() }),

@@ -245,6 +245,25 @@ export class WebBus {
     if (this.workerStatus.get(key)?.turnId === turnId) this.workerStatus.delete(key);
   }
 
+  // Pending input is a snapshot on subscribe plus individual changes. It is never replayed
+  // as history, and a worker sharing the same endpoint/thread under another mapping gets none.
+  publishPending(
+    target: Omit<WorkerSubscriptionTarget, "requestId">,
+    clientId: string,
+    message?: { body: string; at: number },
+    only?: string,
+  ): void {
+    const states = this.subscriptionsByWorker.get(workerKey(target.endpointId, target.threadId));
+    if (!states) return;
+    for (const { socket, subscription } of states) {
+      const { nickname, requestId, subscriptionId, mappingId } = subscription;
+      if (!socket || nickname !== target.nickname || mappingId !== target.mappingId || (only && subscriptionId !== only)) continue;
+      this.sendWorkerPayload(socket, JSON.stringify({
+        type: "worker/pending", nickname, requestId, subscriptionId, clientId, message,
+      }));
+    }
+  }
+
   publishWorker(endpointId: string, threadId: string, event: WorkerChatEvent): void {
     for (const state of [...(this.subscriptionsByWorker.get(workerKey(endpointId, threadId)) ?? [])]) {
       this.publishSubscription(state, event);
@@ -323,6 +342,10 @@ export class WebBus {
       // A coalesced entry stands for every seq from firstSeq: the panel checks continuity from there.
       seq: entry.seq, ...(entry.firstSeq === entry.seq ? {} : { firstSeq: entry.firstSeq }), event: entry.event,
     });
+    this.sendWorkerPayload(socket, payload);
+  }
+
+  private sendWorkerPayload(socket: WebSocket, payload: string): void {
     const bytes = Buffer.byteLength(payload);
     if (socket.readyState !== 1 || bytes > MAX_WORKER_SOCKET_BYTES || socket.bufferedAmount + bytes > MAX_WORKER_SOCKET_BYTES) {
       this.detachSubscription(socket);

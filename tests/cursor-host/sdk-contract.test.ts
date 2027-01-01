@@ -76,7 +76,8 @@ test("diagnostic logs and HTTP/1.1 are switched on through `configureCursorSdk({
 });
 
 test("a failed run carries its error as `error: { message, code? }`", { skip }, async () => {
-  const text = await declaration("run.d.ts");
+  // SDK 1.7 documents the expired code between the two fields.
+  const text = (await declaration("run.d.ts")).replace(/\/\*\*[\s\S]*?\*\//gu, "");
   assert.match(text, /interface RunError\s*\{\s*message:\s*string;\s*code\?:\s*string;/su);
   assert.match(text, /interface RunResult\s*\{[^}]*error\?:\s*RunError;/su);
 });

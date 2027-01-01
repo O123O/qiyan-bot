@@ -9,6 +9,7 @@ import {
   beginWorkerSubscription,
   failWorkerHistory,
   receiveWorkerEvent,
+  receiveWorkerPending,
   receiveWorkerState,
   reconcilePendingSends,
   removeOptimisticWorkerMessage,
@@ -143,6 +144,61 @@ test("rows sort by native position, live-only rows follow in arrival order, neve
   // A later page carries the live rows: they take its positions.
   state = applyWorkerSnapshot(state, snapshot([row("a:x2", 60), row("a:x10", 70)], { atSeq: state.lastSeq }));
   assert.deepEqual(state.messages.map((message) => message.id), ["a:old1", "a:old2", "a:x2", "a:x10"]);
+});
+
+test("a turn longer than the newest page keeps its early live rows before the last prompt and reply", () => {
+  let state = opened("codex", { messages: [row("a:previous", 1)] });
+  const rows = Array.from({ length: 34 }, (_, i) => {
+    const owner = i === 0 || i === 31;
+    const item = owner
+      ? { type: "user-message" as const, id: String(i), text: "prompt" }
+      : { type: "agent-message" as const, id: String(i), text: "reply", phase: i === 33 ? "final_answer" : "commentary" };
+    state = receiveWorkerEvent(state, envelope({ kind: "item-completed", turnId: "turn", atMs: 9000 - i, item }));
+    return row((owner ? "u:" : "a:") + i, 10 + i, owner ? { role: "you" } : {});
+  });
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-completed", turnId: "turn" }));
+  const expected = state.messages.map((message) => message.id);
+  state = beginWorkerHistory(state, true).state;
+  const page = snapshot(rows.slice(-20), { atSeq: state.lastSeq, hasOlder: true, terminalTurnIds: ["turn"] });
+  state = applyWorkerSnapshot(state, page);
+  assert.deepEqual(state.messages.map((message) => message.id), expected);
+  // A repeated read and a partial backfill must keep the same order, even with another turn live.
+  state = receiveWorkerEvent(state, envelope({ kind: "agent-message-delta", turnId: "next", itemId: "next", delta: "new" }));
+  state = applyWorkerSnapshot(state, page);
+  state = applyWorkerSnapshot(state, snapshot(rows.slice(7, 14), { hasOlder: true }), "before");
+  assert.deepEqual(state.messages.map((message) => message.id), [...expected, "a:next"]);
+  state = applyWorkerSnapshot(state, snapshot(rows.slice(0, 7)), "earlier");
+  assert.deepEqual(state.messages.map((message) => message.id), [...expected, "a:next"]);
+});
+
+test("a queued send moved to the next turn cannot carry earlier live rows below the reply", () => {
+  let state = opened();
+  const rows = Array.from({ length: 34 }, (_, i) => {
+    if (i === 11) state = addOptimisticWorkerMessage(state, "queued", "next", 11);
+    const item = { type: "agent-message" as const, id: String(i), text: "reply" };
+    state = receiveWorkerEvent(state, envelope({ kind: "item-completed", turnId: "turn", item }));
+    return row("a:" + i, i + 1);
+  });
+  rows.push(row("u:q", 35, { role: "you", turnId: "next", clientId: "queued" }));
+  state = applyWorkerSnapshot(state, snapshot(rows.slice(-20), { atSeq: state.lastSeq, hasOlder: true }));
+  assert.deepEqual(state.messages.map(m => m.id), rows.map(m => m.id));
+});
+
+test("a gap after a long turn leaves a cursor for live rows outside the replacement page", () => {
+  let state = opened();
+  const rows = Array.from({ length: 34 }, (_, i) => {
+    const item = { type: "agent-message" as const, id: String(i), text: "reply" };
+    state = receiveWorkerEvent(state, envelope({ kind: "item-completed", turnId: "turn", item }));
+    return row("a:" + i, i + 1);
+  });
+  const page = () => snapshot(rows.slice(-20), { atSeq: state.lastSeq, hasOlder: true, nextCursor: "13" });
+  state = applyWorkerSnapshot(state, page());
+  state = receiveWorkerEvent(state, envelope({ kind: "turn-started", turnId: "next" }, { seq: state.lastSeq + 2 }));
+  state = applyWorkerSnapshot(beginWorkerHistory(state, true).state, page());
+  assert.equal(state.hasOlder, true);
+  assert.equal(state.olderCursor, "13");
+  state = applyWorkerSnapshot(state, snapshot(rows.slice(0, 14)), state.olderCursor);
+  assert.deepEqual(state.messages.map(m => m.id), rows.map(m => m.id));
 });
 
 test("a page read before a live update does not overwrite it; one read after it does", () => {
@@ -402,4 +458,27 @@ test("a turn ending during a replacing read does not postpone the replace", () =
   assert.deepEqual(state.messages, []);
   assert.equal(state.replacePending, false);
   assert.equal(state.reloadPending, true, "the completed turn's read is still owed");
+});
+
+test("agent models stay with their labels and disappear on a counts-only update", () => {
+  const agents = [{ model: "one" }, { description: "Review", model: "two" }];
+  const event = { kind: "tasks-updated" as const, background: 0, subagents: 2, descriptions: ["Review"] };
+  const next = receiveWorkerState(opened("cursor"), stateEvent({ ...event, agents }));
+  assert.deepEqual(next.tasks?.agents, agents);
+  assert.equal(receiveWorkerState(next, stateEvent(event)).tasks?.agents, undefined);
+});
+
+test("only the current pending snapshot can replace optimistic bubbles, never confirmed history", () => {
+  const put = { type: "worker/pending" as const, ...ids, clientId: "x", message: { body: "go", at: 3 } };
+  const initial = opened("cursor");
+  assert.equal(receiveWorkerPending(initial, { ...put, requestId: "old" }), initial);
+  assert.equal(receiveWorkerPending(initial, { ...put, subscriptionId: "old" }), initial);
+  const local = addOptimisticWorkerMessage(initial, "x", "go", 2);
+  const queued = receiveWorkerPending(local, put);
+  assert.deepEqual(view(queued), [["optimistic:x", "go"]]);
+  const resumed = acknowledgeWorkerSubscription(queued, ids.subscriptionId, "", { resumed: true, sharedPending: true });
+  assert.deepEqual(view(resumed), []);
+  const confirmed = applyWorkerSnapshot(queued, snapshot([row("u:x", 5, { role: "you", clientId: "x", body: "go" })]));
+  assert.deepEqual(view(receiveWorkerPending(confirmed, put)), [["u:x", "go"]]);
+  assert.deepEqual(view(receiveWorkerPending(confirmed, { type: "worker/pending", ...ids, clientId: "x" })), [["u:x", "go"]]);
 });

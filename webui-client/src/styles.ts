@@ -190,6 +190,17 @@ code.code-lines {
 .goal-objective { min-width:0; max-height:4.65em; overflow:auto; white-space:pre-wrap; word-break:break-word; }
 
 .tasks-row { border-top:1px solid var(--line); padding:6px 14px; background:var(--panel); display:flex; align-items:center; gap:8px; color:var(--muted); font-size:12px; }
+.agent-details { background:var(--panel); font-size:12px; }
+.agent-details summary { cursor:pointer; list-style:none; min-height:32px; }
+.agent-details summary:hover { background:var(--panel2); color:var(--text); }
+.agent-details summary::-webkit-details-marker { display:none; }
+.agent-details summary::after { content:""; width:6px; height:6px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg); }
+.agent-details[open] summary::after { transform:rotate(225deg); }
+.agent-details ul { list-style:none; margin:0; padding:0 14px 6px 30px; max-height:min(24vh,200px); overflow:auto; }
+.agent-details li { display:flex; flex-wrap:wrap; align-items:center; gap:4px 14px; padding:6px 0; overflow-wrap:anywhere; }
+.agent-details li + li { border-top:1px solid var(--line); }
+.agent-details li span { flex:1 1 180px; }
+.agent-details li strong { max-width:100%; background:var(--panel2); padding:3px 7px; border-radius:6px; font:500 12px monospace; white-space:normal; }
 .tasks-spinner { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:#4aa3ff; animation:tasks-pulse 1.4s ease-in-out infinite; }
 .schedule-dot { flex:0 0 auto; width:8px; height:8px; border-radius:50%; background:#4aa3ff; }
 .tasks-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

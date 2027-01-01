@@ -82,6 +82,26 @@ test(
     }
     await worker.click();
     await page.getByText("32 tests passed.").waitFor();
+    if (!process.env.QIYAN_TEST_WEBUI_DIR) {
+      const publish = (agents: object[]) => api.stream.handleNotification("local", "thread/tasks/updated", {
+        threadId: "thread", subagents: agents.length, agents,
+      });
+      publish([{ model: "model-a" }, { description: "Review files", model: "model-b" }]);
+      const toggle = page.locator("summary.tasks-row");
+      await toggle.getByText("2 subagents running").waitFor();
+      assert.equal(await page.getByText("model-b").isVisible(), false);
+      await toggle.click();
+      await page.getByText("model-a").waitFor();
+      await page.getByText("Review files").waitFor();
+      publish([{ description: "Review files", model: "model-b" }]);
+      await toggle.getByText("1 subagent running").waitFor();
+      await page.getByText("model-b").waitFor();
+      assert.equal(await page.getByText("model-a").count(), 0);
+      await toggle.press("Enter");
+      await page.getByText("model-b").waitFor({ state: "hidden" });
+      publish([]);
+      await toggle.waitFor({ state: "detached" });
+    }
     await page.locator(".trace-toggle").last().click();
     await page.getByText("Checked the build output.").waitFor();
     await message("from web", "All done. from web");
@@ -254,3 +274,72 @@ test(
     assert.equal(new URL(invite.origin).hostname, "phone.vpn.example");
   },
 );
+
+test("queued worker input is shared across tabs and native, without duplicate browser echoes", {
+  skip: !executablePath || !!process.env.QIYAN_TEST_WEBUI_DIR, timeout: 20000,
+}, async (t) => {
+  const api = await fixture();
+  t.after(api.stop);
+  if (!executablePath) return;
+  const browser = await chromium.launch({ executablePath });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(3500);
+  const open = async () => {
+    await page.goto(api.base + "/?token=" + api.token);
+    await page.locator(".tab-name").getByText("mobile", { exact: true }).click();
+    await page.getByText("32 tests passed.").waitFor();
+  };
+  await open();
+  const pending = page.locator(".msg.you").filter({ hasText: "Waiting for Cursor" });
+  const clientId = randomUUID();
+  assert.ok((await fetch(api.base + "/api/v1/conversations/worker:mobile/messages", {
+    method: "POST", headers: { Authorization: "Bearer " + api.token },
+    body: JSON.stringify({ text: "queue", clientId }),
+  })).ok);
+  await pending.waitFor();
+  await open();
+  await pending.waitFor();
+  await page.locator(".composer textarea").fill("queue");
+  const sent = page.waitForRequest(request => request.url().includes("/api/input"));
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  const webId = (await sent).postDataJSON().clientInputId;
+  await pending.nth(1).waitFor();
+  assert.equal(await page.locator(".msg.you").count(), 2);
+  api.stream.handleNotification("local", "item/completed", {
+    threadId: "thread", turnId: "t", item: { type: "userMessage", id: webId, clientId: "to:web:" + webId,
+      content: [{ type: "text", text: "queue" }] },
+  });
+  await pending.nth(1).waitFor({ state: "detached" });
+  await page.locator(".msg.you").nth(1).waitFor();
+  assert.equal(await pending.count(), 1);
+  api.stream.handleNotification("local", "item/completed", {
+    threadId: "thread", turnId: "t", item: { type: "agentMessage", id: "late", phase: "commentary",
+      text: "Not delivered", unsettledClientId: "to:web:" + clientId },
+  });
+  await page.getByText("Not delivered").waitFor();
+  assert.equal(await pending.count(), 0);
+  assert.equal(await page.locator(".msg.you").count(), 1);
+
+  // If the stream misses the acknowledgement, a browser history read also retires
+  // the shared pending row. A reconnect after it falls off the page must not resurrect it.
+  const missedId = randomUUID();
+  assert.ok((await fetch(api.base + "/api/v1/conversations/worker:mobile/messages", {
+    method: "POST", headers: { Authorization: "Bearer " + api.token },
+    body: JSON.stringify({ text: "queue", clientId: missedId }),
+  })).ok);
+  await pending.waitFor();
+  api.history.push({ id: "u:missed", role: "you", clientId: "to:web:" + missedId, body: "queue",
+    turnId: "finished", completedAt: Date.now(), terminalStatus: "completed", turnOrder: 33, itemOrder: 0 });
+  await open();
+  await pending.waitFor({ state: "detached" });
+  assert.equal(await page.locator(".msg.you").count(), 1);
+  api.history.pop();
+  await open();
+  assert.equal(await pending.count(), 0);
+  await page.locator(".composer textarea").fill("reject");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByText(/your message is back in the box/).waitFor();
+  assert.equal(await page.locator(".composer textarea").inputValue(), "reject");
+  assert.equal(await page.locator(".msg.you").count(), 0);
+});

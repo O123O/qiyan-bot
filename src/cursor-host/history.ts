@@ -3,6 +3,7 @@ import type { CursorCheckpointStoreLike } from "./goal.ts";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { carriesFinalAnswer, failureItemId, failureText, runInProgress, runTerminal } from "./terminal.ts";
+import { CursorThinking } from "./thinking.ts";
 
 // A Cursor agent's own conversation, read from the SDK's local store.
 //
@@ -925,22 +926,16 @@ export async function readTurnTrace(
     if (!isContinuation(run)) break;
     turnRuns.push(run);
   }
-  const events: StoredEvent[] = [];
-  for (const run of turnRuns) events.push(...await listRunEvents(store, run.runId));
   const entries: Array<{ atMs?: number; text: string }> = [];
-  for (const event of events) {
-    const payload = event.payload;
-    if (typeof payload !== "object" || payload === null) continue;
-    const message = (payload as { message?: unknown }).message;
-    if (typeof message !== "object" || message === null) continue;
-    const typed = message as { type?: unknown; text?: unknown };
-    if (typed.type !== "thinking" || typeof typed.text !== "string") continue;
-    const text = typed.text.trim();
-    // An empty entry closes a thought rather than being one -- measured, 32 of the 89 on that
-    // turn were empty. They are not rows in a trace.
-    if (text.length === 0) continue;
-    const at = eventMs(event);
-    entries.push({ text, ...(at === undefined ? {} : { atMs: at }) });
+  for (const run of turnRuns) {
+    const thinking = new CursorThinking("trace", (text, atMs) => {
+      entries.push({ text, ...(atMs === undefined ? {} : { atMs }) });
+    });
+    for (const event of await listRunEvents(store, run.runId)) {
+      const message = (event.payload as { message?: unknown } | null)?.message;
+      if (typeof message === "object" && message !== null) thinking.push(message, eventMs(event));
+    }
+    thinking.finish();
   }
   return entries;
 }

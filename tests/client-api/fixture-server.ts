@@ -174,7 +174,7 @@ export async function fixture(
             { ...common, itemOrder: 1, id: "a:" + turnId, body: "All done. " + text },
           );
           emit("turn/completed", { turn: { id: turnId, status: "completed" } });
-        }, 60);
+        }, text === "delayed steer" ? 5000 : 60);
       }
       return { ok: true };
     },
@@ -188,6 +188,7 @@ export async function fixture(
     stream,
     reads,
     worker,
+    history,
     notify: () => notify(),
     stop: async () => {
       await server.stop();

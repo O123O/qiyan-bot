@@ -132,15 +132,14 @@ Per open subscription, in addition to today's replay buffer:
 Per worker, not per subscription:
 
 - **The owner's unacknowledged sends**, by the id the provider will carry (`to:web:<uuid>` today).
-  Kept in `worker-stream`, whose `handleNotification` sees every user-message item before the
-  subscriber check, so a send is matched by clientId whether or not a panel is open, and a pending
-  row survives switching away and back. Entries are cleared by an exact clientId match, by a
-  newest-page read that contains the message (by clientId, else by the existing text rule within a
-  60 s skew, for rows a provider records without one, e.g. a Cursor run the SDK resumed), or when
-  the worker is remapped, or when delivery fails on the send path after the send was accepted
-  (the server then sends `remove` and a notice). At most 20 per worker; past that the oldest is
-  dropped. They are lost on a bot restart. They are never cleared because a turn ended: a message
-  queued behind the running turn is still waiting.
+  Both the Web UI worker route and v1 use the same in-memory queue in `ClientApi`. The key
+  includes the nickname, endpoint, thread and mapping. A worker send appears in the queue before
+  dispatch. HTTP success alone does not confirm delivery. `worker-stream` forwards acknowledgments
+  even when nobody has the conversation open. An exact client ID in a live event or the newest
+  history page retires the row. For history without an ID, a matching body can claim one send
+  whose timestamp is no later than that history row. A rejection or a late Cursor delivery notice
+  clears the corresponding pending row. A turn ending does not. The queue holds the latest 20
+  outstanding sends per worker and is discarded on remap or server restart. It never resends input.
 
 The list keeps live activity, replies and status in memory per worker. It also reads saved reply
 times (§6) in the same database transaction as the worker list.
@@ -173,6 +172,14 @@ Unsequenced messages, never replayed, always sent after `subscribed`:
 - `state { activity?, tasks?, schedule? }`: the conversation's current status line, task counts
   and scheduled prompts, always all three together (built from the bus's `workerStatus` and
   `workerTasks`), so each message replaces the previous one whole and an absent field means none.
+  The optional `tasks.agents` array pairs each subagent's description with its model.
+  Both fields are optional. Cursor supplies the task's requested model. Pi supplies the
+  model in the latest queued or running `mypi-agent` entry owned by this session, including
+  the resolved provider when available. Counts remain authoritative. Clients can expand
+  the count without another request and display up to 32 rows. The legacy `descriptions`
+  list can omit unnamed tasks and include background commands, so its indexes cannot be
+  used to match models. Prompts, task identifiers and workspace paths are excluded from
+  agent metadata.
 - `ended { reason: "remapped" | "unknown-conversation" }`: the subscription is over. This is the
   one remap mechanism: whenever the session list changes (the `onSessionsChanged` hook), the
   server checks every open subscription against the current mapping and sends

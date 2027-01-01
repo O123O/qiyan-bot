@@ -618,6 +618,8 @@ export function createWebServer(options: WebServerOptions): WebServer {
       response.once("close", cancel);
       try {
         const result = await historyReader.read(subscriptionId, nickname, limit, before, abort.signal);
+        const current = !before && options.bus.subscription(subscriptionId, nickname);
+        if (current) api.reconcileBrowserHistory(current, result.messages);
         if (!response.writableEnded) json(response, 200, result);
       } catch (error) {
         if (!response.writableEnded && !abort.signal.aborted) {
@@ -803,7 +805,10 @@ export function createWebServer(options: WebServerOptions): WebServer {
       if (!text) { json(response, 400, { error: "text is required" }); return; }
       if (target && (!clientInputId || !UUID.test(clientInputId))) { json(response, 400, { error: "valid clientInputId is required for worker input" }); return; }
       if (echoInAssistant && !target) { json(response, 400, { error: "assistant echo requires a worker target" }); return; }
-      const result = await options.submitInput(text, target, clientInputId, echoInAssistant);
+      if (target && !NICKNAME.test(target)) { json(response, 400, { error: "invalid worker nickname" }); return; }
+      const result = target
+        ? await api.sendInput({ kind: "worker", nickname: target }, clientInputId!, text, echoInAssistant)
+        : await options.submitInput(text, target, clientInputId, echoInAssistant);
       json(response, result.ok ? 200 : 400, result);
       return;
     }
@@ -962,11 +967,12 @@ export function createWebServer(options: WebServerOptions): WebServer {
     options.bus.send(socket, {
       type: "worker/subscribed", nickname, requestId,
       subscriptionId: subscription.subscriptionId, mappingId: subscription.mappingId,
-      resumed: subscription.resumed, replayGap: subscription.replayGap, latestSeq: subscription.latestSeq,
+      sharedPending: true, resumed: subscription.resumed, replayGap: subscription.replayGap, latestSeq: subscription.latestSeq,
     });
     // After the reply, never before it: the panel drops events for a subscription id it has not
     // been told. Replays what the panel missed, when the buffer still holds it, and the worker's
     // current status line and task counts either way.
     options.bus.replay(subscription.subscriptionId, subscription.resumed ? Number(afterSeq) : 0);
+    api.replayPending(subscription);
   }
 }

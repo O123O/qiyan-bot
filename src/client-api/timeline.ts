@@ -11,7 +11,24 @@ const width = (n: number) => String(Math.max(0, Math.trunc(n))).padStart(16, "0"
 export const ownerOrder = (at: number, id: string) => width(at) + ":" + id;
 export const keyOf = (c: Conversation) => (c.kind === "qiyan" ? "qiyan" : "worker:" + c.nickname);
 export type Target = { conversation: Conversation; endpoint: string; thread: string; mapping: string };
-export type Pending = Map<string, Row>;
+// Shared by every view of a worker, including the legacy browser history reader.
+export class Pending extends Map<string, Row> {
+  private readonly claimed = new Set<string>();
+
+  match(id: string, clientId: string | undefined, body: string, at: number | undefined) {
+    if (!this.size) return;
+    if (clientId) return this.has(clientId) ? clientId : undefined;
+    // Some providers omit the send ID. A previous "yes" must not accept another
+    // "yes", and two panels reading the same history row must only claim it once.
+    if (!at || this.claimed.has(id)) return;
+    for (const [stamp, row] of this) {
+      if (at < (row.at ?? 0) || row.body.trim() !== body.trim()) continue;
+      this.claimed.add(id);
+      if (this.claimed.size > 64) this.claimed.delete(this.claimed.values().next().value!);
+      return stamp;
+    }
+  }
+}
 const maxBytes = 2 * 1024 * 1024;
 const maxRequests = 8;
 type Refresh = "full" | "range" | "merge";
@@ -109,6 +126,7 @@ export class Timeline {
           background: tasks.background,
           subagents: tasks.subagents,
           descriptions: tasks.descriptions,
+          ...(tasks.agents ? { agents: tasks.agents } : {}),
         };
       if (tasks.schedules) state.schedule = { count: tasks.schedules, nextAt: tasks.nextScheduledAt };
     }
@@ -408,12 +426,8 @@ export class Timeline {
         for (const row of page.rows) {
           if (owner) this.durable(row);
           else if (row.role === "you") {
-            const match =
-              row.clientId ??
-              [...this.pending.values()].find(
-                (p) => p.body.trim() === row.body.trim() && (row.at ?? 0) >= (p.at ?? 0) - 60000,
-              )?.clientId;
-            if (match && this.pending.has(match)) this.acknowledge(match);
+            const match = this.pending.match(row.id, row.clientId, row.body, row.at);
+            if (match) this.acknowledge(match);
           }
           const old = this.live.get(row.id);
           // A live edit heard during this read wins even if the page finishes later.

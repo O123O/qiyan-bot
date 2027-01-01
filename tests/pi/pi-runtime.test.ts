@@ -962,3 +962,30 @@ test("Pi live items and reloaded history give each message the same id, role, bo
   assert.deepEqual(reloaded, live);
   await runtime.closeConnection();
 });
+
+test("Pi task details track queued and resolved models, protecting other sessions and private fields", async () => {
+  const { runtime, started, notifications } = await setup();
+  const { threadId, pi } = await started();
+  const count = (n: number) => pi.emit({ type: "extension_ui_request", id: "t", method: "setStatus",
+    statusKey: "tasks", statusText: n ? n + " subagents running, 1 background command" : "" });
+  const child = (id: string, status: string, model: string, owner = threadId) =>
+    pi.emit({ type: "entry_appended", entry: { type: "custom", customType: "mypi-agent",
+      data: { id, label: "Review " + id, status, model, owner, task: "private", file: "private" } } });
+  const latest = () => notifications.filter(([m]) => m === "thread/tasks/updated").at(-1)![1];
+  child("b", "running", "other", "another");
+  child("a", "queued", "small");
+  count(1);
+  assert.deepEqual(latest().agents, [{ description: "Review a", model: "small" }]);
+  child("a", "running", "provider/small");
+  assert.deepEqual(latest().agents, [{ description: "Review a", model: "provider/small" }]);
+  count(2);
+  child("b", "running", "provider/large");
+  assert.equal(latest().agents.length, 2);
+  count(1);
+  child("a", "done", "provider/small");
+  assert.deepEqual(latest().agents, [{ description: "Review b", model: "provider/large" }]);
+  assert.equal(JSON.stringify(latest()).includes("private"), false);
+  count(0);
+  assert.equal(latest().agents, undefined);
+  await runtime.closeConnection();
+});
