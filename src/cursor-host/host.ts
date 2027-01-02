@@ -221,7 +221,7 @@ export class LocalCursorHost {
         if (path === undefined) return;
         // Never in the way of the turn: the message is already with Cursor. A record that cannot
         // be written costs the panel this one prompt after a restart, and says so.
-        void appendPromptRecord(path, { runId: record.runId, text: record.text, atMs: record.atMs, ...(record.notice ? { notice: true as const } : {}) }).catch((error: unknown) => {
+        void appendPromptRecord(path, { runId: record.runId, text: record.text, atMs: record.atMs, ...(record.notice ? { notice: true as const } : {}), ...(record.continues ? { continues: true as const } : {}) }).catch((error: unknown) => {
           this.options.report?.(`could not record the prompt of ${record.runId} at ${path}: ${error instanceof Error ? error.message : String(error)}`);
         });
       },
@@ -351,7 +351,7 @@ export class LocalCursorHost {
     }
     const store = await open(cwd);
     try {
-      return await readTurnTrace(store, agentId, runId);
+      return await readTurnTrace(store, agentId, runId, await this.prompts(agentId, cwd));
     } finally {
       await store.dispose?.().catch(() => undefined);
     }

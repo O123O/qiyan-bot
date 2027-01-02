@@ -22,8 +22,9 @@ export type CursorSessionEvent =
   // The live task set after any change, so a consumer never maintains its own counters.
   | { type: "task/set"; sessionId: string; at: number; tasks: CursorTask[] }
   // Background commands, which unlike tasks outlive the turn that started them. Includes finished
-  // ones about to wake the worker, so the session never reads idle in between.
-  | { type: "shell/set"; sessionId: string; at: number; shells: CursorTask[] }
+  // ones about to wake the worker, so the session never reads idle in between. `held` says their
+  // results will wait for the owner's next message.
+  | { type: "shell/set"; sessionId: string; at: number; shells: CursorTask[]; held?: true }
   | { type: "session/error"; sessionId: string; at: number; message: string }
   // For the operator's log only (see `LocalCursorHost`): something the session did on its own,
   // such as resuming a turn whose connection dropped. Not an error, and not forwarded as one.
@@ -138,7 +139,7 @@ export interface CursorSessionOptions {
   readonly lostWaitMs?: number;
   // Told the text of each message that started a run, with the run's id, once Cursor accepts it.
   // Cursor's store keeps the run but not the prompt; see `prompt-log.ts`.
-  readonly recordPrompt?: (record: { agentId: string; runId: string; text: string; atMs: number; notice?: true }) => void;
+  readonly recordPrompt?: (record: { agentId: string; runId: string; text: string; atMs: number; notice?: true; continues?: true }) => void;
   // How long finished background commands wait before waking the worker; see `WAKE_DELAY_MS`.
   readonly wakeDelayMs?: number;
 }
@@ -398,7 +399,11 @@ export class CursorSession {
     let run: CursorRun;
     let cancel: boolean;
     try { run = await started; } catch (error) {
-      this.armWake();
+      // The message that would have carried finished commands was not sent, so they wake the
+      // worker after all, unless the owner asked for a stop meanwhile.
+      this.starting = undefined;
+      if (this.cancelOnStart && this.shells) this.wakesHeld = true;
+      this.shellsChanged();
       throw error;
     } finally {
       this.starting = undefined;
@@ -436,10 +441,11 @@ export class CursorSession {
   private shellsChanged(): void {
     if (!this.shells) return;
     const shells = this.liveShells();
-    const shown = JSON.stringify(shells.map((shell) => [shell.taskId, shell.description]));
+    const held = this.wakesHeld && shells.length > 0;
+    const shown = JSON.stringify([...shells.map((shell) => [shell.taskId, shell.description]), ...(held ? ["held"] : [])]);
     if (shown !== this.shownShells) {
       this.shownShells = shown;
-      this.emit({ type: "shell/set", sessionId: this.options.sessionId, at: this.now, shells });
+      this.emit({ type: "shell/set", sessionId: this.options.sessionId, at: this.now, shells, ...(held ? { held: true as const } : {}) });
     }
     this.armWake();
   }
@@ -919,7 +925,9 @@ export class CursorSession {
         const run = answer.run;
         this.run = run;
         if (run.id) {
-          this.options.recordPrompt?.({ agentId: agent.agentId, runId: run.id, text, atMs: sentAt });
+          this.options.recordPrompt?.(this.wakeUuid === uuid
+            ? { agentId: agent.agentId, runId: run.id, text: handoff.texts.filter((part) => part !== LOST_WAIT_NOTE).join("\n\n"), atMs: sentAt, continues: true }
+            : { agentId: agent.agentId, runId: run.id, text, atMs: sentAt });
           this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, runId: run.id });
         }
         outcome = { outcome: "delivered" };
@@ -996,6 +1004,8 @@ export class CursorSession {
         }
         this.run = answer.run;
         if (answer.run.id) {
+          // A wrapper may continue a wakeup that saved nothing with an ordinary run.
+          if (this.wakeUuid === uuid) this.options.recordPrompt?.({ agentId: agent.agentId, runId: answer.run.id, text: "", atMs: this.now, continues: true });
           this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, runId: answer.run.id });
         }
         return { run: answer.run, inARow, total };

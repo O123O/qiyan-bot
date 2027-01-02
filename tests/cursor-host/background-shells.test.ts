@@ -16,6 +16,7 @@ import { CursorRuntime, type CursorPluginClient } from "../../src/endpoints/curs
 import { NativeSessionState } from "../../src/sessions/native-session-state.ts";
 import { workerConversationRows } from "../../src/webui/worker-conversation.ts";
 import { normalize } from "../../src/webui/worker-stream.ts";
+import { PluginProcess } from "../../src/plugins/process-host.ts";
 
 // A background command that finishes after its turn wakes the worker in a turn of its own. The
 // real host and runtime run here against a stand-in for the wrapper's `backgroundShells`.
@@ -36,12 +37,12 @@ class FakeRun implements CursorRun {
     this.waiting = new Promise((resolve) => { this.finish = resolve; });
   }
   push(event: CursorStreamEvent): void { this.events.push(event); this.queued.push(event); this.wake?.(); }
-  end(status = "finished", text = ""): void {
+  end(status = "finished", text = "", reason = "model refused"): void {
     if (this.status !== "running") return;
     if (text) { this.push(say(text)); this.result = text; }
     this.status = status;
     this.wake?.();
-    this.finish({ status, ...(status === "error" ? { error: { message: "model refused" } } : {}) });
+    this.finish({ status, ...(status === "error" ? { error: { message: reason } } : {}) });
   }
   async *stream(): AsyncIterable<CursorStreamEvent> {
     for (;;) {
@@ -50,7 +51,12 @@ class FakeRun implements CursorRun {
       await new Promise<void>((resolve) => { this.wake = resolve; });
     }
   }
-  async steer(text: string): Promise<SteerAckOutcome> { this.push(user(text)); return "complete_delivered"; }
+  mute = false;
+  async steer(text: string): Promise<SteerAckOutcome> {
+    if (this.mute) return await new Promise<never>(() => undefined);
+    this.push(user(text));
+    return "complete_delivered";
+  }
   async cancel(): Promise<void> { this.end("cancelled"); }
   async wait(): Promise<CursorRunResult> { return await this.waiting; }
 }
@@ -68,6 +74,7 @@ class FakeAgent implements CursorAgent {
   giveBack = false;
   stuck = false;
   closed = false;
+  refuseSend = false;
 
   private start(model?: CursorModelSelection): FakeRun {
     const run = new FakeRun(`run-${this.runs.length + 1}`, this.runs.length + 1, model);
@@ -75,10 +82,12 @@ class FakeAgent implements CursorAgent {
     return run;
   }
   async send(_input: unknown, options?: { model?: CursorModelSelection }): Promise<CursorRun> {
+    if (this.refuseSend) { await sleep(20); throw new Error("refused"); }
     this.carried.push(this.claim());
     return this.start(options?.model);
   }
   async summarize(): Promise<CursorRun> { return this.start(); }
+  async resumeTurn(): Promise<CursorRun> { return this.start(); }
 
   private state(): CursorShellState { return { running: [...this.running], finished: [...this.finished] }; }
   private changed(): void { queueMicrotask(() => this.listener?.(this.state())); }
@@ -177,7 +186,11 @@ async function setup(t: TestContext, options: Partial<CursorHostOptions> & { sto
         async stop() { plugin.running = false; await host.shutdown(); },
         async request<T>(method: string, params: readonly unknown[] = []): Promise<T> {
           const call = (host as unknown as Record<string, (...args: unknown[]) => Promise<T>>)[method]!;
-          return await call.apply(host, [...params]);
+          try { return await call.apply(host, [...params]); } catch (error) {
+            // What `PluginProcess` makes of every code it does not pass on.
+            if (error instanceof AppError && error.code === "UNSUPPORTED_CAPABILITY") throw error;
+            throw new AppError("ENDPOINT_UNAVAILABLE", (error as Error).message);
+          }
         },
       };
       return plugin;
@@ -212,7 +225,7 @@ async function setup(t: TestContext, options: Partial<CursorHostOptions> & { sto
     await ended("t1");
   };
   const view = async () => (await endpoint.request<{ thread: any }>("thread/read", { threadId })).thread;
-  const history = async () => (await endpoint.request<{ data: any[] }>("thread/turns/list", { threadId })).data;
+  const history = async (sortDirection = "asc") => (await endpoint.request<{ data: any[] }>("thread/turns/list", { threadId, sortDirection })).data;
   const stop = () => endpoint.request("thread/tasks/stop", { threadId });
   return { root, agent, host, endpoint, notes, of, start, ended, woke, launch, view, history, stop, wire, reports, threadId, native: () => native.view(identity)! };
 }
@@ -362,6 +375,8 @@ for (const how of ["interrupted", "failed"] as const) {
     else w.agent.runs[0]!.end("error");
     await w.ended("t1");
     assert.equal(w.native().backgroundWork, true, "running commands can still be stopped");
+    assert.equal(w.native().heldBackgroundWork, true);
+    assert.equal((await w.view()).nativeActivity.held, true);
     w.agent.exit("1");
     w.agent.exit("2");
     await until(() => w.native().status === "idle");
@@ -372,6 +387,7 @@ for (const how of ["interrupted", "failed"] as const) {
     w.agent.spawn("3", "Three");
     w.agent.runs[1]!.end();
     await w.ended("t2");
+    assert.equal(w.native().heldBackgroundWork, undefined);
     w.agent.exit("3");
     await w.woke("run-3");
   });
@@ -510,4 +526,163 @@ test("a wakeup's transcript entry never captions another turn", async () => {
   assert.deepEqual(await shown(store([
     { runId: "w", status: "error" }, { runId: "c", status: "finished", result: "Ok.", resume: '{"kind":"resume"}' },
   ]), "x", { prompts }), [["Notice."]]);
+});
+
+test("a rejected message does not strand a finished command", async (t) => {
+  const w = await setup(t, { wakeDelayMs: 30 });
+  await w.launch();
+  w.agent.refuseSend = true;
+  w.agent.exit("11");
+  await assert.rejects(w.start("t2"));
+  await w.woke();
+});
+
+test("a stop during a rejected message still holds the wakeup", async (t) => {
+  const w = await setup(t, { wakeDelayMs: 30 });
+  await w.launch();
+  w.agent.refuseSend = true;
+  w.agent.exit("11");
+  const sending = assert.rejects(w.start("t2"));
+  await w.endpoint.request("turn/interrupt", { threadId: "agent-1", turnId: "t2" });
+  await sending;
+  await sleep(80);
+  assert.equal(w.agent.deliveries, 0);
+  assert.equal(w.native().status, "idle");
+});
+
+test("a reopened worker shows the commands it left running", async (t) => {
+  const w = await setup(t);
+  await w.launch();
+  await w.endpoint.request("thread/unsubscribe", { threadId: "agent-1" });
+  w.notes.length = 0;
+  const { thread } = await w.endpoint.request<{ thread: any }>("thread/resume", { threadId: "agent-1", cwd: "/w" });
+  assert.deepEqual([thread.status, thread.nativeActivity], [{ type: "active" }, { backgroundTasks: 1, subagents: 0 }]);
+  assert.deepEqual(w.of("thread/tasks/updated").at(-1).descriptions, ["Build the app"]);
+  w.agent.exit("11");
+  await w.woke();
+});
+
+test("a handoff inside a wakeup stays part of that turn", async (t) => {
+  const w = await setup(t, { steerHandoffMs: 20 });
+  await w.launch();
+  w.agent.exit("11");
+  const run = await w.woke();
+  run.push(say("Checking."));
+  run.mute = true;
+  await w.endpoint.request("turn/steer", { threadId: "agent-1", expectedTurnId: "run-2", clientUserMessageId: "s1", input: [{ type: "text", text: "and deploy" }] });
+  w.agent.runs[2]!.end("finished", "Deployed.");
+  await w.ended("run-2");
+  await sleep(20);
+  const turns = await w.history("desc");
+  assert.deepEqual(turns.map((turn) => turn.id), ["run-2", "t1"]);
+  assert.deepEqual(turns[0].items.map((item: any) => [item.id, item.text, item.selfStarted, item.clientId]), [
+    ["run-2:request", 'Background command "Build the app" finished.', true, undefined],
+    ["run-2:0", "Checking.", undefined, undefined],
+    ["run-2:request:1", "and deploy", undefined, "s1"],
+    ["run-2:1", "Deployed.", undefined, undefined],
+  ]);
+});
+
+test("a lost wait inside a wakeup continues the turn without repeating QiYan's note", async () => {
+  const prompts = parsePromptLog([
+    { runId: "w", text: "Notice.", atMs: 1, notice: true },
+    { runId: "h", text: "and deploy", atMs: 2, continues: true },
+    { runId: "l", text: "", atMs: 3, continues: true },
+  ].map((record) => JSON.stringify(record)).join("\n"));
+  const store: LocalAgentStoreLike = {
+    runs: { list: async () => ({ items: [
+      { runId: "w", turnNumber: 1, status: "error" }, { runId: "h", turnNumber: 2, status: "error" },
+      { runId: "l", turnNumber: 3, status: "finished", result: "Ok." },
+    ] }) },
+    runEvents: { list: async () => ({ items: [] }) },
+  };
+  const turns = await readAgentHistory(store, "x", { prompts });
+  assert.deepEqual(turns.map((turn) => [turn.id, turn.items.map((item) => item.id)]), [["w", ["w:request", "w:request:1", "w:0"]]]);
+});
+
+test("a message that races a wakeup is told so across the real plugin wire", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cursor-wire-"));
+  const sdkPath = join(root, "sdk.mjs");
+  await writeFile(sdkPath, `
+let runs = 0;
+let listener;
+let state = { running: [], finished: [] };
+const set = (next) => { state = next; queueMicrotask(() => listener(state)); };
+function run(open) {
+  let end;
+  const done = new Promise((resolve) => { end = resolve; });
+  if (!open) end({ status: "finished" });
+  return { id: "run-" + (++runs), async *stream() { await done; }, wait: () => done, cancel: async () => end({ status: "cancelled" }) };
+}
+const agent = { agentId: "agent-1", async send() {
+  set({ running: [], finished: [{ id: "1", title: "Build", status: "success" }] });
+  return run(false);
+} };
+export const Agent = { create: async () => agent, resume: async () => agent };
+export const backgroundShells = { watch(_agent, onChange) {
+  listener = onChange;
+  return {
+    state: () => state,
+    async deliver() {
+      const finished = state.finished;
+      set({ running: [], finished: [] });
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      return { run: run(true), finished };
+    },
+    stop: async () => ({ stopped: 0, remaining: 0 }),
+    close() {},
+  };
+} };
+`);
+  const asset = new URL("../../assets/qiyan-cursor-host.mjs", import.meta.url).pathname;
+  const endpoint = new CursorRuntime({
+    id: "cursor", model: "composer-2.5",
+    createPlugin: (handlers) => new PluginProcess({
+      id: "cursor", command: process.execPath, args: [asset, "--sdk", sdkPath, "--self", asset],
+      env: { CURSOR_API_KEY: "key_test", HOME: root, PATH: process.env.PATH ?? "" },
+      onEvent: (event) => handlers.onEvent(event as never), onExit: handlers.onExit,
+    }),
+  });
+  t.after(async () => { await endpoint.shutdownRuntime(); await rm(root, { recursive: true, force: true }); });
+  let ended = false;
+  endpoint.onNotification((method) => { if (method === "turn/completed") ended = true; });
+  await endpoint.start();
+  await endpoint.request("thread/start", { cwd: "/w" });
+  const start = (id: string) => endpoint.request("turn/start", { threadId: "agent-1", clientUserMessageId: id, input: [{ type: "text", text: "go" }] });
+  await start("t1");
+  await until(() => ended);
+  await sleep(800);
+  await assert.rejects(start("t2"), (error: AppError) => {
+    assert.equal(error.code, "SESSION_BUSY");
+    assert.deepEqual(error.details, { definite: true, runningTurnId: "run-2" });
+    return true;
+  });
+});
+
+test("a resumed wakeup stays one turn even when the store does not mark the run as resumed", async (t) => {
+  const w = await setup(t);
+  await w.launch();
+  w.agent.exit("11");
+  const run = await w.woke();
+  run.push(say("Checking."));
+  run.end("error", "", "[internal] Stream closed with error code NGHTTP2_INTERNAL_ERROR");
+  await until(() => w.agent.runs.length === 3);
+  w.agent.runs[2]!.end("finished", "Built.");
+  await w.ended("run-2");
+  await sleep(20);
+  assert.deepEqual((await w.history("desc")).map((turn) => turn.id), ["run-2", "t1"]);
+});
+
+test("two stored runs of one wakeup never share a turn id", async (t) => {
+  const w = await setup(t);
+  await w.launch();
+  w.agent.exit("11");
+  (await w.woke()).end("error", "", "[internal] Stream closed with error code NGHTTP2_INTERNAL_ERROR");
+  await until(() => w.agent.runs.length === 3);
+  w.agent.runs[2]!.end("finished", "Built.");
+  await w.ended("run-2");
+  await sleep(20);
+  await rm(w.root, { recursive: true, force: true });
+  await mkdir(w.root);
+  assert.deepEqual((await w.history("desc")).map((turn) => turn.id), ["run-3", "run-2", "t1"]);
 });

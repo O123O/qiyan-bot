@@ -38,9 +38,9 @@ function parsePromptLog(text2) {
       continue;
     }
     if (typeof entry !== "object" || entry === null) continue;
-    const { runId, text: prompt, atMs, notice } = entry;
+    const { runId, text: prompt, atMs, notice, continues } = entry;
     if (typeof runId !== "string" || runId.length === 0 || typeof prompt !== "string") continue;
-    records.set(runId, { text: prompt, ...typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {}, ...notice === true ? { notice: true } : {} });
+    records.set(runId, { text: prompt, ...typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {}, ...notice === true ? { notice: true } : {}, ...continues === true ? { continues: true } : {} });
   }
   return records;
 }
@@ -756,7 +756,7 @@ async function listRunEvents(store, runId) {
     afterOffset = next;
   }
 }
-async function readTurnTrace(store, agentId, runId) {
+async function readTurnTrace(store, agentId, runId, prompts) {
   const runs = await listRuns(store, agentId);
   const own = runs.find((run) => run.runId === runId);
   if (!own) {
@@ -765,7 +765,7 @@ async function readTurnTrace(store, agentId, runId) {
   const ordered = [...runs].sort((left, right) => left.turnNumber - right.turnNumber);
   const turnRuns = [own];
   for (const run of ordered.slice(ordered.indexOf(own) + 1)) {
-    if (!isContinuation(run)) break;
+    if (!isContinuation(run) && prompts?.get(run.runId)?.continues !== true) break;
     turnRuns.push(run);
   }
   const entries = [];
@@ -794,12 +794,25 @@ async function readAgentHistory(store, agentId, options = {}) {
   const turns = [];
   const read = /* @__PURE__ */ new Map();
   const notices = /* @__PURE__ */ new Set();
+  const continued = /* @__PURE__ */ new Set();
   for (const run of ordered) {
     const events = await listRunEvents(store, run.runId);
     const notice = options.prompts?.get(run.runId)?.notice === true;
-    if (notice) notices.add(run.runId);
-    const outcome = notice ? { summarized: false, completed: false } : summaryOutcome(events);
+    const continues = options.prompts?.get(run.runId)?.continues === true;
+    if (notice || continues) notices.add(run.runId);
+    const outcome = notice || continues ? { summarized: false, completed: false } : summaryOutcome(events);
     const own = outcome.summarized ? { request: { text: "" }, later: [] } : ownMessages(events, notice);
+    if (continues) {
+      continued.add(run.runId);
+      const first = recordedPrompt(options.prompts, run.runId);
+      read.set(run.runId, {
+        request: { text: "" },
+        later: [...first.text.length > 0 ? [first] : [], ...own.later],
+        answers: answerTexts(run.result, events),
+        ...outcome
+      });
+      continue;
+    }
     read.set(run.runId, {
       request: own.request,
       // Only where the stream has none: the run's own stream is the better evidence.
@@ -911,15 +924,15 @@ async function readAgentHistory(store, agentId, options = {}) {
       ...completedAt === void 0 ? {} : { completedAt }
     });
   }
-  return foldContinuations(ordered, turns);
+  return foldContinuations(ordered, turns, continued);
 }
-function foldContinuations(runs, built) {
+function foldContinuations(runs, built, continued) {
   const folded = [];
   runs.forEach((run, index) => {
     const turn = built[index];
     const compaction = turn.items.some((item) => item.type === "contextCompaction");
     const head = folded.at(-1);
-    if (!isContinuation(run) || head === void 0 || head.compaction) {
+    if (!isContinuation(run) && !continued.has(run.runId) || head === void 0 || head.compaction) {
       folded.push({
         turn,
         compaction,
@@ -1131,7 +1144,9 @@ var CursorSession = class {
     try {
       run = await started;
     } catch (error) {
-      this.armWake();
+      this.starting = void 0;
+      if (this.cancelOnStart && this.shells) this.wakesHeld = true;
+      this.shellsChanged();
       throw error;
     } finally {
       this.starting = void 0;
@@ -1164,10 +1179,11 @@ var CursorSession = class {
   shellsChanged() {
     if (!this.shells) return;
     const shells = this.liveShells();
-    const shown = JSON.stringify(shells.map((shell) => [shell.taskId, shell.description]));
+    const held = this.wakesHeld && shells.length > 0;
+    const shown = JSON.stringify([...shells.map((shell) => [shell.taskId, shell.description]), ...held ? ["held"] : []]);
     if (shown !== this.shownShells) {
       this.shownShells = shown;
-      this.emit({ type: "shell/set", sessionId: this.options.sessionId, at: this.now, shells });
+      this.emit({ type: "shell/set", sessionId: this.options.sessionId, at: this.now, shells, ...held ? { held: true } : {} });
     }
     this.armWake();
   }
@@ -1611,7 +1627,7 @@ var CursorSession = class {
         const run = answer.run;
         this.run = run;
         if (run.id) {
-          this.options.recordPrompt?.({ agentId: agent.agentId, runId: run.id, text: text2, atMs: sentAt });
+          this.options.recordPrompt?.(this.wakeUuid === uuid ? { agentId: agent.agentId, runId: run.id, text: handoff.texts.filter((part) => part !== LOST_WAIT_NOTE).join("\n\n"), atMs: sentAt, continues: true } : { agentId: agent.agentId, runId: run.id, text: text2, atMs: sentAt });
           this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, runId: run.id });
         }
         outcome = { outcome: "delivered" };
@@ -1688,6 +1704,7 @@ var CursorSession = class {
         }
         this.run = answer.run;
         if (answer.run.id) {
+          if (this.wakeUuid === uuid) this.options.recordPrompt?.({ agentId: agent.agentId, runId: answer.run.id, text: "", atMs: this.now, continues: true });
           this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, runId: answer.run.id });
         }
         return { run: answer.run, inARow, total };
@@ -1960,7 +1977,7 @@ var LocalCursorHost = class _LocalCursorHost {
       recordPrompt: (record) => {
         const path = this.promptLogPath(record.agentId, request.cwd);
         if (path === void 0) return;
-        void appendPromptRecord(path, { runId: record.runId, text: record.text, atMs: record.atMs, ...record.notice ? { notice: true } : {} }).catch((error) => {
+        void appendPromptRecord(path, { runId: record.runId, text: record.text, atMs: record.atMs, ...record.notice ? { notice: true } : {}, ...record.continues ? { continues: true } : {} }).catch((error) => {
           this.options.report?.(`could not record the prompt of ${record.runId} at ${path}: ${error instanceof Error ? error.message : String(error)}`);
         });
       }
@@ -2070,7 +2087,7 @@ var LocalCursorHost = class _LocalCursorHost {
     }
     const store = await open(cwd);
     try {
-      return await readTurnTrace(store, agentId, runId);
+      return await readTurnTrace(store, agentId, runId, await this.prompts(agentId, cwd));
     } finally {
       await store.dispose?.().catch(() => void 0);
     }

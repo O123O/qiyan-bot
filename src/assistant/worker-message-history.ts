@@ -43,7 +43,7 @@ export async function readWorkerMessages(
     messages: visibleMessages.map((message) => ({
       id: message.id,
       turnId: message.turnId,
-      role: message.role === "you" ? "user" as const : "worker" as const,
+      role: message.role === "you" ? "user" as const : message.role === "event" ? "notice" as const : "worker" as const,
       body: message.body,
       completedAt: message.completedAt,
       status: message.terminalStatus,

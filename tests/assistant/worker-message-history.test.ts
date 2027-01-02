@@ -111,3 +111,15 @@ test("a large unbroken body spills even below the word threshold", async () => {
   assert.equal((result as any).wordCount, 1);
   assert.ok((result as any).inlineByteCount > 16_384);
 });
+
+test("a notice that started a turn is not attributed to the worker", async () => {
+  const result = await readWorkerMessages({
+    resolveSession: () => mapping,
+    writeResultFile: async () => { throw new Error("small result must stay inline"); },
+    readTurns: async () => ({
+      messages: [{ id: "e:t:request", turnId: "t", role: "event", body: "Build finished.", completedAt: 1, terminalStatus: "completed", turnOrder: 0, itemOrder: 0 }],
+      hasOlder: false, openTurnIds: [], terminalTurnIds: ["t"],
+    }),
+  }, { nickname: "worker", count: 5 }, new AbortController().signal);
+  assert.equal((result as any).messages[0].role, "notice");
+});

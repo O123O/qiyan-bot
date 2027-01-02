@@ -30,7 +30,7 @@ export class RuntimeRestartRecovery {
   constructor(private readonly deps: {
     listManaged(endpointId: string): readonly ManagedWorker[];
     resolve(endpointId: string, threadId: string): ManagedWorker | undefined;
-    native(session: RegistrySession): { availability: "ready" | "unavailable"; status: NativeSessionStatus } | undefined;
+    native(session: RegistrySession): { availability: "ready" | "unavailable"; status: NativeSessionStatus; heldBackgroundWork?: true } | undefined;
     enqueueResume(worker: ManagedWorker): void;
   }) {}
 
@@ -38,7 +38,7 @@ export class RuntimeRestartRecovery {
     if (kind !== "runtime-lost") return;
     for (const worker of this.deps.listManaged(endpointId)) {
       const live = this.deps.native(worker.session);
-      if (live?.availability !== "ready" || live.status !== "active") continue;
+      if (live?.availability !== "ready" || live.status !== "active" || live.heldBackgroundWork) continue;
       this.pending.set(keyOf(worker.session), {
         ...worker,
         endpointId: worker.session.endpoint,
@@ -95,13 +95,14 @@ export class RestartResumeTracker {
   observe(view: NativeSessionSnapshot): void {
     if (this.suspended || !this.deps.isLocal(view.endpointId) || view.availability !== "ready") return;
     const key = identityKey(view);
-    if (view.status === "active") {
+    // Held background work belongs to a worker that was stopped or failed, and stays that way.
+    if (view.status === "active" && !view.heldBackgroundWork) {
       if (this.tracked.has(key)) return;
       this.tracked.add(key);
       this.deps.store.mark(view, this.deps.now?.() ?? Date.now());
       return;
     }
-    if ((view.status === "idle" || view.status === "error") && this.tracked.delete(key)) this.deps.store.take(view);
+    if ((view.status === "idle" || view.status === "error" || view.heldBackgroundWork) && this.tracked.delete(key)) this.deps.store.take(view);
   }
 
   // Shutdown. Closing a local runtime settles its running turns as interrupted, which would
