@@ -216,6 +216,7 @@ export class LocalCursorHost {
       ...(this.options.steerHandoffMs === undefined ? {} : { steerHandoffMs: this.options.steerHandoffMs }),
       ...(this.options.lostWaitMs === undefined ? {} : { lostWaitMs: this.options.lostWaitMs }),
       ...(this.options.wakeDelayMs === undefined ? {} : { wakeDelayMs: this.options.wakeDelayMs }),
+      ...(this.options.openStore ? { goalActive: async (agentId: string) => (await this.goal(agentId, request.cwd)).goal?.status === "active" } : {}),
       recordPrompt: (record) => {
         const path = this.promptLogPath(record.agentId, request.cwd);
         if (path === undefined) return;

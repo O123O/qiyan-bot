@@ -24,7 +24,7 @@ export interface PromptRecord {
   // `text` is the notice for a run QiYan started to report finished background commands. The
   // owner wrote none of it, and Cursor's transcript holds an instruction of its own in its place.
   readonly notice?: true;
-  // The run continues the turn before it, which a notice started. `text` is what the owner sent
+  // The run continues the turn before it. `text` is what the owner sent
   // into that turn and this run began with, or empty when the owner sent nothing.
   readonly continues?: true;
 }

@@ -613,7 +613,7 @@ function matchRequests(runs, exchanges, ownRequest, ownLater = () => [], recorde
   }
   return requests;
 }
-var COMPLETION_PROMPT = /^(?:Briefly inform the user about the task result|\[System note\] (?:These background shell commands have finished|An earlier turn ended before these background subagent results))/u;
+var COMPLETION_PROMPT = /^(?:Briefly inform the user about the task result|\[QiYan\] The connection to Cursor (?:kept dropping|dropped before)|\[System note\] (?:These background shell commands have finished|An earlier turn ended before these background subagent results))/u;
 function findExchange(exchanges, from, claimed, matches) {
   for (let index = from; index < exchanges.length; index += 1) {
     if (claimed.has(index)) continue;
@@ -980,9 +980,28 @@ var STEER_GRACE_MS = 5e3;
 var RESUME_DELAYS_MS = [2e3, 5e3, 15e3, 3e4, 6e4];
 var MAX_RESUMES = 20;
 var DROPPED_CONNECTION = /NGHTTP2_|stream closed|ECONNRESET|socket hang up|repeated resume attempts|connection was interrupted|\[aborted\]|^\s*aborted\s*$|connection failed repeatedly/iu;
+var UPLOAD_TIMEOUT = /^(?:\[deadline_exceeded\] )?bidi_append_deadline_exceeded\b/u;
+var BARE_TIMEOUT = /^(?:\[deadline_exceeded\] )?the operation timed out$/u;
+var SERVER_STATUS = /^(?:\[[a-z_]+\] )?HTTP (?:500|50[234]|52[0-4])$/u;
+var UNAVAILABLE = /^\[unavailable\](?: |$)/u;
+var RATE_LIMITED = /^(?:\[[a-z_]+\] )?HTTP 429$/u;
+var RESUME_REFUSED = /* @__PURE__ */ new Set(["resume_nothing_saved", "resume_not_interrupted", "resume_missing_last_run", "resume_options_missing"]);
+function errorCode(error) {
+  return typeof error === "object" && error !== null ? error.code : void 0;
+}
+function resumable(message, code, wrapped) {
+  if (DROPPED_CONNECTION.test(message) || UPLOAD_TIMEOUT.test(message) || SERVER_STATUS.test(message)) return true;
+  const named = typeof code === "string";
+  if (wrapped && BARE_TIMEOUT.test(message) && (code === "deadline_exceeded" || !named && message.startsWith("["))) return true;
+  return (code === "unavailable" || !named && UNAVAILABLE.test(message)) && !RATE_LIMITED.test(message) && !message.includes("ALPN protocol failed to negotiate");
+}
 var STEER_HANDOFF_MS = 5 * 6e4;
 var LOST_WAIT_MS = 10 * 6e4;
 var LOST_WAIT_NOTE = "[QiYan] The connection to Cursor kept dropping while you waited without output (for example in AwaitShell), and each reconnect started that wait over, so the wait was lost. Check the state of whatever you were waiting on and continue. Keep each wait under 10 minutes and check again as often as needed: a longer wait does not survive a dropped connection.";
+var GOAL_NOTE = "[QiYan] The connection to Cursor dropped before the next step of your goal began. Your goal is still active. Continue working toward it now.";
+var GOAL_CLEAR = /^\s*\/goal clear\b/u;
+var isNote = (text2) => text2 === LOST_WAIT_NOTE || text2 === GOAL_NOTE;
+var WORK_EVENTS2 = /* @__PURE__ */ new Set(["assistant", "thinking", "tool_call", "summary", "task"]);
 var STEER_HANDOFF_POLL_MS = 15e3;
 var CURSOR_SETTING_SOURCES = ["all"];
 var CursorSession = class {
@@ -1030,6 +1049,12 @@ var CursorSession = class {
   // is measured up to here, not to the run's end: a run that was busy when its network went away
   // was not waiting, however long the SDK then spent retrying before it gave up.
   reconnectingSince;
+  // Where the current stretch of silence began, and the longest one a reconnect ended.
+  quietFrom = 0;
+  longestQuietMs = 0;
+  // Whether the run being drained would be continued as a lost wait if it dropped now.
+  lostWaitNow;
+  progress;
   // Settles when the CURRENT run's stream ends -- which, for a turn that is then resumed, is
   // well before the turn does. What a steer's "the turn ended" grace counts from.
   runEnded;
@@ -1057,6 +1082,16 @@ var CursorSession = class {
   get now() {
     return (this.options.now ?? Date.now)();
   }
+  get wrapped() {
+    try {
+      return this.sdk.subagents?.active === true;
+    } catch {
+      return false;
+    }
+  }
+  quietMs() {
+    return Math.max(this.longestQuietMs, (this.reconnectingSince ?? this.now) - this.quietFrom);
+  }
   subscribe(listener) {
     this.listeners.add(listener);
     return () => {
@@ -1071,8 +1106,13 @@ var CursorSession = class {
       cwd: this.options.cwd,
       settingSources: CURSOR_SETTING_SOURCES,
       onConnectionStateChange: (state) => {
-        if (state.state === "reconnecting") this.reconnectingSince ??= this.now;
-        else if (state.state === "connected") this.reconnectingSince = void 0;
+        if (state.state === "reconnecting" && this.reconnectingSince === void 0) {
+          this.longestQuietMs = this.quietMs();
+          this.reconnectingSince = this.now;
+        } else if (state.state === "connected" && this.reconnectingSince !== void 0) {
+          this.reconnectingSince = void 0;
+          this.quietFrom = this.now;
+        }
       }
     };
     const mcp = this.options.mcpServers ? { mcpServers: this.options.mcpServers } : {};
@@ -1162,7 +1202,7 @@ var CursorSession = class {
     this.activeUuid = uuid;
     if (run.id) this.options.recordPrompt?.({ agentId: agent.agentId, runId: run.id, text: text2, atMs: sentAt });
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...run.id ? { runId: run.id } : {} });
-    this.settling = this.consume(run, uuid);
+    this.settling = this.consume(run, uuid, text2);
     this.shellsChanged();
     return true;
   }
@@ -1309,9 +1349,17 @@ var CursorSession = class {
     const sentAt = this.now;
     const waiting = { run, text: text2, since: sentAt };
     this.waitingSteers.add(waiting);
-    const answer = run.steer(text2).then((value) => ({ value }), (error) => ({ error }));
+    if (this.progress && GOAL_CLEAR.test(text2)) this.progress.clearsGoal = true;
+    const ended = (this.runEnded ?? this.settling ?? Promise.resolve()).catch(() => void 0);
+    const answer = run.steer(text2).then(async (value) => {
+      if (value === "revert_to_followup" && !waiting.handoff && this.lostWaitNow?.run === run && this.lostWaitNow.check()) {
+        waiting.reverted = true;
+        await within(ended, this.options.steerGraceMs ?? STEER_GRACE_MS);
+      }
+      return { value };
+    }, (error) => ({ error }));
     let timer;
-    const turnEnded = (this.runEnded ?? this.settling ?? Promise.resolve()).catch(() => void 0).then(() => new Promise((resolve2) => {
+    const turnEnded = ended.then(() => new Promise((resolve2) => {
       if (waiting.handoff) {
         resolve2(TURN_ENDED);
         return;
@@ -1443,8 +1491,10 @@ var CursorSession = class {
   // A run that failed because its connection to Cursor dropped is not the end of the turn: the
   // agent resumes it from its last saved step (`resumeTurn`), as a new run under the same turn,
   // and this keeps draining until a run ends for another reason. A stop or a close ends that.
-  async consume(first, uuid) {
+  async consume(first, uuid, prompt = "") {
     let run = first;
+    const progress = { open: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set(), ended: /* @__PURE__ */ new Set(), worked: false, clearsGoal: GOAL_CLEAR.test(prompt) };
+    this.progress = progress;
     let status = "failed";
     let result;
     let failure;
@@ -1461,7 +1511,7 @@ var CursorSession = class {
           endRun = resolve2;
         });
         try {
-          const drained = await this.drain(run, () => {
+          const drained = await this.drain(run, progress, total < MAX_RESUMES, () => {
             streamed = true;
           });
           if ("abandoned" in drained) {
@@ -1484,7 +1534,7 @@ var CursorSession = class {
                 ...typeof message === "string" && message.length > 0 ? { reason: message } : {},
                 ...typeof outcome.status === "string" && outcome.status.toLowerCase() === "expired" ? { expired: true } : {}
               };
-              if (typeof message === "string" && DROPPED_CONNECTION.test(message)) dropped = message;
+              if (typeof message === "string" && resumable(message, outcome.error?.code, this.wrapped)) dropped = message;
             }
           }
         } catch (error) {
@@ -1492,7 +1542,7 @@ var CursorSession = class {
           result = void 0;
           failure = void 0;
           thrown = error instanceof Error ? error.message : String(error);
-          if (DROPPED_CONNECTION.test(thrown)) dropped = thrown;
+          if (resumable(thrown, errorCode(error), this.wrapped)) dropped = thrown;
         }
         if (dropped !== void 0 && this.lastRunQuietMs >= (this.options.lostWaitMs ?? LOST_WAIT_MS) && total < MAX_RESUMES && !this.closed && !this.stopRequested) {
           total += 1;
@@ -1520,9 +1570,9 @@ var CursorSession = class {
           try {
             if (handoff !== void 0) {
               const sent = await this.handOff(run, uuid, handoff);
-              if (sent) next = { run: sent, inARow: 0, total };
+              if (sent) next = { run: sent, inARow: 0, total, sent: true };
             } else {
-              next = await this.resumeDropped(uuid, dropped, inARow, total);
+              next = await this.resumeDropped(run, uuid, dropped, inARow, total, progress);
             }
           } finally {
             if (!next) this.run = void 0;
@@ -1544,7 +1594,11 @@ var CursorSession = class {
           }
           break;
         }
-        if (this.tasks.size > 0) {
+        if (next.sent) {
+          progress.open.clear();
+          progress.worked = false;
+        }
+        if (next.sent && this.tasks.size > 0) {
           this.tasks.clear();
           this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [] });
         }
@@ -1555,6 +1609,8 @@ var CursorSession = class {
       }
     } finally {
       this.run = void 0;
+      this.progress = void 0;
+      this.lostWaitNow = void 0;
       this.activeUuid = void 0;
       this.wakeUuid = void 0;
       if (this.shells) {
@@ -1600,7 +1656,7 @@ var CursorSession = class {
         type: "session/notice",
         sessionId: this.options.sessionId,
         at: this.now,
-        message: handoff.reason === "steer" ? `turn ${uuid}: Cursor sent nothing for ${minutes} min while your message waited (a wait it does not report, such as AwaitShell); stopping that wait and sending your message` : `turn ${uuid}: the connection to Cursor kept dropping during a silent wait of ${minutes} min (such as AwaitShell), and resuming would only start that wait over; continuing the turn with a note that the wait was lost`
+        message: handoff.reason === "goal" ? `turn ${uuid}: the connection to Cursor dropped between steps of an active goal; continuing the goal` : handoff.reason === "steer" ? `turn ${uuid}: Cursor sent nothing for ${minutes} min while your message waited (a wait it does not report, such as AwaitShell); stopping that wait and sending your message` : `turn ${uuid}: the connection to Cursor kept dropping during a silent wait of ${minutes} min (such as AwaitShell), and resuming would only start that wait over; continuing the turn with a note that the wait was lost`
       });
       await within(Promise.race([stoppedRun.cancel().catch(() => void 0), stopped]), startWait);
       if (!agent) return void 0;
@@ -1627,7 +1683,13 @@ var CursorSession = class {
         const run = answer.run;
         this.run = run;
         if (run.id) {
-          this.options.recordPrompt?.(this.wakeUuid === uuid ? { agentId: agent.agentId, runId: run.id, text: handoff.texts.filter((part) => part !== LOST_WAIT_NOTE).join("\n\n"), atMs: sentAt, continues: true } : { agentId: agent.agentId, runId: run.id, text: text2, atMs: sentAt });
+          this.options.recordPrompt?.({
+            agentId: agent.agentId,
+            runId: run.id,
+            text: handoff.texts.filter((part) => !isNote(part)).join("\n\n"),
+            atMs: sentAt,
+            continues: true
+          });
           this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, runId: run.id });
         }
         outcome = { outcome: "delivered" };
@@ -1637,7 +1699,7 @@ var CursorSession = class {
         type: "session/notice",
         sessionId: this.options.sessionId,
         at: this.now,
-        message: handoff.reason === "steer" ? `turn ${uuid}: Cursor did not start a run with your message after its silent wait was stopped` : `turn ${uuid}: Cursor did not start a run to continue the turn after its silent wait was lost`
+        message: handoff.reason === "goal" ? `turn ${uuid}: Cursor did not start a run to continue the goal` : handoff.reason === "steer" ? `turn ${uuid}: Cursor did not start a run with your message after its silent wait was stopped` : `turn ${uuid}: Cursor did not start a run to continue the turn after its silent wait was lost`
       });
       return void 0;
     } finally {
@@ -1648,13 +1710,13 @@ var CursorSession = class {
   // Resumes a turn whose connection dropped, after a wait that grows with each attempt in a row.
   // Returns the run that continues it, already installed as the turn's run, or nothing when the
   // turn should end as it is: the SDK cannot resume, the owner stopped it, or the attempts ran
-  // out. A resume that fails, or that Cursor does not answer within `startWaitMs`, counts as an
-  // attempt.
+  // out, or the SDK refused for good. Any other resume that fails, or that Cursor does not answer
+  // within `startWaitMs`, counts as an attempt.
   //
   // A stop or a close cuts short both the wait and a `resumeTurn` call still in flight -- the
   // same network that dropped the turn can leave that call unanswered, and a stop must not wait
   // on it. A run that arrives after being given up on is cancelled.
-  async resumeDropped(uuid, reason, inARow, total) {
+  async resumeDropped(dropped, uuid, reason, inARow, total, progress) {
     const what = "connection to Cursor dropped";
     const agent = this.agent;
     const delays = this.options.resumeDelaysMs ?? RESUME_DELAYS_MS;
@@ -1700,11 +1762,27 @@ var CursorSession = class {
         }
         if ("error" in answer) {
           reason = answer.error instanceof Error ? answer.error.message : String(answer.error);
+          const code = errorCode(answer.error);
+          if (code === "resume_not_interrupted" && this.options.goalActive && !progress.clearsGoal) {
+            const active = await within(
+              Promise.race([this.options.goalActive(agent.agentId).catch(() => false), stopped]),
+              this.options.startWaitMs ?? START_WAIT_MS
+            );
+            if (stopping()) return void 0;
+            if (active === true) {
+              const run = await this.handOff(dropped, uuid, { texts: [GOAL_NOTE], silentMs: 0, reason: "goal", settle: () => void 0 });
+              return run ? { run, inARow, total, sent: true } : void 0;
+            }
+          }
+          if (RESUME_REFUSED.has(code)) {
+            this.emit({ type: "session/notice", sessionId: this.options.sessionId, at: this.now, message: `turn ${uuid}: not resumed (${reason})` });
+            return void 0;
+          }
           continue;
         }
         this.run = answer.run;
         if (answer.run.id) {
-          if (this.wakeUuid === uuid) this.options.recordPrompt?.({ agentId: agent.agentId, runId: answer.run.id, text: "", atMs: this.now, continues: true });
+          this.options.recordPrompt?.({ agentId: agent.agentId, runId: answer.run.id, text: "", atMs: this.now, continues: true });
           this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, runId: answer.run.id });
         }
         return { run: answer.run, inARow, total };
@@ -1719,12 +1797,20 @@ var CursorSession = class {
   // sent nothing meanwhile with no tool call or subagent of it open (see `STEER_HANDOFF_MS`). The
   // silence is measured through `wait()` as well as the stream: a run whose stream ended but whose
   // result never comes holds the owner's message just the same.
-  async drain(run, onEvent) {
+  async drain(run, progress, mayRecover, onProgress) {
     const limit = this.options.steerHandoffMs ?? STEER_HANDOFF_MS;
     this.lastRunQuietMs = 0;
     this.reconnectingSince = void 0;
-    const openCalls = /* @__PURE__ */ new Set();
+    this.longestQuietMs = 0;
+    const openCalls = progress.open;
+    const carried = /* @__PURE__ */ new Set([...openCalls, ...this.tasks.keys()]);
     let lastEventAt = this.now;
+    this.quietFrom = lastEventAt;
+    const quiet = () => progress.worked && openCalls.size === 0 && this.tasks.size === 0 ? this.quietMs() : 0;
+    this.lostWaitNow = {
+      run,
+      check: () => mayRecover && !this.closed && !this.stopRequested && quiet() >= (this.options.lostWaitMs ?? LOST_WAIT_MS)
+    };
     let timer;
     const arm = (check, ms) => {
       timer = setTimeout(check, ms);
@@ -1734,7 +1820,7 @@ var CursorSession = class {
       if (!(limit > 0)) return;
       const poll = Math.min(limit, STEER_HANDOFF_POLL_MS);
       const check = () => {
-        const waiting = [...this.waitingSteers].filter((steer) => steer.run === run && steer.handoff === void 0);
+        const waiting = [...this.waitingSteers].filter((steer) => steer.run === run && steer.handoff === void 0 && !steer.reverted);
         if (waiting.length === 0 || openCalls.size > 0 || this.tasks.size > 0 || this.closed || this.stopRequested) {
           arm(check, poll);
           return;
@@ -1758,7 +1844,6 @@ var CursorSession = class {
       this.abandonRun = { run, abandon: () => resolve2({ abandoned: true }) };
     });
     const gaveUp = Promise.race([handedOff, abandoned]);
-    const endedCalls = /* @__PURE__ */ new Set();
     const events = run.stream()[Symbol.asyncIterator]();
     const thinking = this.liveThinking();
     let streamDone = false;
@@ -1770,17 +1855,46 @@ var CursorSession = class {
           streamDone = true;
           break;
         }
-        lastEventAt = this.now;
-        this.reconnectingSince = void 0;
         const event = next.value;
-        if (event.type === "tool_call" && typeof event.call_id === "string") {
-          const status = typeof event.status === "string" ? event.status : "running";
-          if (status !== "running") {
-            openCalls.delete(event.call_id);
-            endedCalls.add(event.call_id);
-          } else if (!endedCalls.has(event.call_id)) openCalls.add(event.call_id);
+        if (event.type === "status") {
+          this.project(event, thinking);
+          continue;
         }
-        onEvent();
+        lastEventAt = this.now;
+        this.quietFrom = lastEventAt;
+        this.longestQuietMs = 0;
+        this.reconnectingSince = void 0;
+        if (WORK_EVENTS2.has(event.type)) progress.worked = true;
+        let advanced = true;
+        let movedOn = event.type === "assistant" || event.type === "thinking";
+        if (event.type === "tool_call" && typeof event.call_id === "string") {
+          const id = event.call_id;
+          const status = typeof event.status === "string" ? event.status : "running";
+          movedOn = !progress.seen.has(id);
+          carried.delete(id);
+          if (status !== "running") {
+            advanced = !progress.ended.has(id);
+            openCalls.delete(id);
+            progress.ended.add(id);
+          } else {
+            advanced = movedOn;
+            if (progress.ended.has(id) && !openCalls.has(id) && event.name !== "task") carried.add(id);
+            openCalls.add(id);
+          }
+          progress.seen.add(id);
+        } else if (event.type === "task") {
+          carried.delete(typeof event.text === "string" && event.text || "task");
+        }
+        if (movedOn && carried.size > 0) {
+          let dropped = false;
+          for (const id of carried) {
+            openCalls.delete(id);
+            if (this.tasks.delete(id)) dropped = true;
+          }
+          carried.clear();
+          if (dropped) this.emit({ type: "task/set", sessionId: this.options.sessionId, at: this.now, tasks: [...this.tasks.values()] });
+        }
+        if (advanced) onProgress();
         this.project(event, thinking);
       }
       thinking.finish();
@@ -1788,7 +1902,7 @@ var CursorSession = class {
     } finally {
       clearTimeout(timer);
       this.abandonRun = void 0;
-      this.lastRunQuietMs = openCalls.size === 0 && this.tasks.size === 0 ? Math.max(0, (this.reconnectingSince ?? this.now) - lastEventAt) : 0;
+      this.lastRunQuietMs = quiet();
       if (!streamDone) void Promise.resolve(events.return?.()).catch(() => void 0);
     }
   }
@@ -1974,6 +2088,7 @@ var LocalCursorHost = class _LocalCursorHost {
       ...this.options.steerHandoffMs === void 0 ? {} : { steerHandoffMs: this.options.steerHandoffMs },
       ...this.options.lostWaitMs === void 0 ? {} : { lostWaitMs: this.options.lostWaitMs },
       ...this.options.wakeDelayMs === void 0 ? {} : { wakeDelayMs: this.options.wakeDelayMs },
+      ...this.options.openStore ? { goalActive: async (agentId) => (await this.goal(agentId, request.cwd)).goal?.status === "active" } : {},
       recordPrompt: (record) => {
         const path = this.promptLogPath(record.agentId, request.cwd);
         if (path === void 0) return;

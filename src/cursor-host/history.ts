@@ -582,8 +582,9 @@ function matchRequests(
   return requests;
 }
 
-// Cursor's instruction to the model after background work ends, and the wrapper's fallback note.
-const COMPLETION_PROMPT = /^(?:Briefly inform the user about the task result|\[System note\] (?:These background shell commands have finished|An earlier turn ended before these background subagent results))/u;
+// Cursor's instruction to the model after background work ends, the wrapper's fallback note, and
+// the notes this host continues a turn with (`LOST_WAIT_NOTE` and `GOAL_NOTE` in session.ts).
+const COMPLETION_PROMPT = /^(?:Briefly inform the user about the task result|\[QiYan\] The connection to Cursor (?:kept dropping|dropped before)|\[System note\] (?:These background shell commands have finished|An earlier turn ended before these background subagent results))/u;
 
 function findExchange(
   exchanges: readonly CursorTranscriptExchange[],
