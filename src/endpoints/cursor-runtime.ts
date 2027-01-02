@@ -60,9 +60,13 @@ interface ThreadState {
   running: string[];
   // The running turn, when the host started it to report finished background commands.
   selfTurn?: string | undefined;
+  // The send such a turn overtook. The host refuses that send, and the plugin wire does not
+  // carry the code it refuses with.
+  overtaken?: string | undefined;
   // Subagents of the running turn, and background commands, which outlive it.
   tasks?: Array<{ description?: string; model?: string }>;
   shells?: Array<{ description?: string }>;
+  shellsHeld?: boolean;
   items: Map<string, Array<{ type: string; id: string; text: string; phase: string }>>;
   // The message currently being streamed, per turn. Absent once a tool call closes it, which is
   // what makes the NEXT run of text a new message instead of more of the old one.
@@ -235,6 +239,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   private endpointState: "starting" | "ready" | "unavailable" | "stopped" = "starting";
   private readonly emitter = new EventEmitter();
   private readonly threads = new Map<string, ThreadState>();
+  // Background commands reported while a session opens, before it has a thread here.
+  private readonly opening = new Map<string, CursorSessionEvent | undefined>();
   private plugin: CursorPluginClient | undefined;
   private digest: string | undefined;
 
@@ -373,8 +379,16 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const existing = this.threads.get(threadId);
     if (existing) return this.threadView(threadId, existing.cwd);
     const sessionId = randomUUID();
-    await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
+    let early: CursorSessionEvent | undefined;
+    this.opening.set(sessionId, undefined);
+    try {
+      await this.pluginRequest("open", [{ sessionId, cwd, model: this.options.model, agentId: threadId }]);
+      early = this.opening.get(sessionId);
+    } finally {
+      this.opening.delete(sessionId);
+    }
     this.threads.set(threadId, { cwd, sessionId, running: [], items: new Map(), openItem: new Map(), boundaries: new Map(), runTurnIds: new Map(), steerIds: new Map(), followUpIds: new Map(), lateSteerNotices: 0, generation: 0 });
+    if (early) this.project(early);
     // A goal this agent already has -- set by its model before QiYan last restarted -- reaches the
     // panel now, rather than at the end of whatever turn runs next.
     this.watchGoal(threadId, true);
@@ -420,6 +434,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // clientUserMessageId while the store keys them by run id, so a page walk that crossed
     // between the two produced an unresolvable cursor.
     state.running.push(turnId);
+    state.overtaken = undefined;
     state.generation += 1;
     try {
       const accepted = await this.pluginRequest<boolean>("send", [
@@ -440,7 +455,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       state.running = state.running.filter((id) => id !== turnId);
       state.generation += 1;
       // The host began a turn of its own before this send reached it, and took nothing.
-      if (error instanceof AppError && error.code === "SESSION_BUSY") {
+      if (state.overtaken === turnId) {
+        state.overtaken = undefined;
         if (state.selfTurn !== undefined) throw busyWith(threadId, state.selfTurn);
       }
       // A change in background work while this send was pending was not published.
@@ -762,7 +778,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       // narrows an impossible case; it is not a total guarantee.
       data: page.map((turn) => {
         const mapped = state.runTurnIds.get(turn.id);
-        if (mapped === undefined || claimed.has(mapped)) {
+        // A turn named by its own first run keeps that name; a later run of it that history did
+        // not fold in keeps its own.
+        const taken = mapped !== undefined && mapped !== turn.id && state.runTurnIds.get(mapped) === mapped;
+        if (mapped === undefined || taken || claimed.has(mapped)) {
           return rekeyTurn(turn, undefined, sendIdsOf(undefined, state.followUpIds.get(turn.id)));
         }
         claimed.add(mapped);
@@ -1138,7 +1157,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // does not have to re-derive the check.
     if (typeof event?.sessionId !== "string" || !CursorRuntime.EVENT_TYPES.has(event.type)) return;
     const threadId = this.threadOf(event.sessionId);
-    if (!threadId) return;
+    if (!threadId) {
+      if (event.type === "shell/set" && this.opening.has(event.sessionId)) this.opening.set(event.sessionId, event);
+      return;
+    }
     // The live status line: what the worker is doing RIGHT NOW, replaced in place.
     //
     // Deliberately NOT an item. An item is history -- it is stored, it is re-read on reload, and
@@ -1247,6 +1269,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       if (!state) return;
       // The host starts such a turn only when it has none, so a turn claimed here is a send
       // still on its way, which the host will refuse as busy.
+      const pending = state.running[0];
+      if (pending !== undefined && ![...state.runTurnIds.values()].includes(pending)) state.overtaken = pending;
       state.running = [event.uuid];
       state.selfTurn = event.uuid;
       state.generation += 1;
@@ -1315,6 +1339,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       const state = this.threads.get(threadId);
       if (!state || !Array.isArray(event.shells)) return;
       state.shells = event.shells;
+      state.shellsHeld = event.held === true;
       this.publishTasks(threadId, state);
       this.publishActivity(threadId, state);
       return;
@@ -1460,9 +1485,9 @@ function finalAnswer(
   return items.map((item) => (item.type === "agentMessage" ? { ...item, phase: "final_answer" } : item));
 }
 
-function activityOf(state: ThreadState): { backgroundTasks: number; subagents: number } | undefined {
+function activityOf(state: ThreadState): { backgroundTasks: number; subagents: number; held?: true } | undefined {
   const backgroundTasks = state.shells?.length ?? 0;
-  return backgroundTasks > 0 ? { backgroundTasks, subagents: 0 } : undefined;
+  return backgroundTasks > 0 ? { backgroundTasks, subagents: 0, ...(state.shellsHeld ? { held: true as const } : {}) } : undefined;
 }
 
 // `definite` says nothing was sent, so the caller may steer the message into `runningTurnId`.

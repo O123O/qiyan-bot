@@ -918,6 +918,7 @@ export async function readTurnTrace(
   store: LocalAgentStoreLike,
   agentId: string,
   runId: string,
+  prompts?: ReadonlyMap<string, RecordedPrompt>,
 ): Promise<Array<{ atMs?: number; text: string }>> {
   // ATTRIBUTION FIRST, the same rule `listRuns` enforces per row: the store is opened per
   // WORKSPACE, and two QiYan workers sharing a cwd share it. A caller-supplied run id taken
@@ -939,7 +940,7 @@ export async function readTurnTrace(
   const ordered = [...runs].sort((left, right) => left.turnNumber - right.turnNumber);
   const turnRuns = [own];
   for (const run of ordered.slice(ordered.indexOf(own) + 1)) {
-    if (!isContinuation(run)) break;
+    if (!isContinuation(run) && prompts?.get(run.runId)?.continues !== true) break;
     turnRuns.push(run);
   }
   const entries: Array<{ atMs?: number; text: string }> = [];
@@ -1007,13 +1008,27 @@ export async function readAgentHistory(
     completed: boolean;
   }>();
   const notices = new Set<string>();
+  const continued = new Set<string>();
   for (const run of ordered) {
     const events = await listRunEvents(store, run.runId);
     // A run a notice started is a turn whatever its stream holds.
     const notice = options.prompts?.get(run.runId)?.notice === true;
-    if (notice) notices.add(run.runId);
-    const outcome = notice ? { summarized: false, completed: false } : summaryOutcome(events);
+    const continues = options.prompts?.get(run.runId)?.continues === true;
+    if (notice || continues) notices.add(run.runId);
+    const outcome = notice || continues ? { summarized: false, completed: false } : summaryOutcome(events);
     const own = outcome.summarized ? { request: { text: "" }, later: [] } : ownMessages(events, notice);
+    if (continues) {
+      // Whatever started this run was sent into the turn it continues.
+      continued.add(run.runId);
+      const first = recordedPrompt(options.prompts, run.runId);
+      read.set(run.runId, {
+        request: { text: "" },
+        later: [...(first.text.length > 0 ? [first] : []), ...own.later],
+        answers: answerTexts(run.result, events),
+        ...outcome,
+      });
+      continue;
+    }
     read.set(run.runId, {
       request: own.request,
       // Only where the stream has none: the run's own stream is the better evidence.
@@ -1156,7 +1171,7 @@ export async function readAgentHistory(
       ...(completedAt === undefined ? {} : { completedAt }),
     });
   }
-  return foldContinuations(ordered, turns);
+  return foldContinuations(ordered, turns, continued);
 }
 
 // One turn per conversation turn, not per run: a run that continues the turn before it (see
@@ -1165,14 +1180,14 @@ export async function readAgentHistory(
 // way the live view numbers one turn's messages across the drop; the turn ends the way its LAST
 // run ended, so a failure line from a run that was then resumed is dropped, and an earlier run's
 // messages are re-phased by how the whole turn ended.
-function foldContinuations(runs: readonly RunDocument[], built: readonly CursorHistoryTurn[]): CursorHistoryTurn[] {
+function foldContinuations(runs: readonly RunDocument[], built: readonly CursorHistoryTurn[], continued: ReadonlySet<string>): CursorHistoryTurn[] {
   type Item = CursorHistoryTurn["items"][number];
   const folded: Array<{ turn: CursorHistoryTurn; answers: number; later: number; compaction: boolean }> = [];
   runs.forEach((run, index) => {
     const turn = built[index]!;
     const compaction = turn.items.some((item) => item.type === "contextCompaction");
     const head = folded.at(-1);
-    if (!isContinuation(run) || head === undefined || head.compaction) {
+    if ((!isContinuation(run) && !continued.has(run.runId)) || head === undefined || head.compaction) {
       folded.push({
         turn, compaction,
         answers: turn.items.filter((item) => item.type === "agentMessage" && item.id !== failureItemId(turn.id)).length,

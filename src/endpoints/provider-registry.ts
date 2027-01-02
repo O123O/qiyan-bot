@@ -90,6 +90,9 @@ export interface ProviderCapabilities {
   // than in a turn of its own (Pi: it records entries, not runs). compact_session then also looks
   // for its compaction in that turn, at the cost of reading it in full.
   readonly compactionJoinsLastTurn: boolean;
+  // Whether background work reported with no turn proves that no start is pending. False for a
+  // provider that queues a start behind such work (Claude), where the missing turn may yet appear.
+  readonly backgroundWorkHoldsNoStart: boolean;
 }
 
 export type OptionName = "model" | "effort" | "context_len";
@@ -110,6 +113,7 @@ export const CODEX_PROVIDER: ProviderDescriptor = {
     goalObjectiveRestated: false,
     goalCommandsAreTurns: false,
     compactionJoinsLastTurn: false,
+    backgroundWorkHoldsNoStart: false,
     settingsPersistNatively: true,
     requiresThreadMaterialization: true,
     resumeNeedsCwd: false,
@@ -131,6 +135,7 @@ export const CLAUDE_PROVIDER: ProviderDescriptor = {
     goalObjectiveRestated: false,
     goalCommandsAreTurns: true,
     compactionJoinsLastTurn: false,
+    backgroundWorkHoldsNoStart: false,
     settingsPersistNatively: false,
     requiresThreadMaterialization: false,
     resumeNeedsCwd: true,
@@ -164,6 +169,7 @@ export const CURSOR_PROVIDER: ProviderDescriptor = {
     goalObjectiveRestated: true,
     goalCommandsAreTurns: true,
     compactionJoinsLastTurn: false,
+    backgroundWorkHoldsNoStart: true,
     // Nothing on the far side remembers a setting QiYan asked for and has not yet applied; the
     // runtime applies it on the next send or reports that it could not.
     settingsPersistNatively: false,
@@ -228,6 +234,7 @@ export const PI_PROVIDER: ProviderDescriptor = {
     // A goal set on an idle worker starts a run; the runtime reports it as a turn.
     goalCommandsAreTurns: true,
     compactionJoinsLastTurn: true,
+    backgroundWorkHoldsNoStart: false,
     // Pi records every model and thinking-level change in the session file and restores them on
     // reopen, so a setting applied once stays applied.
     settingsPersistNatively: true,

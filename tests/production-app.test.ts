@@ -1078,6 +1078,18 @@ test("start recovery never proves absence from a non-exhausted bounded window", 
   assert.equal(store.get(operation.id)?.state, "uncertain");
 });
 
+test("start recovery proves absence beside background work that cannot hold a start", () => {
+  const store = new OperationStore(createTestDatabase());
+  const args = { nickname: "worker", content: "message", attachment_ids: [], mode: "start" };
+  const operation = store.prepare({ contextId: "ctx", attemptId: "attempt", callId: "call", kind: "send_to_session", args });
+  store.markDispatched(operation.id);
+  store.fail(operation.id, { message: "timeout" }, true);
+  const history = { thread: { status: { type: "active" }, turns: [], historyWindow: { exhausted: true } } };
+  assert.equal(reconcileAbsentRecoveredSendStart(store, store.listRecoverable()[0]!, history, () => assert.fail("an active turn may be the start")), false);
+  assert.equal(reconcileAbsentRecoveredSendStart(store, store.listRecoverable()[0]!, history, () => undefined, { noTurnPending: true }), true);
+  assert.equal(store.get(operation.id)?.state, "failed");
+});
+
 test("start recovery never proves absence from an unhydrated suffix", () => {
   const store = new OperationStore(createTestDatabase());
   const args = { nickname: "worker", content: "message", attachment_ids: [], mode: "start" };

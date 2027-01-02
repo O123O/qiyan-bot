@@ -24,6 +24,9 @@ export interface PromptRecord {
   // `text` is the notice for a run QiYan started to report finished background commands. The
   // owner wrote none of it, and Cursor's transcript holds an instruction of its own in its place.
   readonly notice?: true;
+  // The run continues the turn before it, which a notice started. `text` is what the owner sent
+  // into that turn and this run began with, or empty when the owner sent nothing.
+  readonly continues?: true;
 }
 
 export type RecordedPrompt = Omit<PromptRecord, "runId">;
@@ -71,9 +74,9 @@ export function parsePromptLog(text: string): Map<string, RecordedPrompt> {
     let entry: unknown;
     try { entry = JSON.parse(trimmed); } catch { continue; }
     if (typeof entry !== "object" || entry === null) continue;
-    const { runId, text: prompt, atMs, notice } = entry as { runId?: unknown; text?: unknown; atMs?: unknown; notice?: unknown };
+    const { runId, text: prompt, atMs, notice, continues } = entry as { runId?: unknown; text?: unknown; atMs?: unknown; notice?: unknown; continues?: unknown };
     if (typeof runId !== "string" || runId.length === 0 || typeof prompt !== "string") continue;
-    records.set(runId, { text: prompt, ...(typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {}), ...(notice === true ? { notice: true as const } : {}) });
+    records.set(runId, { text: prompt, ...(typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {}), ...(notice === true ? { notice: true as const } : {}), ...(continues === true ? { continues: true as const } : {}) });
   }
   return records;
 }

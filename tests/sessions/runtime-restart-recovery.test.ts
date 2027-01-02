@@ -265,3 +265,24 @@ test("a runtime loss while QiYan stays up is left to the in-process recovery, no
   assert.deepEqual(value.resumed, []);
   assert.equal(value.rows(), 0);
 });
+
+test("background work held after a stopped turn does not resume the worker after a restart", () => {
+  const value = restartHarness();
+  const before = value.startProcess();
+  const identity = identityOf(localSession);
+  before.native.register(identity, 1);
+  runTurn(before.native, localSession, "turn-1", true);
+  const nativeActivity = { backgroundTasks: 1, subagents: 0, held: true };
+  before.native.observe("local", 1, "thread/status/changed", { threadId: localSession.thread_id, status: { type: "active" }, nativeActivity });
+  before.native.applyRefresh(before.native.captureRefresh(identity, 1), { status: "active", nativeActivity });
+  assert.equal(before.native.view(identity)?.backgroundWork, true);
+  assert.equal(value.rows(), 0);
+
+  runTurn(before.native, localSession, "turn-2", true);
+  before.native.observe("local", 1, "thread/status/changed", {
+    threadId: localSession.thread_id, status: { type: "active" }, nativeActivity: { backgroundTasks: 1, subagents: 0 },
+  });
+  assert.equal(value.rows(), 1, "ordinary background work is still resumed");
+  restore(value.startProcess(), localSession, "idle");
+  assert.deepEqual(value.resumed, ["worker"]);
+});

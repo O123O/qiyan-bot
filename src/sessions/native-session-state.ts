@@ -19,6 +19,9 @@ export interface NativeSessionView {
   // turn and, failing that, declaring the state unknown — which for the first is both wrong
   // and unrecoverable, since no history read can ever reveal a turn that does not exist.
   backgroundWork: boolean;
+  // That work's results wait for the owner's next message, because its last turn was stopped or
+  // failed. Present only when true.
+  heldBackgroundWork?: true;
   endpointGeneration: number;
   lifecycleRevision: number;
   receiveSequence: number;
@@ -57,6 +60,9 @@ function hasNativeActivity(value: unknown): boolean {
   if (!activity) return false;
   return Object.values(activity).some((count) => typeof count === "number" && count > 0);
 }
+
+const heldWork = (value: unknown): { heldBackgroundWork?: true } =>
+  record(value)?.held === true ? { heldBackgroundWork: true } : {};
 
 const keyOf = (identity: NativeSessionIdentity): string =>
   `${identity.endpointId}\u0000${identity.threadId}\u0000${identity.mappingId}`;
@@ -168,10 +174,11 @@ export class NativeSessionState {
         status: backgroundWork ? "active" : "idle",
         activeTurnId: null,
         backgroundWork,
+        ...heldWork(observation.nativeActivity),
       });
       return true;
     }
-    this.apply(current, { status, activeTurnId, backgroundWork });
+    this.apply(current, { status, activeTurnId, backgroundWork, ...heldWork(observation.nativeActivity) });
     return true;
   }
 
@@ -249,6 +256,7 @@ export class NativeSessionState {
           status,
           activeTurnId: status === "active" ? current.activeTurnId : null,
           backgroundWork,
+          ...heldWork(values?.nativeActivity),
           receiveSequence: sequence,
         });
       }
@@ -280,7 +288,7 @@ export class NativeSessionState {
     return current;
   }
 
-  private apply(current: NativeSessionSnapshot, change: Partial<Pick<NativeSessionView, "availability" | "status" | "activeTurnId" | "backgroundWork" | "receiveSequence">>): void {
+  private apply(current: NativeSessionSnapshot, change: Partial<Pick<NativeSessionView, "availability" | "status" | "activeTurnId" | "backgroundWork" | "heldBackgroundWork" | "receiveSequence">>): void {
     const next: NativeSessionSnapshot = {
       ...current,
       ...change,
@@ -291,6 +299,10 @@ export class NativeSessionState {
     // the ordinary way this state goes idle without any task event, and a flag left true there
     // suppresses identity repair for the mapping from then on.
     if (next.status !== "active") next.backgroundWork = false;
+    // Only the report that names background work can say it is held, and a turn ends that.
+    if (!next.backgroundWork || next.activeTurnId !== null || (change.backgroundWork !== undefined && !change.heldBackgroundWork)) {
+      delete next.heldBackgroundWork;
+    }
     this.views.set(keyOf(next), next);
     this.publish(next, current);
   }
@@ -305,6 +317,7 @@ export class NativeSessionState {
       status: view.status,
       activeTurnId: view.activeTurnId,
       backgroundWork: view.backgroundWork,
+      ...(view.heldBackgroundWork ? { heldBackgroundWork: true as const } : {}),
       endpointGeneration: view.endpointGeneration,
       lifecycleRevision: view.lifecycleRevision,
       receiveSequence: view.receiveSequence,

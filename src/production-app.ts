@@ -999,9 +999,12 @@ export function reconcileAbsentRecoveredSendStart(
   operation: Pick<RecoverableOperation, "id" | "contextId" | "callId" | "kind" | "args">,
   history: RecoveredSendHistory,
   releaseHolds: () => void,
+  // `noTurnPending`: the thread is active only for background work that cannot be holding a start.
+  options: { noTurnPending?: boolean } = {},
 ): boolean {
   const args = operation.args as { mode?: unknown };
-  if (operation.kind !== "send_to_session" || args.mode !== "start" || history.thread.status?.type !== "idle") return false;
+  const quiet = history.thread.status?.type === "idle" || (history.thread.status?.type === "active" && options.noTurnPending === true);
+  if (operation.kind !== "send_to_session" || args.mode !== "start" || !quiet) return false;
   if (history.thread.historyWindow?.exhausted !== true) return false;
   if (history.thread.turns.some((turn) => turn.itemsView === "notLoaded")) return false;
   const clientId = `${operation.contextId}:${operation.callId}`;
@@ -6610,6 +6613,13 @@ export async function buildProductionApp(
               return;
             }
           }
+          const onlyBackgroundWork = (): boolean => {
+            if (providerRegistry.describe(session.endpoint)?.capabilities.backgroundWorkHoldsNoStart !== true) return false;
+            const live = nativeSessions.view({ endpointId: session.endpoint, threadId: session.thread_id, mappingId: session.mapping_id });
+            return live?.availability === "ready" && live.status === "active" && live.activeTurnId === null && live.backgroundWork;
+          };
+          // Asked before the read and again after it, so a turn that began in between still counts.
+          const quietBefore = onlyBackgroundWork();
           const bounded = await readBoundedThreadWithReader(session.endpoint, session.thread_id, recoveryLease);
           const metadata = bounded.thread;
           let recoveryThread = metadata;
@@ -6674,7 +6684,7 @@ export async function buildProductionApp(
           } else {
             const reconciledStart = reconcileAbsentRecoveredSendStart(operations, operation, history, () => {
               releaseOperationHolds();
-            });
+            }, { noTurnPending: quietBefore && onlyBackgroundWork() });
             if (!reconciledStart && args.mode === "steer") {
               const targetTurnId = checkpoint?.turnId;
               const target = targetTurnId ? history.thread.turns.find((candidate: any) => candidate.id === targetTurnId) : undefined;
