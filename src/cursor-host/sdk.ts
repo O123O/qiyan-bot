@@ -112,8 +112,8 @@ export interface CursorLocalAgentOptions {
   settingSources?: readonly string[];
   // Told when a run's transport retry changes state. "reconnecting" comes when the SDK commits to
   // a retry that is not immediate -- the first retry of a run is immediate and is not reported --
-  // and "connected" once a retried attempt makes progress, which includes the server re-issuing
-  // a tool call already in flight. A healthy run, however long its tool call, reports neither.
+  // and "connected" on the first frame a retried attempt receives, which may be only a
+  // keep-alive. A healthy run, however long its tool call, reports neither.
   // Not persisted by the SDK: passed on create and on resume alike.
   onConnectionStateChange?: (state: { state: "connected" } | { state: "reconnecting"; attempt: number }) => void;
 }
@@ -221,6 +221,8 @@ export interface CursorSdk {
   // Present only in the wrapper. `active` means it routes HTTP/2 agent streams to Cursor's agent
   // host and falls back to HTTP/1.1 by itself.
   readonly agentTransport?: { readonly active?: boolean };
+  // Present only in the wrapper. `active` means it sits in the agent's transport.
+  readonly subagents?: { readonly active?: boolean };
   readonly version?: string;
   // Process-wide SDK defaults. `local.diagnosticLogs` makes the local agent write its internal
   // warnings and errors to stderr, among them the `[AGENT_ERROR_DIAGNOSTICS]` line naming each

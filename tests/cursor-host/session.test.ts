@@ -3,11 +3,11 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { cursorPromptLogPath } from "../../src/cursor-host/prompt-log.ts";
+import { cursorPromptLogPath, parsePromptLog } from "../../src/cursor-host/prompt-log.ts";
 import type { AppError } from "../../src/core/errors.ts";
 import { LocalCursorHost } from "../../src/cursor-host/host.ts";
 import type { CursorAgent, CursorRun, CursorRunResult, CursorSdk, CursorStreamEvent, SteerAckOutcome } from "../../src/cursor-host/sdk.ts";
-import type { LocalAgentStoreLike } from "../../src/cursor-host/history.ts";
+import { readAgentHistory, type LocalAgentStoreLike } from "../../src/cursor-host/history.ts";
 import type { CursorSessionEvent } from "../../src/cursor-host/session.ts";
 import { CursorThinking } from "../../src/cursor-host/thinking.ts";
 
@@ -448,13 +448,15 @@ class ResumableAgent extends FakeAgent {
   }
 }
 
-function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitMs?: number, steerHandoffMs?: number, lostWaitMs?: number): {
+function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitMs?: number, steerHandoffMs?: number, lostWaitMs?: number,
+  extra: Partial<ConstructorParameters<typeof LocalCursorHost>[1]> = {}, sdkExtra: Partial<CursorSdk> = {}): {
   host: LocalCursorHost; agent: () => ResumableAgent; events: CursorSessionEvent[]; said: string[];
   reconnecting: () => void; connected: () => void;
 } {
   const agents: ResumableAgent[] = [];
   let connection: ((state: { state: "connected" } | { state: "reconnecting"; attempt: number }) => void) | undefined;
   const fake: CursorSdk = {
+    ...sdkExtra,
     Agent: {
       async create(options) {
         connection = (options.local as { onConnectionStateChange?: typeof connection } | undefined)?.onConnectionStateChange;
@@ -470,6 +472,7 @@ function resumableHost(resumeDelaysMs: readonly number[] = [0, 0, 0], startWaitM
     ...(startWaitMs === undefined ? {} : { startWaitMs }),
     ...(steerHandoffMs === undefined ? {} : { steerHandoffMs }),
     ...(lostWaitMs === undefined ? {} : { lostWaitMs }),
+    ...extra,
   });
   created.subscribe((event) => events.push(event));
   return { host: created, agent: () => agents[0]!, events, said, reconnecting: () => connection?.({ state: "reconnecting", attempt: 2 }),
@@ -516,6 +519,148 @@ test("a run that throws on a dropped connection is resumed too", async () => {
   agent().resumes[0]!.settle();
   await tick();
   assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
+});
+
+// What @cursor/sdk 1.7.0 puts in a failed run's result once its three retries of a "server error"
+// are spent: the last attempt's message, with the Connect code split off into `code`.
+const UPLOAD_TIMEOUT = { message: "bidi_append_deadline_exceeded: append seqno=5603 (33 bytes) exceeded 60001ms deadline", code: "deadline_exceeded" };
+
+for (const error of [
+  UPLOAD_TIMEOUT,
+  { message: UPLOAD_TIMEOUT.message },
+  { message: "HTTP 500", code: "unknown" },
+  { message: "HTTP 502", code: "unavailable" },
+  { message: "HTTP 503", code: "unavailable" },
+  { message: "HTTP 504" },
+  { message: "HTTP 522", code: "unknown" },
+  { message: "[unavailable]", code: "unavailable" },
+  { message: "upstream connect error or disconnect/reset before headers", code: "unavailable" },
+]) {
+  test(`a turn the SDK gave up on with "${error.message}"${"code" in error ? ` (${error.code})` : ""} is resumed`, async () => {
+    const { host: cursor, agent, events } = resumableHost();
+    await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+    await cursor.send("s1", "turn-1", "hello");
+    agent().runs[0]!.settle({ status: "error", error });
+    await until(() => agent().resumes.length === 1);
+    assert.deepEqual(agent().sent, ["hello"], "the prompt is not sent again");
+    agent().resumes[0]!.settle();
+    await tick();
+    assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
+  });
+}
+
+for (const thrown of [
+  new Error(`[deadline_exceeded] ${UPLOAD_TIMEOUT.message}`),
+  new Error("[unavailable] HTTP 503"),
+  new Error("[unknown] HTTP 500"),
+  Object.assign(new Error("try later"), { code: "unavailable" }),
+  Object.assign(new Error("[unavailable] try later"), { code: 14 }),
+]) {
+  test(`a run that throws "${thrown.message}" is resumed`, async () => {
+    const { host: cursor, agent, events } = resumableHost();
+    await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+    await cursor.send("s1", "turn-1", "hello");
+    const first = agent().runs[0]!;
+    first.wait = async () => { throw thrown; };
+    first.settle();
+    await until(() => agent().resumes.length === 1);
+    agent().resumes[0]!.settle();
+    await tick();
+    assert.deepEqual(completions(events), [["turn-1", "completed", "run-resumed-1", undefined]]);
+  });
+}
+
+for (const error of [
+  { message: "HTTP 404", code: "unimplemented" },
+  { message: "HTTP 429", code: "unavailable" },
+  { message: "[unavailable] HTTP 429" },
+  { message: "HTTP 501", code: "unknown" },
+  { message: "Model unavailable for this team", code: "MODEL_BLOCKED" },
+  { message: "The tool's server answered HTTP 503", code: "CUSTOM_MESSAGE" },
+  { message: "boom", code: "internal" },
+  { message: "the operation timed out", code: "deadline_exceeded" },
+  // The backend's own error name replaces the Connect code, and the prefix stays in the message.
+  { message: "[unavailable] limit", code: "RATE_LIMITED" },
+  { message: "[unavailable] x", code: "PROVIDER_ERROR" },
+  { message: "ALPN protocol failed to negotiate", code: "unavailable" },
+]) {
+  test(`a turn that failed with "${error.message}" (${error.code}) is not resumed`, async () => {
+    const { host: cursor, agent, events } = resumableHost();
+    await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+    await cursor.send("s1", "turn-1", "hello");
+    agent().runs[0]!.settle({ status: "error", error });
+    await until(() => completions(events).length === 1);
+    assert.equal(agent().calls, 0);
+    assert.deepEqual(completions(events), [["turn-1", "failed", "run-1", { reason: error.message }]]);
+  });
+}
+
+// The wrapper passes on the bare timeout of an upload when it sits below the SDK's HTTP/1.1 transport.
+test("the bare upload timeout the wrapper passes on is resumed only while the wrapper is active", async () => {
+  const error = { message: "the operation timed out", code: "deadline_exceeded" };
+  for (const active of [true, false]) {
+    const { host: cursor, agent, events } = resumableHost([0], undefined, undefined, undefined, {}, { subagents: { active } });
+    await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+    await cursor.send("s1", "turn-1", "hello");
+    agent().runs[0]!.settle({ status: "error", error });
+    await until(() => agent().resumes.length + completions(events).length === 1);
+    assert.equal(agent().resumes.length, active ? 1 : 0);
+    agent().resumes[0]?.settle();
+  }
+});
+
+// Every run of @cursor/sdk 1.7.0 opens its stream with a "RUNNING" status and closes a failed one
+// with "ERROR". Neither says the run got anywhere.
+const statusEvent = (status: string): CursorStreamEvent => ({ type: "status", status });
+
+test("the status events around a run do not count as progress between resumes", async () => {
+  const { host: cursor, agent, events } = resumableHost([0, 0]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const fail = (run: FakeRun): void => {
+    run.push(statusEvent("RUNNING"));
+    run.push(statusEvent("ERROR"));
+    run.settle({ status: "error", error: UPLOAD_TIMEOUT });
+  };
+  fail(agent().runs[0]!);
+  for (let i = 0; i < 2; i += 1) {
+    await until(() => agent().resumes.length === i + 1);
+    fail(agent().resumes[i]!);
+  }
+  await until(() => completions(events).length === 1);
+  assert.equal(agent().resumes.length, 2);
+  assert.deepEqual(completions(events), [["turn-1", "failed", "run-resumed-2", { reason: UPLOAD_TIMEOUT.message }]]);
+});
+
+test("the status event that closes a run does not hide the silent wait before it", async () => {
+  const { host: cursor, agent, reconnecting } = resumableHost([0], undefined, 0, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  first.push(statusEvent("RUNNING"));
+  first.push({ type: "thinking", text: "working" });
+  await tick(60);
+  reconnecting();
+  first.push(statusEvent("ERROR"));
+  first.settle({ status: "error", error: UPLOAD_TIMEOUT });
+  await until(() => agent().sent.length === 2);
+  assert.equal(agent().resumes.length, 0);
+  agent().runs[1]!.settle();
+});
+
+test("a resume the SDK refuses for good ends the turn with its failure at once", async () => {
+  for (const code of ["resume_nothing_saved", "resume_not_interrupted", "resume_missing_last_run", "resume_options_missing"]) {
+    const { host: cursor, agent, events, said } = resumableHost([0, 0, 0]);
+    await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+    await cursor.send("s1", "turn-1", "hello");
+    agent().next = async () => { throw Object.assign(new Error("Agent agent-1 cannot resume"), { code, isRetryable: false }); };
+    agent().runs[0]!.settle({ status: "error", error: { message: "HTTP 503", code: "unavailable" } });
+    await until(() => completions(events).length === 1);
+    assert.equal(agent().calls, 1, code);
+    assert.deepEqual(agent().sent, ["hello"], "the prompt is not sent again");
+    assert.deepEqual(completions(events), [["turn-1", "failed", "run-1", { reason: "HTTP 503" }]]);
+    assert.match(said.at(-1)!, /cannot resume/u);
+  }
 });
 
 test("a failure that is not a dropped connection fails the turn without resuming", async () => {
@@ -1838,10 +1983,14 @@ const ABORTED = "[aborted] aborted";
 // omniml-a5 (2026-12-30); the bracketed form above appears only in the SDK's log line.
 const ABORTED_RESULT = "aborted";
 
+// A lost wait follows some work: a run that produced nothing may not have saved its prompt.
+const worked = (run: FakeRun): void => { run.push({ type: "thinking", text: "working" }); };
+
 test("a run that drops after its SDK reconnects run out is resumed like any other dropped run", async () => {
   const { host: cursor, agent, events } = resumableHost([0], undefined, 0, 10_000);
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
+  worked(agent().runs[0]!);
 
   agent().runs[0]!.settle({ status: "error", error: { message: ABORTED } });
   await tick();
@@ -1893,6 +2042,7 @@ test("a failure that is not a dropped connection after a long silence fails the 
   const { host: cursor, agent, events } = resumableHost([0], undefined, 0, 30);
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
+  worked(agent().runs[0]!);
   await tick(60);
 
   agent().runs[0]!.settle({ status: "error", error: { message: "You have reached your usage limit" } });
@@ -1906,11 +2056,14 @@ test("a message waiting on a run lost in a silent wait goes with the note, and i
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const first = agent().runs[0]!;
-  holdSteers(first);
+  worked(first);
+  const revert = revertSteers(first);
   await tick(60);
 
   const steer = cursor.steer("s1", "are you stuck?");
   await until(() => first.steers.length === 1);
+  revert();
+  await tick();
   first.settle({ status: "error", error: { message: ABORTED } });
 
   assert.deepEqual(await steer, { outcome: "delivered" });
@@ -1942,6 +2095,7 @@ test("a silent run that reconnected long after it went quiet is still a lost wai
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const first = agent().runs[0]!;
+  worked(first);
   await tick(60);
   reconnecting();
   await tick();
@@ -1957,6 +2111,7 @@ test("a run that throws the drop after a long silent wait is continued with a no
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const first = agent().runs[0]!;
+  worked(first);
   first.wait = async () => { throw new Error("Connection failed repeatedly"); };
   await tick(60);
   first.settle();
@@ -1974,6 +2129,7 @@ test("when Cursor will not start the continuation, the turn fails with the drop 
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const first = agent().runs[0]!;
+  worked(first);
   holdSteers(first);
   agent().send = async () => { throw new Error("agent is busy"); };
   await tick(60);
@@ -1995,6 +2151,7 @@ test("a stop during the continuation of a lost wait ends the turn as interrupted
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const first = agent().runs[0]!;
+  worked(first);
   // The failed run takes its time to answer the cancel; the owner stops the turn meanwhile.
   first.cancel = () => new Promise(() => undefined);
   await tick(60);
@@ -2012,10 +2169,12 @@ test("lost waits count toward the twenty recoveries a turn gets", async () => {
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   for (let lost = 0; lost < 20; lost += 1) {
+    worked(agent().runs[lost]!);
     await tick(20);
     agent().runs[lost]!.settle({ status: "error", error: { message: ABORTED } });
     await until(() => agent().runs.length === lost + 2);
   }
+  worked(agent().runs[20]!);
   await tick(20);
   agent().runs[20]!.settle({ status: "error", error: { message: ABORTED } });
   await tick(20);
@@ -2025,11 +2184,12 @@ test("lost waits count toward the twenty recoveries a turn gets", async () => {
   assert.deepEqual(completions(events).map((row) => (row as unknown[])[1]), ["failed"]);
 });
 
-test("a reconnect a silent run recovered from does not end its silence: the wait went on through it", async () => {
+test("a long silence after a reconnect the run recovered from is a lost wait", async () => {
   const { host: cursor, agent, reconnecting, connected } = resumableHost([0], undefined, 0, 30);
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
   const first = agent().runs[0]!;
+  worked(first);
   await tick();
   reconnecting();
   connected();
@@ -2047,6 +2207,7 @@ test("a run whose result says only \"aborted\" after a long silent wait is conti
   const { host: cursor, agent, events } = resumableHost([0], undefined, 0, 30);
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
+  worked(agent().runs[0]!);
   await tick(60);
 
   agent().runs[0]!.settle({ status: "error", error: { message: ABORTED_RESULT } });
@@ -2062,6 +2223,7 @@ test("a run whose result says only \"aborted\" while busy is resumed", async () 
   const { host: cursor, agent } = resumableHost([0], undefined, 0, 10_000);
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
+  worked(agent().runs[0]!);
 
   agent().runs[0]!.settle({ status: "error", error: { message: ABORTED_RESULT } });
   await until(() => agent().resumes.length === 1);
@@ -2073,6 +2235,7 @@ test("an error that merely mentions an abort is not taken for a dropped connecti
   const { host: cursor, agent, events } = resumableHost([0], undefined, 0, 30);
   await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
   await cursor.send("s1", "turn-1", "hello");
+  worked(agent().runs[0]!);
   await tick(60);
 
   agent().runs[0]!.settle({ status: "error", error: { message: "Tool call aborted by policy" } });
@@ -2080,6 +2243,244 @@ test("an error that merely mentions an abort is not taken for a dropped connecti
   assert.equal(agent().resumes.length, 0);
   assert.deepEqual(agent().sent, ["hello"]);
   assert.equal((completions(events)[0] as unknown[])[1], "failed");
+});
+
+// The SDK hands back every steer still pending before it reports how the run ended.
+const revertSteers = (run: FakeRun): (() => void) => {
+  const held: Array<(outcome: SteerAckOutcome) => void> = [];
+  run.steer = (text: string) => { run.steers.push(text); return new Promise((resolve) => { held.push(resolve); }); };
+  return () => { for (const resolve of held.splice(0)) resolve("revert_to_followup"); };
+};
+const toolCall = (id: string, status: string, name = "shell"): CursorStreamEvent => ({ type: "tool_call", call_id: id, name, status });
+
+test("a steer handed back by a silent run that then fails otherwise, or goes on, is the owner's to resend", async () => {
+  const { host: cursor, agent } = resumableHost([0], undefined, 10_000, 30, { steerGraceMs: 40 });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  worked(first);
+  const revert = revertSteers(first);
+  await tick(60);
+  const refused = cursor.steer("s1", "one");
+  await until(() => first.steers.length === 1);
+  revert();
+  assert.deepEqual(await refused, { outcome: "resend" }, "the run went on");
+
+  const steer = cursor.steer("s1", "two");
+  await until(() => first.steers.length === 2);
+  revert();
+  first.settle({ status: "error", error: { message: "You have reached your usage limit" } });
+  assert.deepEqual(await steer, { outcome: "resend" });
+  assert.deepEqual(agent().sent, ["hello"]);
+});
+
+test("a run that produced nothing is resumed however long it was silent: its prompt may not be saved", async () => {
+  const { host: cursor, agent } = resumableHost([0], undefined, 0, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  await tick(60);
+  agent().runs[0]!.settle({ status: "error", error: { message: ABORTED } });
+  await until(() => agent().resumes.length === 1);
+  assert.deepEqual(agent().sent, ["hello"]);
+  agent().resumes[0]!.settle();
+});
+
+test("short silences between reconnects do not add up to a lost wait", async () => {
+  let now = 1_000_000;
+  const { host: cursor, agent, reconnecting, connected } = resumableHost([0], undefined, 0, 600, { now: () => now });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  worked(agent().runs[0]!);
+  await tick();
+  for (let i = 0; i < 3; i += 1) { now += 400; reconnecting(); connected(); }
+  now += 400;
+  agent().runs[0]!.settle({ status: "error", error: { message: ABORTED } });
+  await until(() => agent().resumes.length === 1);
+  assert.deepEqual(agent().sent, ["hello"]);
+  agent().resumes[0]!.settle();
+});
+
+test("a long silence before the reconnects stays a lost wait through shorter ones after it", async () => {
+  let now = 1_000_000;
+  const { host: cursor, agent, reconnecting, connected } = resumableHost([0], undefined, 0, 600, { now: () => now });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  worked(agent().runs[0]!);
+  await tick();
+  now += 700; reconnecting(); connected();
+  now += 100; reconnecting(); connected();
+  agent().runs[0]!.settle({ status: "error", error: { message: ABORTED } });
+  await until(() => agent().sent.length === 2);
+  agent().runs[1]!.settle();
+});
+
+test("a tool call open when the connection dropped stays open in the resumed run", async () => {
+  const { host: cursor, agent, events } = resumableHost([0], undefined, 20, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  agent().runs[0]!.push(toolCall("c1", "running", "task"));
+  await tick();
+  agent().runs[0]!.settle({ status: "error", error: { message: ABORTED } });
+  await until(() => agent().resumes.length === 1);
+  const resumed = agent().resumes[0]!;
+  const revert = revertSteers(resumed);
+  const steer = cursor.steer("s1", "status?");
+  await tick(60);
+  assert.equal(resumed.cancelled, false, "the subagent is a visible wait");
+  assert.equal(events.filter((event) => event.type === "task/set").at(-1)!.tasks.length, 1);
+  revert();
+  resumed.settle({ status: "error", error: { message: ABORTED } });
+  assert.deepEqual(await steer, { outcome: "resend" });
+  await until(() => completions(events).length === 1);
+  assert.deepEqual(agent().sent, ["hello"]);
+  assert.equal(events.filter((event) => event.type === "task/set").at(-1)!.tasks.length, 0);
+});
+
+test("a carried tool call is forgotten once the resumed run moves on without it", async () => {
+  const { host: cursor, agent, events } = resumableHost([0], undefined, 0, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  agent().runs[0]!.push(toolCall("c1", "running", "task"));
+  await tick();
+  agent().runs[0]!.settle({ status: "error", error: { message: ABORTED } });
+  await until(() => agent().resumes.length === 1);
+  worked(agent().resumes[0]!);
+  await tick(60);
+  assert.equal(events.filter((event) => event.type === "task/set").at(-1)!.tasks.length, 0);
+  agent().resumes[0]!.settle({ status: "error", error: { message: ABORTED } });
+  await until(() => agent().sent.length === 2);
+  agent().runs[1]!.settle();
+});
+
+test("tool calls a resumed run only replays do not count as progress", async () => {
+  const { host: cursor, agent, events } = resumableHost([0, 0]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const fail = (run: FakeRun): void => {
+    run.push(toolCall("c1", "running", "updateTodos"));
+    run.push(toolCall("c1", "completed", "updateTodos"));
+    run.settle({ status: "error", error: UPLOAD_TIMEOUT });
+  };
+  fail(agent().runs[0]!);
+  for (let i = 0; i < 2; i += 1) {
+    await until(() => agent().resumes.length === i + 1);
+    fail(agent().resumes[i]!);
+  }
+  await until(() => completions(events).length === 1);
+  assert.equal(agent().resumes.length, 2);
+});
+
+test("a call that ends for the first time in a resumed run counts as progress", async () => {
+  const { host: cursor, agent } = resumableHost([0]);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  agent().runs[0]!.push(toolCall("c1", "running"));
+  agent().runs[0]!.settle({ status: "error", error: UPLOAD_TIMEOUT });
+  await until(() => agent().resumes.length === 1);
+  agent().resumes[0]!.push(toolCall("c1", "completed"));
+  agent().resumes[0]!.settle({ status: "error", error: UPLOAD_TIMEOUT });
+  await until(() => agent().resumes.length === 2);
+  agent().resumes[1]!.settle();
+});
+
+test("a finished call that runs again after a reconnect is open again", async () => {
+  const { host: cursor, agent, reconnecting } = resumableHost([0], undefined, 0, 30);
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  const first = agent().runs[0]!;
+  first.push(toolCall("c1", "running"));
+  first.push(toolCall("c1", "completed"));
+  await tick();
+  reconnecting();
+  first.push(toolCall("c1", "running"));
+  await tick(60);
+  first.settle({ status: "error", error: { message: ABORTED } });
+  await until(() => agent().resumes.length === 1);
+  agent().resumes[0]!.settle();
+});
+
+test("the continuation of a lost wait is recorded as part of the same turn", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cursor-prompts-"));
+  try {
+    const { host: cursor, agent } = resumableHost([0], undefined, 10_000, 30, { promptLogRoot: root });
+    await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+    await cursor.send("s1", "turn-1", "hello");
+    const first = agent().runs[0]!;
+    worked(first);
+    holdSteers(first);
+    agent().send = async (input) => {
+      agent().sent.push(String(input));
+      const run = new FakeRun({ status: "finished" }, "run-2");
+      agent().runs.push(run);
+      return run;
+    };
+    await tick(60);
+    const steer = cursor.steer("s1", "and deploy");
+    await until(() => first.steers.length === 1);
+    first.settle({ status: "error", error: { message: ABORTED } });
+    await steer;
+    agent().runs[1]!.settle();
+    const path = cursorPromptLogPath({ agentId: "agent-1", workspaceRef: "/w", root });
+    let log = "";
+    for (let tries = 0; tries < 50 && !log.includes("run-2"); tries += 1) { await tick(10); log = await readFile(path, "utf8").catch(() => ""); }
+    const record = parsePromptLog(log).get("run-2");
+    assert.deepEqual([record?.text, record?.continues], ["and deploy", true]);
+
+    // An older turn with no record of its own must not be captioned with QiYan's note.
+    const store: LocalAgentStoreLike = {
+      runs: { list: async () => ({ items: [
+        { runId: "run-0", turnNumber: 1, status: "finished", result: "Done." },
+        { runId: "run-1", turnNumber: 2, status: "error" },
+        { runId: "run-2", turnNumber: 3, status: "finished", result: "Done." },
+      ] }) },
+      runEvents: { list: async () => ({ items: [] }) },
+    };
+    const turns = await readAgentHistory(store, "agent-1", { prompts: parsePromptLog(log), transcript: [{ request: agent().sent[1]!, answer: "Done." }] });
+    assert.deepEqual(turns.map((turn) => turn.id), ["run-0", "run-1"]);
+    assert.equal(turns[0]!.items.some((item) => item.type === "userMessage"), false);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+// A checkpoint holding one goal of agent-1 (see goal.test.ts for the format).
+function goalStore(status: number): LocalAgentStoreLike {
+  const field = (no: number, text: string): number[] => [no * 8 + 2, text.length, ...Buffer.from(text)];
+  const goal = [...field(1, "agent-1"), ...field(2, "734089b6-f43a-55a8-bcea-4c66e72a3bd6"), ...field(3, "ship"), 32, status];
+  const blob = new Uint8Array([0x82, 0x02, goal.length, ...goal]);
+  return {
+    runs: { list: async () => ({ items: [] }) },
+    runEvents: { list: async () => ({ items: [] }) },
+    agents: { get: async () => ({ latestCheckpoint: { schemaVersion: 1, rootBlobId: "root" } }) },
+    checkpoints: { get: async () => blob },
+  };
+}
+const notInterrupted = async (): Promise<CursorRun> => {
+  throw Object.assign(new Error("Agent agent-1 has no interrupted turn to resume."), { code: "resume_not_interrupted", isRetryable: false });
+};
+
+test("an active goal whose next lap dropped before saving anything is continued, within the resume limits", async () => {
+  const { host: cursor, agent, events } = resumableHost([0, 0], undefined, undefined, undefined, { openStore: async () => goalStore(1) });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", "hello");
+  agent().resumeTurn = notInterrupted;
+  for (let i = 0; i < 2; i += 1) {
+    agent().runs[i]!.settle({ status: "error", error: { message: "HTTP 503", code: "unavailable" } });
+    await until(() => agent().runs.length === i + 2);
+    assert.match(agent().sent[i + 1]!, /^\[QiYan\] .*goal/u);
+  }
+  agent().runs[2]!.settle({ status: "error", error: { message: "HTTP 503", code: "unavailable" } });
+  await until(() => completions(events).length === 1);
+  assert.equal(agent().sent.length, 3);
+  assert.deepEqual(completions(events), [["turn-1", "failed", "run-1", { reason: "HTTP 503" }]]);
+});
+
+for (const [what, status, prompt] of [["a paused goal", 2, "hello"], ["a goal being cleared", 1, "/goal clear\n\nThis is a goal command."]] as const) test(`${what} is not continued when there is nothing to resume`, async () => {
+  const { host: cursor, agent, events } = resumableHost([0], undefined, undefined, undefined, { openStore: async () => goalStore(status) });
+  await cursor.open({ sessionId: "s1", cwd: "/w", model: "composer-2.5" });
+  await cursor.send("s1", "turn-1", prompt);
+  agent().resumeTurn = notInterrupted;
+  agent().runs[0]!.settle({ status: "error", error: { message: "HTTP 503", code: "unavailable" } });
+  await until(() => completions(events).length === 1);
+  assert.deepEqual(agent().sent, [prompt]);
 });
 
 test("Cursor task details keep a late model paired with its description without exposing prompts", async () => {
