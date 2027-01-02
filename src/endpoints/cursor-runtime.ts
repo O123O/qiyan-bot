@@ -41,7 +41,7 @@ interface HistoryTurn {
   // `content` is present on a user message only; see the note where one is built. `atMs` is the
   // item's OWN moment, which the panel sorts on and reunites a pending message by; absent only
   // where the stored event carried no time.
-  items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown; atMs?: number }>;
+  items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown; atMs?: number; selfStarted?: true }>;
 }
 
 interface ThreadState {
@@ -58,6 +58,11 @@ interface ThreadState {
   // identity is the thread id itself.
   sessionId: string;
   running: string[];
+  // The running turn, when the host started it to report finished background commands.
+  selfTurn?: string | undefined;
+  // Subagents of the running turn, and background commands, which outlive it.
+  tasks?: Array<{ description?: string; model?: string }>;
+  shells?: Array<{ description?: string }>;
   items: Map<string, Array<{ type: string; id: string; text: string; phase: string }>>;
   // The message currently being streamed, per turn. Absent once a tool call closes it, which is
   // what makes the NEXT run of text a new message instead of more of the old one.
@@ -260,6 +265,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // caller discover it means a turn in flight is reported interrupted instead of simply never
     // answering.
     for (const [threadId, state] of this.threads) {
+      this.dropShells(threadId, state);
       for (const turnId of state.running) this.settleTurn(threadId, turnId, "interrupted");
     }
     this.threads.clear();
@@ -323,14 +329,11 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
         this.afterGoalCommand(requireString(args.threadId, "threadId"));
         return result as T;
       }
-      // NOT IMPLEMENTED, which is different from unsupported by Cursor:
-      //   thread/tasks/stop  — tasks are reported, but the SDK offers no stop for an individual
-      //                        one; `turn/interrupt` ends the run they live in
-      // Each refuses by name rather than answering emptily, so nothing reads a gap as a fact
-      // about the session.
+      case "thread/tasks/stop": return await this.stopBackgroundWork(args) as T;
+      // NOT IMPLEMENTED, which is different from unsupported by Cursor. Refused by name rather
+      // than answered emptily, so nothing reads a gap as a fact about the session.
       case "thread/turns/list": return await this.turnsList(args) as T;
       case "thread/name/set":
-      case "thread/tasks/stop":
         throw new AppError("UNSUPPORTED_CAPABILITY", `cursor endpoint does not implement ${method}`);
       default:
         throw new AppError("UNSUPPORTED_CAPABILITY", `cursor endpoint does not implement ${method}`);
@@ -405,6 +408,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     const contextLen = typeof params.context_len === "string" ? params.context_len : undefined;
     const input = inputToSend(params.input);
     if (state.running.length > 0) {
+      if (state.selfTurn !== undefined) throw busyWith(threadId, state.selfTurn);
       // Refused rather than queued. The SDK runs one turn per agent, so a queue here would be
       // QiYan's own invention — and one the dispatcher would have no way to observe.
       throw new AppError("SESSION_BUSY", `${threadId} already has a turn in flight`);
@@ -435,6 +439,12 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     } catch (error) {
       state.running = state.running.filter((id) => id !== turnId);
       state.generation += 1;
+      // The host began a turn of its own before this send reached it, and took nothing.
+      if (error instanceof AppError && error.code === "SESSION_BUSY") {
+        if (state.selfTurn !== undefined) throw busyWith(threadId, state.selfTurn);
+      }
+      // A change in background work while this send was pending was not published.
+      if (state.shells !== undefined) this.publishActivity(threadId, state);
       throw error;
     }
     this.emitter.emit("notification", "turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
@@ -595,6 +605,13 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     }
     await this.pluginRequest("interrupt", [state.sessionId]);
     return {};
+  }
+
+  // Ends the background commands an idle worker left running. Subagents live inside a turn and
+  // end with `turn/interrupt`.
+  private async stopBackgroundWork(params: Record<string, unknown>): Promise<{ stopped: number; remaining: number }> {
+    const state = this.requireThread(requireString(params.threadId, "threadId"));
+    return await this.pluginRequest<{ stopped: number; remaining: number }>("stopBackgroundWork", [state.sessionId]);
   }
 
   // Compaction, asked for. The automatic kind needs no caller and arrives as the same event.
@@ -1078,6 +1095,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
 
   private threadView(threadId: string, cwd: string): Record<string, unknown> {
     const running = this.threads.get(threadId)?.running ?? [];
+    const state = this.threads.get(threadId);
+    const activity = running.length === 0 && state ? activityOf(state) : undefined;
     return {
       thread: {
         id: threadId,
@@ -1086,7 +1105,8 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
         // process did not create reports null, which says "no nonce" rather than a wrong one.
         threadSource: this.threads.get(threadId)?.threadSource ?? null,
         itemsView: "full",
-        status: { type: running.length > 0 ? "active" : "idle" },
+        status: { type: running.length > 0 || activity ? "active" : "idle" },
+        ...(activity ? { nativeActivity: activity } : {}),
         turns: [],
       },
       model: this.options.model,
@@ -1097,7 +1117,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
   // meet, so a Cursor-shaped event never reaches anything above.
   private static readonly EVENT_TYPES = new Set([
     "session/init", "session/error", "session/closed", "turn/accepted", "turn/completed",
-    "content/assistant", "content/tool", "content/user", "content/thinking", "session/compacted", "task/set",
+    "content/assistant", "content/tool", "content/user", "content/thinking", "session/compacted", "task/set", "shell/set",
   ]);
 
   // Ends the message being written, if any: the next text starts a new one.
@@ -1222,6 +1242,23 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // 23-second turn with no tool calls, its answer shown once cut off at "### 1. Why MoE
     // weight `w_gs` is" and once in full. Tied here instead, so both views share one id from
     // the start and the panel's merge-by-id folds the partial read into the live message.
+    if (event.type === "turn/accepted" && typeof event.notice === "string" && event.uuid) {
+      const state = this.threads.get(threadId);
+      if (!state) return;
+      // The host starts such a turn only when it has none, so a turn claimed here is a send
+      // still on its way, which the host will refuse as busy.
+      state.running = [event.uuid];
+      state.selfTurn = event.uuid;
+      state.generation += 1;
+      if (event.runId) rememberRun(state, event.runId, event.uuid);
+      this.emitter.emit("notification", "turn/started", { threadId, turn: { id: event.uuid, status: "inProgress" } });
+      this.emitter.emit("notification", "thread/status/changed", { threadId, status: { type: "active", activeFlags: [] } });
+      this.emitter.emit("notification", "item/completed", {
+        threadId, turnId: event.uuid,
+        item: { type: "userMessage", id: `${event.uuid}:request`, selfStarted: true, content: [{ type: "text", text: event.notice, text_elements: [] }] },
+      });
+      return;
+    }
     if (event.type === "turn/accepted" && event.runId) {
       const state = this.threads.get(threadId);
       if (state?.running.includes(event.uuid)) {
@@ -1268,16 +1305,50 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
       return;
     }
     if (event.type === "task/set") {
-      this.emitter.emit("notification", "thread/tasks/updated", {
-        threadId, background: 0, subagents: event.tasks.length,
-        agents: event.tasks.map(({ description, model }) => ({ description, model })),
-        descriptions: event.tasks.flatMap((task) => (task.description ? [task.description] : [])),
-      });
+      const state = this.threads.get(threadId);
+      if (!state) return;
+      state.tasks = event.tasks;
+      this.publishTasks(threadId, state);
+      return;
+    }
+    if (event.type === "shell/set") {
+      const state = this.threads.get(threadId);
+      if (!state || !Array.isArray(event.shells)) return;
+      state.shells = event.shells;
+      this.publishTasks(threadId, state);
+      this.publishActivity(threadId, state);
       return;
     }
     if (event.type === "session/error") {
       this.emitter.emit("notification", "thread/status/changed", { threadId, status: { type: "idle" } });
     }
+  }
+
+  private publishTasks(threadId: string, state: ThreadState): void {
+    const tasks = state.tasks ?? [];
+    const shells = state.shells ?? [];
+    this.emitter.emit("notification", "thread/tasks/updated", {
+      threadId, background: shells.length, subagents: tasks.length,
+      agents: tasks.map(({ description, model }) => ({ description, model })),
+      descriptions: [...tasks, ...shells].flatMap((task) => (task.description ? [task.description] : [])),
+    });
+  }
+
+  // Idle, or active with the background commands that keep it so. A running turn speaks for itself.
+  private publishActivity(threadId: string, state: ThreadState): void {
+    if (state.running.length > 0) return;
+    const activity = activityOf(state);
+    this.emitter.emit("notification", "thread/status/changed", {
+      threadId, status: { type: activity ? "active" : "idle" }, ...(activity ? { nativeActivity: activity } : {}),
+    });
+  }
+
+  private dropShells(threadId: string, state: ThreadState): void {
+    if (!state.shells?.length) return;
+    state.shells = [];
+    state.tasks = [];
+    this.publishTasks(threadId, state);
+    this.publishActivity(threadId, state);
   }
 
   // `terminal` is how the turn really ended; `status` is what the contract can say about it,
@@ -1292,6 +1363,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     state.running = state.running.filter((id) => id !== turnId);
     state.generation += 1;
     state.lastTurnId = turnId;
+    if (state.selfTurn === turnId) state.selfTurn = undefined;
     const items = finalAnswer(state.items.get(turnId) ?? [], terminal);
     // The same sentence, under the same id, that the stored view ends a failed run with -- so the
     // owner is told the turn failed and why, after whatever it had already said. Only when the run
@@ -1322,7 +1394,10 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     });
     // A turn ending is when a goal the model finished, or a lap it paused, becomes settled.
     this.watchGoal(threadId, true);
-    this.emitter.emit("notification", "thread/status/changed", { threadId, status: { type: "idle" } });
+    const activity = activityOf(state);
+    this.emitter.emit("notification", "thread/status/changed", activity
+      ? { threadId, status: { type: "active" }, nativeActivity: activity }
+      : { threadId, status: { type: "idle" } });
   }
 
   private threadOf(sessionId: string): string | undefined {
@@ -1336,6 +1411,7 @@ export class CursorRuntime implements ManagedAppServerEndpoint {
     // Every turn the dead process was running is settled as interrupted. A caller waiting on one
     // would otherwise wait for a request timeout to learn what the exit already said.
     for (const [threadId, state] of this.threads) {
+      this.dropShells(threadId, state);
       for (const turnId of [...state.running]) this.settleTurn(threadId, turnId, "interrupted");
     }
     this.threads.clear();
@@ -1384,6 +1460,16 @@ function finalAnswer(
   return items.map((item) => (item.type === "agentMessage" ? { ...item, phase: "final_answer" } : item));
 }
 
+function activityOf(state: ThreadState): { backgroundTasks: number; subagents: number } | undefined {
+  const backgroundTasks = state.shells?.length ?? 0;
+  return backgroundTasks > 0 ? { backgroundTasks, subagents: 0 } : undefined;
+}
+
+// `definite` says nothing was sent, so the caller may steer the message into `runningTurnId`.
+function busyWith(threadId: string, runningTurnId: string): AppError {
+  return new AppError("SESSION_BUSY", `${threadId} already has a turn in flight`, { definite: true, runningTurnId });
+}
+
 function promptsMissing(history: readonly HistoryTurn[]): boolean {
   const answered = history.some((turn) => turn.status === "completed" && turn.items.some((item) => item.type === "agentMessage"));
   return answered && !history.some((turn) => turn.items.some((item) => item.type === "userMessage"));
@@ -1427,7 +1513,7 @@ function rekeyTurn(turn: HistoryTurn, turnId: string | undefined, sendIds: (suff
     items: turn.items.map((item) => {
       if (!item.id.startsWith(`${turn.id}:`)) return item;
       const suffix = item.id.slice(turn.id.length + 1);
-      const clientId = item.type === "userMessage" ? sendIds(suffix) : undefined;
+      const clientId = item.type === "userMessage" && item.selfStarted !== true ? sendIds(suffix) : undefined;
       return { ...item, id: `${id}:${suffix}`, ...(clientId ? { clientId } : {}) };
     }),
   };

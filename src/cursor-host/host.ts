@@ -11,7 +11,7 @@ import {
   type CursorHistoryTurn, type CursorTranscriptExchange, type LocalAgentStoreLike,
 } from "./history.ts";
 import { readFile } from "node:fs/promises";
-import { appendPromptRecord, cursorPromptLogPath, readPromptLog } from "./prompt-log.ts";
+import { appendPromptRecord, cursorPromptLogPath, readPromptLog, type RecordedPrompt } from "./prompt-log.ts";
 import {
   CursorSession, type CursorSessionEvent, type CursorSessionStatus, type CursorSteerResult,
 } from "./session.ts";
@@ -149,6 +149,8 @@ export interface CursorHostOptions {
   // How long a run must have been silent when its connection drops for QiYan to continue the turn
   // with a note instead of resuming it; see `LOST_WAIT_MS` in session.ts. For tests.
   readonly lostWaitMs?: number;
+  // How long finished background commands wait before waking the worker; see `WAKE_DELAY_MS` in session.ts.
+  readonly wakeDelayMs?: number;
   // Where the per-agent prompt logs live (`prompt-log.ts`). Unset, no log is written or read --
   // which is what keeps a test's host from writing into the real `~/.cursor/projects`.
   readonly promptLogRoot?: string;
@@ -213,12 +215,13 @@ export class LocalCursorHost {
       ...(this.options.resumeDelaysMs === undefined ? {} : { resumeDelaysMs: this.options.resumeDelaysMs }),
       ...(this.options.steerHandoffMs === undefined ? {} : { steerHandoffMs: this.options.steerHandoffMs }),
       ...(this.options.lostWaitMs === undefined ? {} : { lostWaitMs: this.options.lostWaitMs }),
+      ...(this.options.wakeDelayMs === undefined ? {} : { wakeDelayMs: this.options.wakeDelayMs }),
       recordPrompt: (record) => {
         const path = this.promptLogPath(record.agentId, request.cwd);
         if (path === undefined) return;
         // Never in the way of the turn: the message is already with Cursor. A record that cannot
         // be written costs the panel this one prompt after a restart, and says so.
-        void appendPromptRecord(path, { runId: record.runId, text: record.text, atMs: record.atMs }).catch((error: unknown) => {
+        void appendPromptRecord(path, { runId: record.runId, text: record.text, atMs: record.atMs, ...(record.notice ? { notice: true as const } : {}) }).catch((error: unknown) => {
           this.options.report?.(`could not record the prompt of ${record.runId} at ${path}: ${error instanceof Error ? error.message : String(error)}`);
         });
       },
@@ -431,7 +434,7 @@ export class LocalCursorHost {
   // What this host recorded sending each run (`prompt-log.ts`). Unlike the transcript, a log that
   // cannot be read does not block the history: it is a second source for the owner's messages,
   // and the page falls back to the transcript alone, as it read before the log existed.
-  private async prompts(agentId: string, cwd: string): Promise<ReadonlyMap<string, { text: string; atMs?: number }>> {
+  private async prompts(agentId: string, cwd: string): Promise<ReadonlyMap<string, RecordedPrompt>> {
     const path = this.promptLogPath(agentId, cwd);
     if (path === undefined) return new Map();
     try {
@@ -687,6 +690,10 @@ export class LocalCursorHost {
 
   async interrupt(sessionId: string): Promise<void> { await this.require(sessionId).interrupt(); }
 
+  async stopBackgroundWork(sessionId: string): Promise<{ stopped: number; remaining: number }> {
+    return await this.require(sessionId).stopBackgroundWork();
+  }
+
   async compact(sessionId: string): Promise<void> { await this.require(sessionId).compact(); }
 
   async status(sessionId: string): Promise<CursorSessionStatus> { return this.require(sessionId).status(); }
@@ -704,9 +711,8 @@ export class LocalCursorHost {
     const sessions = [...this.sessions.values()].map((session) => session.status());
     const working = sessions.find((session) => session.inFlightTurns.length > 0);
     if (working) return { empty: false, sessions, reason: "turn_in_flight" };
-    // Checked as well as turns. A task is believed to live inside its parent run, so this should
-    // never be the deciding reason — but a swap must not depend on that belief being right, and
-    // reporting it costs nothing if it is.
+    // Background commands outlive the turn that started them, and their results live only in
+    // this process.
     const busy = sessions.find((session) => session.backgroundTasks.length > 0);
     if (busy) return { empty: false, sessions, reason: "background_tasks" };
     return { empty: true, sessions };
