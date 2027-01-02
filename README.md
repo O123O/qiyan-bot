@@ -101,6 +101,8 @@ Setup guides:
 
 Cursor workers run on [`cursor-sdk-subagents`](https://github.com/O123O/cursor-sdk-subagents), a wrapper around `@cursor/sdk`. With it, a worker's subagents run in the background, so a message you steer in is answered while they work. The worker can also message, stop, and check on its subagents and resume them in a later turn.
 
+The wrapper also reports background shell commands. While one runs after its turn, the worker stays active, and when it finishes the worker starts a new turn to report the result. That turn opens with a system notice and does not wake the assistant. After a turn is interrupted or fails, finished commands wait and are reported with your next message. Interrupting a worker that has only background commands running stops them. This needs a wrapper release that includes background shell support; `cursor-sdk-subagents check` lists it.
+
 If you set `CURSOR_SDK_PATH` for an earlier version, remove it first, including from any service drop-in (`systemctl --user cat qiyan-bot.service`). It takes precedence over the wrapper.
 
 Install it beside QiYan, check the install, and log in once. `qiyan-bot cursor-login` prints the SDK it loaded; look for `subagent control on`.

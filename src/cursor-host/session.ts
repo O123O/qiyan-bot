@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { AppError } from "../core/errors.ts";
-import type { CursorAgent, CursorModelSelection, CursorRun, CursorSdk, CursorStreamEvent } from "./sdk.ts";
+import type {
+  CursorAgent, CursorFinishedShell, CursorModelSelection, CursorRun, CursorSdk, CursorShellWatch, CursorStreamEvent,
+} from "./sdk.ts";
 import { runTerminal, type CursorTerminal } from "./terminal.ts";
 import { CursorThinking } from "./thinking.ts";
 
@@ -18,6 +21,9 @@ export type CursorSessionEvent =
   | { type: "session/compacted"; sessionId: string; at: number; trigger: string }
   // The live task set after any change, so a consumer never maintains its own counters.
   | { type: "task/set"; sessionId: string; at: number; tasks: CursorTask[] }
+  // Background commands, which unlike tasks outlive the turn that started them. Includes finished
+  // ones about to wake the worker, so the session never reads idle in between.
+  | { type: "shell/set"; sessionId: string; at: number; shells: CursorTask[] }
   | { type: "session/error"; sessionId: string; at: number; message: string }
   // For the operator's log only (see `LocalCursorHost`): something the session did on its own,
   // such as resuming a turn whose connection dropped. Not an error, and not forwarded as one.
@@ -30,7 +36,9 @@ export type CursorSessionEvent =
   // run as soon as it starts: a history read while the turn is still running returns it, and
   // knowing the id only at completion left that read's half-written answer under the run id,
   // where nothing ever replaced it.
-  | { type: "turn/accepted"; sessionId: string; at: number; uuid: string; runId?: string }
+  // `notice` marks a turn this host started itself to report finished background commands. Its
+  // `uuid` is the run's own id, and `notice` is what the owner is shown in place of a prompt.
+  | { type: "turn/accepted"; sessionId: string; at: number; uuid: string; runId?: string; notice?: string }
   // `failure` is present only when the SDK's RUN RESULT says the run failed -- the same fact the
   // store records, so the live view never claims a failure the stored view would contradict. A
   // turn that ends in an exception (the host lost the stream, say) carries none: the run itself
@@ -85,10 +93,10 @@ export interface CursorSessionStatus {
   activity: "idle" | "working";
   inFlightTurns: string[];
   backgroundTasks: Array<{ taskId: string; kind: "subagent" | "background"; description?: string; startedAt: number }>;
-  // Always false, and a fact rather than a placeholder: a Cursor run starts only from a `send`
-  // or a `summarize` this host issued, so there is no path by which a turn executes that this
-  // host did not start. Claude has one -- a task notification re-invokes the agent -- which is
-  // why the shared `SessionStatus` carries the field at all.
+  // Always false, and a fact rather than a placeholder: a Cursor run starts only from a `send`,
+  // a `summarize` or a wakeup this host issued, so there is no path by which a turn executes
+  // that this host did not start. Claude has one -- a task notification re-invokes the agent --
+  // which is why the shared `SessionStatus` carries the field at all.
   unattributedTurn: false;
 }
 
@@ -130,10 +138,18 @@ export interface CursorSessionOptions {
   readonly lostWaitMs?: number;
   // Told the text of each message that started a run, with the run's id, once Cursor accepts it.
   // Cursor's store keeps the run but not the prompt; see `prompt-log.ts`.
-  readonly recordPrompt?: (record: { agentId: string; runId: string; text: string; atMs: number }) => void;
+  readonly recordPrompt?: (record: { agentId: string; runId: string; text: string; atMs: number; notice?: true }) => void;
+  // How long finished background commands wait before waking the worker; see `WAKE_DELAY_MS`.
+  readonly wakeDelayMs?: number;
 }
 
 const START_WAIT_MS = 30_000;
+// Finished background commands wait this long before waking an idle worker, so commands that end
+// together share one turn and an owner's message already on its way can carry them instead.
+const WAKE_DELAY_MS = 500;
+// How many wakeups in a row may carry the same result. A run that ends without taking it hands
+// it back, and without a bound that would start turns forever.
+const MAX_WAKES_PER_RESULT = 2;
 const TURN_ENDED = Symbol("turn ended");
 const STEER_GRACE_MS = 5_000;
 // A turn whose connection dropped is resumed after these waits, one per attempt in a row; a
@@ -262,6 +278,27 @@ export class CursorSession {
   // Settles when the CURRENT run's stream ends -- which, for a turn that is then resumed, is
   // well before the turn does. What a steer's "the turn ended" grace counts from.
   private runEnded: Promise<void> | undefined;
+  // Present when the SDK can watch background commands. Kept apart from `tasks`: those end with
+  // their run and hold off a steer handoff, and these do neither.
+  private shells: CursorShellWatch | undefined;
+  private shownShells = "[]";
+  private wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  // A wakeup between being asked for and Cursor handing back its run. `starting` holds it too.
+  private waking: Promise<void> | undefined;
+  // What that wakeup carries, still counted as background work until its turn exists.
+  private wakingFor: readonly CursorFinishedShell[] = [];
+  // The turn in flight, when a wakeup started it.
+  private wakeUuid: string | undefined;
+  // Set by a turn that was stopped or failed, and cleared by the owner's next message. Until
+  // then finished commands wait, and that message carries them.
+  private wakesHeld = false;
+  private wakeRefusals = 0;
+  private wakeRepeats = 0;
+  private lastWoken: ReadonlySet<string> = new Set();
+  private compacting = 0;
+  private stoppingShells = false;
+  // The selection the owner's last turn ran on, which a wakeup keeps.
+  private lastModel: CursorModelSelection | undefined;
 
   constructor(private readonly sdk: CursorSdk, private readonly options: CursorSessionOptions) {}
 
@@ -313,6 +350,11 @@ export class CursorSession {
         local,
         ...mcp,
       });
+    if (!this.closed) {
+      try { this.shells = this.sdk.backgroundShells?.watch(this.agent, () => { this.shellsChanged(); }); }
+      catch { this.shells = undefined; }
+      this.shellsChanged();
+    }
     this.emit({ type: "session/init", sessionId: this.options.sessionId, at: this.now, message: { agentId: this.agent.agentId, cwd: this.options.cwd, model: this.options.model } });
     return this.status();
   }
@@ -329,6 +371,8 @@ export class CursorSession {
   // attachment reaches the agent, and a model, which `send({ model })` applies to THIS turn and
   // the agent keeps afterwards.
   async send(uuid: string, text: string, options: CursorSendOptions = {}): Promise<boolean> {
+    // A wakeup still starting either becomes the turn this send is refused for, or leaves the way free.
+    if (this.waking) await this.waking;
     if (this.closed) throw new AppError("SESSION_DETACHED", `cursor session is closed: ${this.options.sessionId}`);
     if (this.accepted.has(uuid)) return false;
     const agent = this.agent;
@@ -346,23 +390,159 @@ export class CursorSession {
       let model: CursorModelSelection | undefined;
       // A lookup that fails sent nothing, so the same message may be tried again.
       try { model = await options.model; } catch (error) { this.accepted.delete(uuid); throw error; }
-      return model === undefined ? await agent.send(message) : await agent.send(message, { model });
+      const run = model === undefined ? await agent.send(message) : await agent.send(message, { model });
+      if (model !== undefined) this.lastModel = model;
+      return run;
     })();
     this.starting = { uuid, done: started };
     let run: CursorRun;
     let cancel: boolean;
-    try { run = await started; } finally {
+    try { run = await started; } catch (error) {
+      this.armWake();
+      throw error;
+    } finally {
       this.starting = undefined;
       cancel = this.cancelOnStart;
       this.cancelOnStart = false;
     }
     this.run = run;
+    this.wakesHeld = false;
+    this.wakeRefusals = 0;
+    this.wakeRepeats = 0;
+    this.lastWoken = new Set();
     if (cancel) void run.cancel().catch(() => undefined);
     this.activeUuid = uuid;
     if (run.id) this.options.recordPrompt?.({ agentId: agent.agentId, runId: run.id, text, atMs: sentAt });
     this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...(run.id ? { runId: run.id } : {}) });
     this.settling = this.consume(run, uuid);
+    this.shellsChanged();
     return true;
+  }
+
+  // ---- Background commands --------------------------------------------------------------------
+
+  private liveShells(): CursorTask[] {
+    if (!this.shells || this.closed) return [];
+    const { running, finished } = this.shells.state();
+    const view = (shell: { id: string; title: string }, startedAt: number): CursorTask =>
+      ({ taskId: `shell:${shell.id}`, startedAt, ...(shell.title ? { description: shell.title } : {}) });
+    return [
+      ...running.map((shell) => view(shell, shell.startedAt)),
+      ...(this.wakesHeld ? [] : [...this.wakingFor.filter((shell) => !finished.some((other) => other.id === shell.id)), ...finished]
+        .map((shell) => view(shell, this.now))),
+    ];
+  }
+
+  private shellsChanged(): void {
+    if (!this.shells) return;
+    const shells = this.liveShells();
+    const shown = JSON.stringify(shells.map((shell) => [shell.taskId, shell.description]));
+    if (shown !== this.shownShells) {
+      this.shownShells = shown;
+      this.emit({ type: "shell/set", sessionId: this.options.sessionId, at: this.now, shells });
+    }
+    this.armWake();
+  }
+
+  private canWake(): boolean {
+    return this.shells !== undefined && !this.closed && !this.wakesHeld && !this.stoppingShells
+      && !this.run && !this.starting && !this.waking && this.compacting === 0
+      && this.shells.state().finished.length > 0;
+  }
+
+  private armWake(): void {
+    if (this.wakeTimer !== undefined || !this.canWake()) return;
+    const delays = this.options.resumeDelaysMs ?? RESUME_DELAYS_MS;
+    const delay = this.wakeRefusals > 0 ? delays[this.wakeRefusals - 1] ?? 0 : this.options.wakeDelayMs ?? WAKE_DELAY_MS;
+    this.wakeTimer = setTimeout(() => {
+      this.wakeTimer = undefined;
+      if (this.canWake()) void this.wake();
+    }, delay);
+    this.wakeTimer.unref?.();
+  }
+
+  private holdWakes(why: string): void {
+    this.wakesHeld = true;
+    this.emit({
+      type: "session/notice", sessionId: this.options.sessionId, at: this.now,
+      message: `${why}; finished background commands will be reported with the next message`,
+    });
+  }
+
+  // Starts a turn that tells the worker which background commands finished. Never rejects.
+  private async wake(): Promise<void> {
+    const shells = this.shells;
+    const agent = this.agent;
+    if (!shells || !agent) return;
+    this.wakingFor = shells.state().finished;
+    const pending = this.wakingFor.map((shell) => `${shell.id}\u0000${shell.title}`);
+    this.wakeRepeats = pending.every((key) => this.lastWoken.has(key)) ? this.wakeRepeats + 1 : 0;
+    if (this.wakeRepeats >= MAX_WAKES_PER_RESULT) {
+      this.wakingFor = [];
+      this.holdWakes("Cursor did not take the results of finished background commands");
+      this.shellsChanged();
+      return;
+    }
+    const sentAt = this.now;
+    let done!: () => void;
+    this.waking = new Promise<void>((resolve) => { done = resolve; });
+    // Named before the run exists only for `status`; the turn itself takes the run's id.
+    this.starting = { uuid: randomUUID(), done: this.waking };
+    let delivery: Awaited<ReturnType<CursorShellWatch["deliver"]>>;
+    try {
+      delivery = await (this.lastModel === undefined ? shells.deliver() : shells.deliver({ model: this.lastModel }));
+      this.wakeRefusals = 0;
+    } catch (error) {
+      this.wakeRepeats = Math.max(0, this.wakeRepeats - 1);
+      this.wakeRefusals += 1;
+      if (this.wakeRefusals > (this.options.resumeDelaysMs ?? RESUME_DELAYS_MS).length) {
+        this.holdWakes(`Cursor did not start a turn (${error instanceof Error ? error.message : String(error)})`);
+      }
+    }
+    const cancel = this.cancelOnStart || this.closed;
+    this.cancelOnStart = false;
+    this.starting = undefined;
+    this.waking = undefined;
+    this.wakingFor = [];
+    if (delivery) {
+      const { run, finished } = delivery;
+      const uuid = run.id || randomUUID();
+      const notice = shellNotice(finished);
+      this.lastWoken = new Set(pending);
+      this.stopRequested = cancel;
+      this.run = run;
+      this.activeUuid = uuid;
+      this.wakeUuid = uuid;
+      if (cancel) void run.cancel().catch(() => undefined);
+      if (run.id) this.options.recordPrompt?.({ agentId: agent.agentId, runId: run.id, text: notice, atMs: sentAt, notice: true });
+      this.emit({ type: "turn/accepted", sessionId: this.options.sessionId, at: this.now, uuid, ...(run.id ? { runId: run.id } : {}), notice });
+      this.settling = this.consume(run, uuid);
+    } else if (cancel) {
+      this.wakesHeld = true;
+    }
+    done();
+    this.shellsChanged();
+  }
+
+  // Ends the background commands and drops results not yet reported. A wakeup that began while
+  // the request was on its way is ended too: the owner asked for this work to stop.
+  async stopBackgroundWork(): Promise<{ stopped: number; remaining: number }> {
+    const shells = this.shells;
+    if (!shells) throw new AppError("UNSUPPORTED_CAPABILITY", "this cursor SDK cannot watch or stop background commands");
+    this.stoppingShells = true;
+    try {
+      const pending = this.wakesHeld ? 0 : shells.state().finished.length;
+      const { stopped, remaining } = await shells.stop();
+      let woken = 0;
+      if (this.waking || (this.wakeUuid !== undefined && this.wakeUuid === this.activeUuid)) {
+        await this.interrupt();
+        woken = 1;
+      }
+      return { stopped: stopped + pending + woken, remaining };
+    } finally {
+      this.stoppingShells = false;
+      this.shellsChanged();
+    }
   }
 
   // Normalised to the three things the CALLER has to do, because that is what the outcome is
@@ -497,7 +677,10 @@ export class CursorSession {
       unattributedTurn: false,
       // Reported as "subagent" because that is what a Cursor task is — a `Task` child with its
       // own session. QiYan's two kinds exist because the Web UI reports them separately.
-      backgroundTasks: [...this.tasks.values()].map((task) => ({ kind: "subagent" as const, ...task })),
+      backgroundTasks: [
+        ...[...this.tasks.values()].map((task) => ({ kind: "subagent" as const, ...task })),
+        ...this.liveShells().map((shell) => ({ kind: "background" as const, ...shell })),
+      ],
     };
   }
 
@@ -506,19 +689,27 @@ export class CursorSession {
   async compact(): Promise<void> {
     const agent = this.agent;
     if (!agent) throw new AppError("UNKNOWN_SESSION", `cursor session is not open: ${this.options.sessionId}`);
-    if (this.run) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
-    const run = await agent.summarize();
-    // Drained so the summary message is seen and projected before this returns: the caller is
-    // waiting for evidence that compaction actually happened, not for the request to be sent.
-    const thinking = this.liveThinking();
-    for await (const event of run.stream()) this.project(event, thinking);
-    thinking.finish();
-    await run.wait();
+    if (this.run || this.waking) throw new AppError("SESSION_BUSY", `cursor session has a turn in flight: ${this.options.sessionId}`);
+    this.compacting += 1;
+    try {
+      const run = await agent.summarize();
+      // Drained so the summary message is seen and projected before this returns: the caller is
+      // waiting for evidence that compaction actually happened, not for the request to be sent.
+      const thinking = this.liveThinking();
+      for await (const event of run.stream()) this.project(event, thinking);
+      thinking.finish();
+      await run.wait();
+    } finally {
+      this.compacting -= 1;
+      this.armWake();
+    }
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    clearTimeout(this.wakeTimer);
+    this.wakeTimer = undefined;
     this.wakeResume?.();
     await this.startedOrGaveUp();
     // Cancel before waiting: an uncancelled run settles on its own schedule, and a close that
@@ -526,6 +717,7 @@ export class CursorSession {
     // what a caller waiting on it has to be told.
     if (this.run) await this.cancelBounded(this.run);
     await this.settling?.catch(() => undefined);
+    try { this.shells?.close(); } catch { /* the session is going away either way */ }
     this.emit({ type: "session/closed", sessionId: this.options.sessionId, at: this.now });
     this.listeners.clear();
   }
@@ -653,6 +845,13 @@ export class CursorSession {
     } finally {
       this.run = undefined;
       this.activeUuid = undefined;
+      this.wakeUuid = undefined;
+      // A worker the owner stopped stays stopped, and one that failed would likely fail again.
+      // Published before the terminal, so the status that follows it is already right.
+      if (this.shells) {
+        if (status !== "completed" || this.stopRequested) this.wakesHeld = true;
+        this.shellsChanged();
+      }
       // A `Task` child is spawned inside its parent's run, so it cannot outlive it. Clearing
       // here is what keeps a dropped "completed" message from leaving a task live forever —
       // which would make the session permanently unswappable.
@@ -989,6 +1188,18 @@ export class CursorSession {
       try { listener(event); } catch { /* a subscriber must never break the session that fed it */ }
     }
   }
+}
+
+// What the owner reads where a prompt would be, in a turn finished background commands started.
+function shellNotice(finished: readonly CursorFinishedShell[]): string {
+  if (finished.length === 0) return "Background commands finished.";
+  return finished.map((shell) => {
+    const title = shell.title.replace(/\s+/gu, " ").trim();
+    const name = title.length > 120 ? `${title.slice(0, 120)}…` : title;
+    const what = shell.status === "success" ? "finished" : shell.status === "aborted" ? "was stopped" : "failed";
+    const detail = shell.status !== "success" && shell.detail ? ` (${shell.detail})` : "";
+    return `Background command${name ? ` "${name}"` : ""} ${what}${detail}.`;
+  }).join("\n");
 }
 
 // The SDK's own vocabulary: `RunResultStatus = "finished" | "error" | "cancelled"`

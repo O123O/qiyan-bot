@@ -178,8 +178,46 @@ export interface CursorAgentFactory {
   cancelRun?(runId: string, options?: { runtime?: "local"; cwd?: string }): Promise<void>;
 }
 
+// Background commands, as the `cursor-sdk-subagents` wrapper reports them (`src/shells.ts` there).
+// The stock SDK keeps such commands running after their turn and never says that one ended.
+export interface CursorBackgroundShell {
+  readonly id: string;
+  readonly title: string;
+  readonly startedAt: number;
+}
+
+export interface CursorFinishedShell {
+  readonly id: string;
+  readonly title: string;
+  readonly status: "success" | "error" | "aborted";
+  // For example `exit_code=1` or `signal=SIGTERM`.
+  readonly detail?: string;
+  readonly outputPath?: string;
+}
+
+export interface CursorShellState {
+  readonly running: readonly CursorBackgroundShell[];
+  // Ended, and not yet told to the agent. An ordinary `send` or `resumeTurn` carries these along.
+  readonly finished: readonly CursorFinishedShell[];
+}
+
+export interface CursorShellWatch {
+  state(): CursorShellState;
+  // Starts a run that tells the agent about every finished command; undefined when there is none.
+  // Rejects as `send` does. Results the run did not take before it ended are pending again.
+  deliver(options?: { model?: CursorModelSelection }): Promise<{ run: CursorRun; finished: readonly CursorFinishedShell[] } | undefined>;
+  // Ends the running commands and drops pending results.
+  stop(): Promise<{ stopped: number; remaining: number }>;
+  // Stops watching and leaves running commands alone.
+  close(): void;
+}
+
 export interface CursorSdk {
   readonly Agent: CursorAgentFactory;
+  // Present only in the wrapper. `watch` returns undefined when this agent's commands cannot be watched.
+  readonly backgroundShells?: {
+    watch(agent: CursorAgent, onChange: (state: CursorShellState) => void): CursorShellWatch | undefined;
+  };
   readonly version?: string;
   // Process-wide SDK defaults. `local.diagnosticLogs` makes the local agent write its internal
   // warnings and errors to stderr, among them the `[AGENT_ERROR_DIAGNOSTICS]` line naming each

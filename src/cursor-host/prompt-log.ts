@@ -21,7 +21,12 @@ export interface PromptRecord {
   readonly runId: string;
   readonly text: string;
   readonly atMs?: number;
+  // `text` is the notice for a run QiYan started to report finished background commands. The
+  // owner wrote none of it, and Cursor's transcript holds an instruction of its own in its place.
+  readonly notice?: true;
 }
+
+export type RecordedPrompt = Omit<PromptRecord, "runId">;
 
 // `<root>/<slug>/qiyan-prompts/<agentId>.jsonl`. `<root>` is `~/.cursor/projects` in production,
 // and the slug is the rule the SDK itself applies to a workspace path (see `cursorTranscriptPath`).
@@ -47,7 +52,7 @@ export async function appendPromptRecord(path: string, record: PromptRecord): Pr
 
 // Last record wins for a run id: a run is only ever started once, so a second line for it can
 // only be a repair written later, and a repair is the better evidence.
-export async function readPromptLog(path: string): Promise<Map<string, { text: string; atMs?: number }>> {
+export async function readPromptLog(path: string): Promise<Map<string, RecordedPrompt>> {
   let text: string;
   try {
     text = await readFile(path, "utf8");
@@ -58,17 +63,17 @@ export async function readPromptLog(path: string): Promise<Map<string, { text: s
   return parsePromptLog(text);
 }
 
-export function parsePromptLog(text: string): Map<string, { text: string; atMs?: number }> {
-  const records = new Map<string, { text: string; atMs?: number }>();
+export function parsePromptLog(text: string): Map<string, RecordedPrompt> {
+  const records = new Map<string, RecordedPrompt>();
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
     if (trimmed.length === 0) continue;
     let entry: unknown;
     try { entry = JSON.parse(trimmed); } catch { continue; }
     if (typeof entry !== "object" || entry === null) continue;
-    const { runId, text: prompt, atMs } = entry as { runId?: unknown; text?: unknown; atMs?: unknown };
+    const { runId, text: prompt, atMs, notice } = entry as { runId?: unknown; text?: unknown; atMs?: unknown; notice?: unknown };
     if (typeof runId !== "string" || runId.length === 0 || typeof prompt !== "string") continue;
-    records.set(runId, { text: prompt, ...(typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {}) });
+    records.set(runId, { text: prompt, ...(typeof atMs === "number" && Number.isFinite(atMs) ? { atMs } : {}), ...(notice === true ? { notice: true as const } : {}) });
   }
   return records;
 }

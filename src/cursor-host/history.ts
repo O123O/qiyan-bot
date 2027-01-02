@@ -1,5 +1,6 @@
 import { AppError } from "../core/errors.ts";
 import type { CursorCheckpointStoreLike } from "./goal.ts";
+import type { RecordedPrompt } from "./prompt-log.ts";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { carriesFinalAnswer, failureItemId, failureText, runInProgress, runTerminal } from "./terminal.ts";
@@ -34,6 +35,8 @@ export interface CursorHistoryTurn {
     readonly text: string;
     readonly phase: string;
     readonly content?: unknown;
+    // A notice QiYan raised to start the turn, shown as one rather than as the owner's message.
+    readonly selfStarted?: true;
     // The ITEM's own moment, epoch milliseconds, from the event that carried it.
     //
     // Without one the panel falls back to the TURN's times, and a steer is the case that
@@ -325,9 +328,18 @@ function matchRequests(
   ownLater: (runId: string) => readonly string[] = () => [],
   // The prompt the host recorded sending a run whose stream carries none (`prompt-log.ts`).
   recorded: (runId: string) => { text: string; atMs?: number } | undefined = () => undefined,
+  // Runs a notice started (`PromptRecord.notice`). They stay in `runs` so that their place and
+  // time still count, and take no prompt from the transcript.
+  notices: ReadonlySet<string> = new Set(),
 ): Map<string, string> {
   const requests = new Map<string, string>();
   const claimed = new Set<number>();
+  if (notices.size > 0) {
+    for (const runId of notices) requests.set(runId, "");
+    // What Cursor writes where such a run's prompt would be. The same sentence also follows a
+    // subagent's result inside an owner's turn, where it is nobody's prompt either.
+    exchanges.forEach((exchange, at) => { if (COMPLETION_PROMPT.test(exchange.request)) claimed.add(at); });
+  }
   // Pass 0: a run that carries the owner's words in its OWN event stream identifies its
   // exchange by them. This is the steer, and it is the whole reason the lists below can be out
   // of order -- Cursor files a steer's run with a lower turn number than the run it interrupted.
@@ -570,6 +582,9 @@ function matchRequests(
   return requests;
 }
 
+// Cursor's instruction to the model after background work ends, and the wrapper's fallback note.
+const COMPLETION_PROMPT = /^(?:Briefly inform the user about the task result|\[System note\] (?:These background shell commands have finished|An earlier turn ended before these background subagent results))/u;
+
 function findExchange(
   exchanges: readonly CursorTranscriptExchange[],
   from: number,
@@ -620,7 +635,7 @@ const WORK_EVENTS = new Set(["assistant", "thinking", "tool_call", "summary"]);
 // of `matchRequests`), and it keeps the moment it was sent. A goal's own continuation note is not
 // the owner's message and is left out, as it is when the stream carries one mid-turn.
 function recordedPrompt(
-  prompts: ReadonlyMap<string, { text: string; atMs?: number }> | undefined,
+  prompts: ReadonlyMap<string, RecordedPrompt> | undefined,
   runId: string,
 ): { text: string; atMs?: number } {
   const record = prompts?.get(runId);
@@ -631,13 +646,14 @@ function recordedPrompt(
 
 const GOAL_NOTIFICATION = /^\s*<system_notification\s+source="goal"/u;
 
-function ownMessages(events: ReadonlyArray<StoredEvent>): {
+// `promptless`: the run was started without a prompt, so every message in it was sent into it.
+function ownMessages(events: ReadonlyArray<StoredEvent>, promptless = false): {
   request: { text: string; atMs?: number };
   later: Array<{ text: string; atMs?: number }>;
 } {
   let request: { text: string; atMs?: number } | undefined;
   const later: Array<{ text: string; atMs?: number }> = [];
-  let worked = false;
+  let worked = promptless;
   for (const event of events) {
     const payload = event.payload;
     if (typeof payload !== "object" || payload === null) continue;
@@ -949,7 +965,7 @@ export async function readAgentHistory(
     readonly transcript?: readonly CursorTranscriptExchange[];
     // What the host recorded sending each run, by run id (`prompt-log.ts`). A run's prompt is
     // taken from its own stream first, then from here, and only then paired out of the transcript.
-    readonly prompts?: ReadonlyMap<string, { text: string; atMs?: number }>;
+    readonly prompts?: ReadonlyMap<string, RecordedPrompt>;
   } = {},
 ): Promise<CursorHistoryTurn[]> {
   let runs: readonly RunDocument[];
@@ -990,10 +1006,14 @@ export async function readAgentHistory(
     summarized: boolean;
     completed: boolean;
   }>();
+  const notices = new Set<string>();
   for (const run of ordered) {
     const events = await listRunEvents(store, run.runId);
-    const outcome = summaryOutcome(events);
-    const own = outcome.summarized ? { request: { text: "" }, later: [] } : ownMessages(events);
+    // A run a notice started is a turn whatever its stream holds.
+    const notice = options.prompts?.get(run.runId)?.notice === true;
+    if (notice) notices.add(run.runId);
+    const outcome = notice ? { summarized: false, completed: false } : summaryOutcome(events);
+    const own = outcome.summarized ? { request: { text: "" }, later: [] } : ownMessages(events, notice);
     read.set(run.runId, {
       request: own.request,
       // Only where the stream has none: the run's own stream is the better evidence.
@@ -1011,7 +1031,7 @@ export async function readAgentHistory(
   const requests = matchRequests(ordered.filter((run) => !read.get(run.runId)?.summarized && !isContinuation(run)),
     options.transcript ?? [], (runId) => read.get(runId)?.request.text ?? "",
     (runId) => (read.get(runId)?.later ?? []).map((message) => message.text),
-    (runId) => read.get(runId)?.recorded);
+    (runId) => read.get(runId)?.recorded, notices);
   for (const run of ordered) {
     const own = read.get(run.runId);
     // The event stream FIRST, and Cursor's transcript when it has nothing.
@@ -1021,7 +1041,7 @@ export async function readAgentHistory(
     // only ids. So every reload rebuilt the panel out of the worker's replies alone and the
     // owner's own messages vanished. The event stream is still consulted first because a
     // version of the SDK that does record the prompt there needs no transcript to be right.
-    const items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown; atMs?: number }> = [];
+    const items: Array<{ type: string; id: string; text: string; phase: string; content?: unknown; atMs?: number; selfStarted?: true }> = [];
     if (own?.completed) {
       // The boundary itself, under the item type the rest of QiYan already means by it: the
       // compaction tool waits for a `contextCompaction` item to appear after the turn it
@@ -1067,6 +1087,7 @@ export async function readAgentHistory(
       items.push({
         type: "userMessage", id: `${run.runId}:request`, text: request, phase: "request",
         content: [{ type: "text", text: request }],
+        ...(notices.has(run.runId) ? { selfStarted: true as const } : {}),
         ...(requestAt === undefined ? {} : { atMs: requestAt }),
       });
     }

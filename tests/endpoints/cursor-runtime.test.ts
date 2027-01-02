@@ -857,7 +857,7 @@ test("the capabilities this provider lacks are refused by name", async () => {
   // `thread/archive` used to be here. It is implemented now, so listing it would assert the
   // opposite of the truth; what still refuses are the capabilities Cursor genuinely lacks a
   // client entry point for.
-  for (const method of ["thread/tasks/stop", "thread/name/set"]) {
+  for (const method of ["thread/name/set"]) {
     await assert.rejects(() => endpoint.request(method, { threadId: "agent-1" }), (error: AppError) => {
       assert.equal(error.code, "UNSUPPORTED_CAPABILITY");
       assert.match(error.message, new RegExp(method.replace("/", "\\/"), "u"));

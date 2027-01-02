@@ -51,6 +51,18 @@ class Agent {
 Agent.created = [];
 Agent.resumed = [];
 export { Agent };
+// The wrapper's optional export, with one command always running.
+export const backgroundShells = {
+  watch() {
+    let running = [{ id: "7", title: "Build", startedAt: 1 }];
+    return {
+      state: () => ({ running, finished: [] }),
+      deliver: async () => undefined,
+      stop: async () => { const stopped = running.length; running = []; return { stopped, remaining: 0 }; },
+      close() {},
+    };
+  },
+};
 `;
 
 async function plugin(): Promise<{ process: PluginProcess; events: Array<Record<string, unknown>> }> {
@@ -148,6 +160,8 @@ test("the built plugin answers quiesce in the shape the drain contract expects",
   await cursor.start();
   try {
     await cursor.request("open", [{ sessionId: "s1", cwd: "/w", model: "composer-1" }]);
+    assert.equal((await cursor.request<{ reason?: string }>("quiesce")).reason, "background_tasks");
+    assert.deepEqual(await cursor.request("stopBackgroundWork", ["s1"]), { stopped: 1, remaining: 0 });
     assert.deepEqual(await cursor.request("quiesce"), {
       empty: true,
       sessions: [{ sessionId: "s1", activity: "idle", inFlightTurns: [], unattributedTurn: false, backgroundTasks: [] }],
