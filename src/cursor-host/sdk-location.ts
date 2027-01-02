@@ -52,6 +52,15 @@ export function cursorSdkPath(env: NodeJS.ProcessEnv = process.env, packageRoot:
   return cursorSdkChoice(env, packageRoot).path;
 }
 
+// Whether the loaded SDK is a wrapper that makes HTTP/2 safe for agent streams.
+export function cursorRoutesAgentStreams(module: unknown): boolean {
+  try {
+    return (module as { agentTransport?: { active?: unknown } | null } | null | undefined)?.agentTransport?.active === true;
+  } catch {
+    return false;
+  }
+}
+
 // One line saying which SDK is in use. With the loaded module it also says whether the wrapper
 // is active, since the wrapper falls back to stock behavior on its own.
 export function describeCursorSdk(choice: CursorSdkChoice, module?: unknown): string {
@@ -60,7 +69,7 @@ export function describeCursorSdk(choice: CursorSdkChoice, module?: unknown): st
     const control = (module as { subagents?: { active?: unknown } } | null)?.subagents;
     kind = control === undefined
       ? `stock @cursor/sdk${choice.source === "override" ? ", set by CURSOR_SDK_PATH" : ""}`
-      : `cursor-sdk-subagents, subagent control ${control.active === true ? "on" : "off"}`;
+      : `cursor-sdk-subagents, subagent control ${control.active === true ? "on" : "off"}, HTTP/2 routing ${cursorRoutesAgentStreams(module) ? "on" : "off"}`;
   }
   const ignored = choice.ignoredWrapper === undefined ? "" : `; CURSOR_SDK_PATH overrides the installed wrapper at ${choice.ignoredWrapper}`;
   return `Cursor SDK: ${choice.path} (${kind})${ignored}`;

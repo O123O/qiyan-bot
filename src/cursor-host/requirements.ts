@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { AppError } from "../core/errors.ts";
 import type { CursorSdk } from "./sdk.ts";
-import { cursorSdkPath } from "./sdk-location.ts";
+import { cursorRoutesAgentStreams, cursorSdkPath } from "./sdk-location.ts";
 
 // Where `Cursor.auth.login()` persists the key it mints. Its own default, not a path QiYan
 // chooses: a key minted by `qiyan-bot cursor-login` must be the same key the SDK finds on its
@@ -49,9 +49,13 @@ export async function loadCursorSdk(importer: () => Promise<unknown>): Promise<C
 // answer and answers old questions again. Reproduced with the bare SDK and no QiYan in the process,
 // on local disk and NFS alike; over HTTP/1.1 the same growth kept every checkpoint. Turns are
 // slower, which is the price of not losing them.
+//
+// The resets happen only on the SDK's default host. A wrapper that routes agent streams to the
+// agent host in Cursor's server config, and falls back to HTTP/1.1 by itself, keeps HTTP/2. The
+// stock SDK and an older or disabled wrapper do not report that, so they stay on HTTP/1.1.
 export function configureCursorSdkDefaults(sdk: CursorSdk): boolean {
   if (typeof sdk.configureCursorSdk !== "function") return false;
-  sdk.configureCursorSdk({ local: { diagnosticLogs: true, useHttp1ForAgent: true } });
+  sdk.configureCursorSdk({ local: { diagnosticLogs: true, useHttp1ForAgent: !cursorRoutesAgentStreams(sdk) } });
   return true;
 }
 

@@ -218,6 +218,9 @@ export interface CursorSdk {
   readonly backgroundShells?: {
     watch(agent: CursorAgent, onChange: (state: CursorShellState) => void): CursorShellWatch | undefined;
   };
+  // Present only in the wrapper. `active` means it routes HTTP/2 agent streams to Cursor's agent
+  // host and falls back to HTTP/1.1 by itself.
+  readonly agentTransport?: { readonly active?: boolean };
   readonly version?: string;
   // Process-wide SDK defaults. `local.diagnosticLogs` makes the local agent write its internal
   // warnings and errors to stderr, among them the `[AGENT_ERROR_DIAGNOSTICS]` line naming each

@@ -103,6 +103,8 @@ Cursor workers run on [`cursor-sdk-subagents`](https://github.com/O123O/cursor-s
 
 The wrapper also reports background shell commands. While one runs after its turn, the worker stays active, and when it finishes the worker starts a new turn to report the result. That turn opens with a system notice and does not wake the assistant. After a turn is interrupted or fails, finished commands wait and are reported with your next message. Interrupting a worker that has only background commands running stops them. This needs a wrapper release that includes background shell support; `cursor-sdk-subagents check` lists it.
 
+With `cursor-sdk-subagents` 0.2.0 or newer, agent streams travel over HTTP/2 to the agent host Cursor names in its server config, and move to HTTP/1.1 when that host is unavailable. `qiyan-bot cursor-login` then prints `HTTP/2 routing on`. With the stock SDK or an older or disabled wrapper, QiYan forces HTTP/1.1, because the SDK's default HTTP/2 connection loses the end of turns in long conversations. To force HTTP/1.1 with the wrapper too, put `{"agentTransport": false}` in `~/.config/cursor-sdk-subagents/config.json` and restart QiYan.
+
 If you set `CURSOR_SDK_PATH` for an earlier version, remove it first, including from any service drop-in (`systemctl --user cat qiyan-bot.service`). It takes precedence over the wrapper.
 
 Install it beside QiYan, check the install, and log in once. `qiyan-bot cursor-login` prints the SDK it loaded; look for `subagent control on`.
