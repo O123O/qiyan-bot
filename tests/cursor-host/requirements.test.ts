@@ -66,6 +66,22 @@ test("the SDK's diagnostic logs and HTTP/1.1 are switched on, and an SDK without
   assert.equal(configureCursorSdkDefaults(older), false);
 });
 
+test("HTTP/1.1 is left off only while the wrapper routes agent streams", async () => {
+  const chosen = async (extra: object) => {
+    const calls: unknown[] = [];
+    const sdk = await loadCursorSdk(async () => ({ Agent: { create() {} }, configureCursorSdk: (options: unknown) => { calls.push(options); }, ...extra }));
+    assert.equal(configureCursorSdkDefaults(sdk), true);
+    return calls;
+  };
+  assert.deepEqual(await chosen({ agentTransport: { get active() { return true; } } }), [{ local: { diagnosticLogs: true, useHttp1ForAgent: false } }]);
+  const forced = [{ local: { diagnosticLogs: true, useHttp1ForAgent: true } }];
+  assert.deepEqual(await chosen({ subagents: { active: true } }), forced);
+  assert.deepEqual(await chosen({ agentTransport: { active: false } }), forced);
+  assert.deepEqual(await chosen({ agentTransport: { active: "yes" } }), forced);
+  assert.deepEqual(await chosen({ agentTransport: null }), forced);
+  assert.deepEqual(await chosen({ agentTransport: { get active() { throw new Error("broken"); } } }), forced);
+});
+
 test("key expiry warns inside a week, and says so once expired", () => {
   const now = 1_000_000_000_000;
   assert.equal(cursorKeyExpiryWarning(undefined, now), undefined);

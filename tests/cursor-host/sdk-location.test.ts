@@ -74,6 +74,8 @@ test("the description says whether the wrapper's subagent control is active", ()
   const choice = { path: "/w/index.js", source: "wrapper" } as const;
   assert.match(describeCursorSdk(choice, { subagents: { active: true } }), /\/w\/index\.js.*subagent control on/u);
   assert.match(describeCursorSdk(choice, { subagents: { active: false } }), /subagent control off/u);
+  assert.match(describeCursorSdk(choice, { subagents: { active: true }, agentTransport: { active: true } }), /subagent control on, HTTP\/2 routing on/u);
+  assert.match(describeCursorSdk(choice, { subagents: { active: true }, agentTransport: { active: false } }), /HTTP\/2 routing off/u);
   assert.match(describeCursorSdk({ path: "/s/index.js", source: "override", ignoredWrapper: "/w/index.js" }, {}),
     /stock.*CURSOR_SDK_PATH.*\/w\/index\.js/u);
 });

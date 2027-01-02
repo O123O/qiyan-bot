@@ -2414,6 +2414,13 @@ import { join as join4 } from "node:path";
 // src/cursor-host/sdk-location.ts
 import { basename as basename2, dirname as dirname3, join as join3, resolve } from "node:path";
 var WRAPPER_ENTRY = join3("cursor-sdk-subagents", "dist", "index.js");
+function cursorRoutesAgentStreams(module) {
+  try {
+    return module?.agentTransport?.active === true;
+  } catch {
+    return false;
+  }
+}
 
 // src/cursor-host/requirements.ts
 var CURSOR_SDK_AUTH_PATH = join4(homedir3(), ".cursor", "sdk", "auth.json");
@@ -2435,7 +2442,7 @@ async function loadCursorSdk(importer) {
 }
 function configureCursorSdkDefaults(sdk) {
   if (typeof sdk.configureCursorSdk !== "function") return false;
-  sdk.configureCursorSdk({ local: { diagnosticLogs: true, useHttp1ForAgent: true } });
+  sdk.configureCursorSdk({ local: { diagnosticLogs: true, useHttp1ForAgent: !cursorRoutesAgentStreams(sdk) } });
   return true;
 }
 async function readCursorApiKey(path = CURSOR_SDK_AUTH_PATH, env = process.env) {
