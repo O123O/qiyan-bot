@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +29,7 @@ test("packed qiyan-bot runs without source files or installed dependencies", asy
     "package/assets/brand/qiyan-overview.svg",
     "package/assets/assistant/AGENTS.md",
     "package/assets/assistant/session-status.example.json",
+    "package/assets/assistant/skills/qiyan-workers/SKILL.md",
     "package/assets/endpoints.example.jsonc",
     "package/assets/qiyan-cursor-host.mjs",
     "package/assets/qiyan-pi-extension.mjs",
@@ -107,6 +108,31 @@ test("packed qiyan-bot runs without source files or installed dependencies", asy
   assert.match(help.stdout, /^QiYan personal assistant bot\n/u);
   assert.match(help.stdout, /qiyan-bot assistant-login/u);
   assert.equal(help.stderr, "");
+
+  // The default lookup depends on where the bundle sits, which only the bundle itself can show.
+  const prefix = join(await realpath(temp), "global");
+  const modules = join(prefix, "lib", "node_modules");
+  const cursorHome = join(temp, "cursor-home");
+  await mkdir(cursorHome);
+  await mkdir(join(prefix, "bin"), { recursive: true });
+  await cp(packageRoot, join(modules, "qiyan-bot"), { recursive: true });
+  const globalBin = join(prefix, "bin", "qiyan-bot");
+  await symlink(join(modules, "qiyan-bot", "dist", "qiyan-bot"), globalBin);
+  const cursorLogin = () => spawnSync(globalBin, ["cursor-login"], {
+    cwd: temp, encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: cursorHome },
+  });
+  const noSdk = cursorLogin();
+  assert.notEqual(noSdk.status, 0);
+  assert.match(noSdk.stderr, /CONFIGURATION_ERROR: .*cursor-sdk-subagents/u);
+  const wrapper = join(modules, "cursor-sdk-subagents");
+  await mkdir(join(wrapper, "dist"), { recursive: true });
+  await writeFile(join(wrapper, "package.json"), '{"type":"module"}');
+  await writeFile(join(wrapper, "dist", "index.js"),
+    'export const subagents = { active: true };\nexport const Cursor = { auth: { login: async () => ({ apiKey: "fake" }) } };\n');
+  const withSdk = cursorLogin();
+  assert.equal(withSdk.status, 0, withSdk.stderr);
+  assert.ok(withSdk.stdout.includes(join(wrapper, "dist", "index.js")), withSdk.stdout);
+  assert.match(withSdk.stdout, /subagent control on/u);
 
   const serviceHome = join(temp, "service-home");
   const serviceQiyanHome = join(serviceHome, ".qiyan-bot");
@@ -304,6 +330,10 @@ process.stdout.write("safe journal output\\n");
   assert.deepEqual(startupLines.slice(0, -1).filter((line) => !/^qiyan-bot: INFO event=startup_phase_completed /u.test(line)), [],
     `unexpected output before the startup error: ${startup.stderr}`);
   assert.equal(await readFile(join(workdir, "AGENTS.md"), "utf8"), await readFile(join(packageRoot, "assets", "assistant", "AGENTS.md"), "utf8"));
+  assert.equal(
+    await readFile(join(workdir, ".agents", "skills", "qiyan-workers", "SKILL.md"), "utf8"),
+    await readFile(join(packageRoot, "assets", "assistant", "skills", "qiyan-workers", "SKILL.md"), "utf8"),
+  );
   assert.deepEqual(JSON.parse(await readFile(join(workdir, "session-status.json"), "utf8")), { version: 3, sessions: {} });
   assert.deepEqual(JSON.parse(await readFile(join(workdir, "assistant-context.json"), "utf8")), {
     version: 2,

@@ -36,7 +36,7 @@ export interface ProjectRules {
 
 // Both halves go straight at node:fs, which is only correct for a local workspace. The read is the
 // chokepoint for that invariant: nothing can reach the write without first obtaining contents here.
-// Cursor is the sole provider that can carry `rules_file` and the catalog pins cursor endpoints to
+// Cursor is the sole provider whose `rules_file` is copied and the catalog pins cursor endpoints to
 // `transport: "local"`, but that is one schema edit away from being untrue, so it is checked anyway.
 export async function readProjectRules(options: {
   readonly rulesFile: string;
@@ -68,6 +68,30 @@ export async function readProjectRules(options: {
       `cursor rules_file needs \`alwaysApply: true\` in its frontmatter or Cursor never applies it: ${source}`);
   }
   return { filename, contents };
+}
+
+// Pi takes an unreadable `--append-system-prompt` path as literal text, so a missing rules file
+// would start a worker without its rules and say nothing.
+export async function assertPiRulesReadable(path: string): Promise<void> {
+  try {
+    if (!(await stat(path)).isFile()) throw new Error("not a regular file");
+    await readFile(path);
+  } catch (error) {
+    throw new AppError("CONFIGURATION_ERROR",
+      `pi rules_file could not be read: ${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+// The rules `create_session` copies for an endpoint. A Pi endpoint's `rules_file` is not one of
+// them: its runtime hands that file to each `pi` process, and it need not be a Cursor rule.
+export async function readEndpointProjectRules(
+  definition: { readonly provider: string; readonly transport: string; readonly rulesFile?: string } | undefined,
+  userHome: string,
+): Promise<ProjectRules | undefined> {
+  if (definition?.rulesFile === undefined) return undefined;
+  if (definition.provider === "pi") await assertPiRulesReadable(expandHome(definition.rulesFile, userHome));
+  if (definition.provider !== "cursor") return undefined;
+  return await readProjectRules({ rulesFile: definition.rulesFile, transport: definition.transport, userHome });
 }
 
 // What happened to the local git exclude, reported rather than inferred: the caller cannot tell

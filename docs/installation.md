@@ -56,6 +56,19 @@ qiyan-bot --update
 
 The updater locates the Linux global prefix that owns the running executable and installs the latest GitHub Release. It explicitly passes npm's per-command `--allow-remote=all` opt-in, which npm 12 requires for the reviewed GitHub Release URL. It does not need bot/Codex secrets and does not restart a running process. Stop and restart QiYan yourself after success. The updater refuses source checkouts and unfamiliar package layouts.
 
+## Cursor SDK wrapper
+
+Cursor workers use [cursor-sdk-subagents](https://github.com/O123O/cursor-sdk-subagents), which is released the same way and includes a pinned `@cursor/sdk`:
+
+```bash
+npm install --global --prefix "$HOME/.local" --allow-remote=all \
+  https://github.com/O123O/cursor-sdk-subagents/releases/latest/download/cursor-sdk-subagents.tgz
+cursor-sdk-subagents check
+qiyan-bot cursor-login
+```
+
+QiYan loads `lib/node_modules/cursor-sdk-subagents/dist/index.js` from its own global prefix, then from `~/.local`. `CURSOR_SDK_PATH` in the process environment takes precedence over both, so remove an earlier setting. `qiyan-bot cursor-login` prints which SDK it loaded. To upgrade, stop QiYan, run `cursor-sdk-subagents update`, and start QiYan again. `npm uninstall --global --prefix "$HOME/.local" cursor-sdk-subagents` removes it.
+
 ## Uninstall
 
 ```bash

@@ -698,3 +698,13 @@ test("the parameters beyond the two dials are named only when the owner has set 
   const [effort] = await sessions.optionsForIdentity("cursor", "t", "m", "effort");
   assert.doesNotMatch(effort!.note ?? "", /fast=false/u);
 });
+
+test("every effort a Cursor model declares can be set by its own name", async () => {
+  const models = [{ ...CURSOR[0]!, effortParameter: { id: "effort", values: ["none", "low", "extra-high"] } }];
+  const { service: sessions } = service({ models: { cursor: models }, observed: { model: "kimi-k3" } });
+  for (const value of ["none", "low", "extra-high"]) {
+    assert.equal(await sessions.resolveEffortForIdentity("cursor", "t", "m", value), value);
+  }
+  assert.equal(await sessions.resolveEffortForIdentity("cursor", "t", "m", "xhigh"), "extra-high");
+  await assert.rejects(sessions.resolveEffortForIdentity("cursor", "t", "m", "ultra"), /not supported/u);
+});

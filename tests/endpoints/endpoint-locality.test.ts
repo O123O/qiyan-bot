@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isLocalEndpointId, piWorkerEnv } from "../../src/production-app.ts";
+import { cursorPluginEnv, isLocalEndpointId, piWorkerEnv } from "../../src/production-app.ts";
 
 // The shared predicate behind the workspace router and worker file bridge.
 // Regression guard for "SSH workspace host is unavailable: claude-local": the local Claude
@@ -39,4 +39,8 @@ test("a Pi worker inherits the bot's environment without QiYan's own secrets", (
     SLACK_BOT_TOKEN: "xoxb", TELEGRAM_BOT_TOKEN: "t", QIYAN_RUNTIME_TOKEN: "r", QIYAN_BOT_MCP_TOKEN: "m", CURSOR_API_KEY: "c",
   });
   assert.deepEqual(env, { HOME: "/h", PATH: "/bin", NVIDIA_API_KEY: "k", HTTPS_PROXY: "p" });
+});
+
+test("the Cursor host reads the same wrapper configuration as the wrapper's own CLI", () => {
+  assert.equal(cursorPluginEnv({ CURSOR_SDK_SUBAGENTS_CONFIG: "/c.json" }).CURSOR_SDK_SUBAGENTS_CONFIG, "/c.json");
 });

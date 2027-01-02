@@ -1121,12 +1121,12 @@ var CursorSession = class {
     this.waitingSteers.add(waiting);
     const answer = run.steer(text2).then((value) => ({ value }), (error) => ({ error }));
     let timer;
-    const turnEnded = (this.runEnded ?? this.settling ?? Promise.resolve()).catch(() => void 0).then(() => new Promise((resolve) => {
+    const turnEnded = (this.runEnded ?? this.settling ?? Promise.resolve()).catch(() => void 0).then(() => new Promise((resolve2) => {
       if (waiting.handoff) {
-        resolve(TURN_ENDED);
+        resolve2(TURN_ENDED);
         return;
       }
-      timer = setTimeout(() => resolve(TURN_ENDED), this.options.steerGraceMs ?? STEER_GRACE_MS);
+      timer = setTimeout(() => resolve2(TURN_ENDED), this.options.steerGraceMs ?? STEER_GRACE_MS);
       timer.unref?.();
     }));
     const settled = await Promise.race([answer, turnEnded]).finally(() => {
@@ -1173,8 +1173,8 @@ var CursorSession = class {
     let timer;
     await Promise.race([
       starting.done.catch(() => void 0),
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, this.options.startWaitMs ?? START_WAIT_MS);
+      new Promise((resolve2) => {
+        timer = setTimeout(resolve2, this.options.startWaitMs ?? START_WAIT_MS);
       })
     ]).finally(() => clearTimeout(timer));
   }
@@ -1252,8 +1252,8 @@ var CursorSession = class {
         let handoff;
         let streamed = false;
         let endRun;
-        this.runEnded = new Promise((resolve) => {
-          endRun = resolve;
+        this.runEnded = new Promise((resolve2) => {
+          endRun = resolve2;
         });
         try {
           const drained = await this.drain(run, () => {
@@ -1309,8 +1309,8 @@ var CursorSession = class {
         let next;
         if (dropped !== void 0 || handoff !== void 0) {
           let resumed;
-          this.resuming = new Promise((resolve) => {
-            resumed = resolve;
+          this.resuming = new Promise((resolve2) => {
+            resumed = resolve2;
           });
           try {
             if (handoff !== void 0) {
@@ -1381,8 +1381,8 @@ var CursorSession = class {
     const minutes = Math.max(1, Math.round(handoff.silentMs / 6e4));
     const startWait = this.options.startWaitMs ?? START_WAIT_MS;
     const stopping = () => this.closed || this.stopRequested;
-    const stopped = new Promise((resolve) => {
-      this.wakeResume = () => resolve("stopped");
+    const stopped = new Promise((resolve2) => {
+      this.wakeResume = () => resolve2("stopped");
     });
     let outcome = { outcome: "resend" };
     try {
@@ -1448,8 +1448,8 @@ var CursorSession = class {
     const what = "connection to Cursor dropped";
     const agent = this.agent;
     const delays = this.options.resumeDelaysMs ?? RESUME_DELAYS_MS;
-    const stopped = new Promise((resolve) => {
-      this.wakeResume = () => resolve("stopped");
+    const stopped = new Promise((resolve2) => {
+      this.wakeResume = () => resolve2("stopped");
     });
     const stopping = () => this.closed || this.stopRequested;
     let abandoned;
@@ -1519,7 +1519,7 @@ var CursorSession = class {
       timer = setTimeout(check, ms);
       timer.unref?.();
     };
-    const handedOff = new Promise((resolve) => {
+    const handedOff = new Promise((resolve2) => {
       if (!(limit > 0)) return;
       const poll = Math.min(limit, STEER_HANDOFF_POLL_MS);
       const check = () => {
@@ -1539,12 +1539,12 @@ var CursorSession = class {
           settle = done;
         });
         for (const steer of waiting) steer.handoff = decided;
-        resolve({ handoff: { texts: waiting.map((steer) => steer.text), silentMs: this.now - lastEventAt, reason: "steer", settle } });
+        resolve2({ handoff: { texts: waiting.map((steer) => steer.text), silentMs: this.now - lastEventAt, reason: "steer", settle } });
       };
       arm(check, poll);
     });
-    const abandoned = new Promise((resolve) => {
-      this.abandonRun = { run, abandon: () => resolve({ abandoned: true }) };
+    const abandoned = new Promise((resolve2) => {
+      this.abandonRun = { run, abandon: () => resolve2({ abandoned: true }) };
     });
     const gaveUp = Promise.race([handedOff, abandoned]);
     const endedCalls = /* @__PURE__ */ new Set();
@@ -1684,8 +1684,8 @@ async function within(promise, ms) {
   let timer;
   return await Promise.race([
     promise,
-    new Promise((resolve) => {
-      timer = setTimeout(() => resolve(void 0), ms);
+    new Promise((resolve2) => {
+      timer = setTimeout(() => resolve2(void 0), ms);
     })
   ]).finally(() => clearTimeout(timer));
 }
@@ -2184,8 +2184,14 @@ var LocalCursorHost = class _LocalCursorHost {
 import { readFile as readFile3 } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { homedir as homedir3 } from "node:os";
-import { join as join3 } from "node:path";
-var CURSOR_SDK_AUTH_PATH = join3(homedir3(), ".cursor", "sdk", "auth.json");
+import { join as join4 } from "node:path";
+
+// src/cursor-host/sdk-location.ts
+import { basename as basename2, dirname as dirname3, join as join3, resolve } from "node:path";
+var WRAPPER_ENTRY = join3("cursor-sdk-subagents", "dist", "index.js");
+
+// src/cursor-host/requirements.ts
+var CURSOR_SDK_AUTH_PATH = join4(homedir3(), ".cursor", "sdk", "auth.json");
 async function loadCursorSdk(importer) {
   let module;
   try {
@@ -2193,7 +2199,7 @@ async function loadCursorSdk(importer) {
   } catch (error) {
     throw new AppError(
       "UNSUPPORTED_CAPABILITY",
-      `@cursor/sdk is not installed on this machine: ${error instanceof Error ? error.message : String(error)}`
+      `@cursor/sdk is not installed on this machine (install cursor-sdk-subagents under ~/.local or set CURSOR_SDK_PATH): ${error instanceof Error ? error.message : String(error)}`
     );
   }
   const sdk = module;

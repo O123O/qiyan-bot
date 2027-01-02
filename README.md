@@ -50,7 +50,7 @@ that repository will apply the rule too, since it is now one of the project's ru
 A symlink would not do: Cursor drops symlinked rule files and symlinked skills whose target
 resolves outside `$HOME`.
 
-Cursor endpoints are local only, and a remote one is refused at configuration time rather than at its first turn: the plugin runs beside QiYan and dies with it, and the tmux-supervised remote runtime that remote Claude has does not exist for this provider. Authentication is its own: the SDK accepts a minted user API key and nothing else, so run `qiyan-bot cursor-login` once — the Cursor CLI's own login does not produce one.
+Cursor endpoints are local only, and a remote one is refused at configuration time rather than at its first turn: the plugin runs beside QiYan and dies with it, and the tmux-supervised remote runtime that remote Claude has does not exist for this provider. Authentication is its own: the SDK accepts a minted user API key and nothing else, so run `qiyan-bot cursor-login` once — the Cursor CLI's own login does not produce one. See [Cursor workers](#cursor-workers) for setup.
 
 Pi endpoints are local only too, and at most one may be configured. Pi workers need mypi (0.3.1 or later) installed in that Pi (`pi install git:github.com/mxinO/mypi@v0.3.2`): its goals, scheduled prompts, background commands and subagents are what a Pi worker has in place of QiYan's own, and QiYan refuses goal commands for a Pi without it. Each worker gets its own `pi --mode rpc` process, started on first use and stopped after 15 idle minutes, unless mypi says it has schedules or background work: then it keeps running, and it is started again after a QiYan restart while it has schedules; its conversation lives in Pi's own session file under `~/.pi/agent/sessions` (or `PI_CODING_AGENT_DIR`), which is also where QiYan reads its history from, so a worker survives both processes restarting. Pi uses your own Pi configuration — providers, credentials, `AGENTS.md`, skills — and runs with `--approve`, so project `.pi/` resources load without a prompt. A goal is mypi's `/goal`: each lap runs as a turn of its own and its answer is delivered like any other, as are the turns a schedule or a finished background command starts. What mypi tells the user (each schedule the model creates, say) is delivered to you as a worker notice. An interrupt stops the run and pauses an active goal; a worker idle with background work reads as active, and an interrupt then stops that work. A dialog that an extension or tool opens is declined, since nobody is there to answer it, and logged as `pi_extension_ui_declined`. A pi's stderr goes to `<DATA_DIR>/logs/pi.<host>.log`.
 
@@ -72,7 +72,7 @@ Read this before installing or launching:
 - Node.js 24 or newer
 - `codex-cli 0.144.4` or newer (the assistant and Codex workers)
 - The Claude Code CLI (`claude`) 2.1.220+ **and** the Claude Agent SDK (`npm i -g @anthropic-ai/claude-agent-sdk`) — only if you configure Claude workers. Both are deployment prerequisites rather than bundled dependencies: the SDK resolves a large platform-specific binary from its own package, which no bundler can inline. A Claude endpoint fails closed with an actionable message when either is missing or too old.
-- `@cursor/sdk` (`npm i -g @cursor/sdk`) plus one `qiyan-bot cursor-login` — only if you configure Cursor workers. Verified against 1.5.3. Like the Claude SDK this is a deployment prerequisite rather than a bundled dependency; from the release bundle a global install cannot be reached by a bare specifier, so set `CURSOR_SDK_PATH` to the SDK's entry file. A Cursor endpoint fails closed with an actionable message when the SDK or the key is missing.
+- [`cursor-sdk-subagents`](https://github.com/O123O/cursor-sdk-subagents), a wrapper that includes `@cursor/sdk`, plus one `qiyan-bot cursor-login` — only if you configure Cursor workers. Like the Claude SDK this is a deployment prerequisite rather than a bundled dependency. See [Cursor workers](#cursor-workers). A Cursor endpoint fails closed with an actionable message when the SDK or the key is missing.
 - For remote workers: OpenSSH client; the remote Linux host needs Node.js 24+, tmux, and, per endpoint provider, either Codex 0.144.4+ or the `claude` CLI 2.1.220+ together with the Claude Agent SDK, plus its own authenticated CLI profile
 - At least one chat adapter: Telegram owner credentials, Slack owner/workspace credentials, a managed personal WeChat login, or any combination
 
@@ -96,6 +96,38 @@ Setup guides:
 - [Slack — implemented](docs/chat-apps/slack.md)
 - [Personal WeChat — experimental](docs/chat-apps/wechat.md)
 - [SSH worker endpoints](docs/ssh-workers.md)
+
+### Cursor workers
+
+Cursor workers run on [`cursor-sdk-subagents`](https://github.com/O123O/cursor-sdk-subagents), a wrapper around `@cursor/sdk`. With it, a worker's subagents run in the background, so a message you steer in is answered while they work. The worker can also message, stop, and check on its subagents and resume them in a later turn.
+
+If you set `CURSOR_SDK_PATH` for an earlier version, remove it first, including from any service drop-in (`systemctl --user cat qiyan-bot.service`). It takes precedence over the wrapper.
+
+Install it beside QiYan, check the install, and log in once. `qiyan-bot cursor-login` prints the SDK it loaded; look for `subagent control on`.
+
+```bash
+npm install --global --prefix "$HOME/.local" --allow-remote=all \
+  https://github.com/O123O/cursor-sdk-subagents/releases/latest/download/cursor-sdk-subagents.tgz
+cursor-sdk-subagents check
+qiyan-bot cursor-login
+```
+
+Each release includes the `@cursor/sdk` version it was tested with. QiYan finds the wrapper on its own in the global npm prefix QiYan is installed in, or in `~/.local`. Then add a Cursor endpoint with a `model` to the `endpoints` object in `<QIYAN_HOME>/endpoints.json` and restart QiYan. The [endpoint catalog](docs/ssh-workers.md#endpoint-catalog) describes the file, which must have mode 0600:
+
+```json
+"cursor-local": {
+  "provider": "cursor",
+  "transport": "local",
+  "model": "composer-2.5",
+  "projects_root": "~/qiyan-projects"
+}
+```
+
+After startup, the journal's `event=cursor_sdk_selected` names the choice (`wrapper`, `stock`, `override`, or a `wrapper_overridden` warning), and `<DATA_DIR>/logs/cursor-host.<hostname>.log` records the path.
+
+To upgrade the wrapper and its SDK together, stop QiYan, run `cursor-sdk-subagents update`, and start QiYan again. `qiyan-bot --update` leaves the wrapper alone. `cursor-sdk-subagents update <version>` installs a specific release, for example to roll back, and `cursor-sdk-subagents smoke` runs a live check against Cursor's servers.
+
+To go back to stock SDK behavior, put `{"enabled": false}` in `~/.config/cursor-sdk-subagents/config.json` and restart QiYan. To load a separate `@cursor/sdk`, set `CURSOR_SDK_PATH` to the absolute path of its `dist/esm/index.js` in QiYan's process environment. For the managed service, add `Environment="CURSOR_SDK_PATH=/path/to/index.js"` under `[Service]` with `systemctl --user edit qiyan-bot.service`; `<QIYAN_HOME>/.env` rejects that key.
 
 ## Web UI and Android
 
@@ -193,6 +225,8 @@ report payments /collect 3
 
 QiYan installs `<assistant-workdir>/AGENTS.md` and records its digest. On every startup, it generates that policy from the packaged instructions plus the optional user-owned `<assistant-workdir>/AGENTS.append.md`, separated by two newlines. Changing or removing the append file safely regenerates an unchanged managed policy; a directly modified or partially missing managed pair is rejected. Put a complete replacement prompt in `AGENTS.override.md`; the bot never reads or modifies that user-owned file, and Codex gives it precedence normally.
 
+QiYan also installs a built-in skill, `<assistant-workdir>/.agents/skills/qiyan-workers/SKILL.md`, which `AGENTS.md` points to. It describes how Codex, Claude, Cursor, and Pi workers differ, how to recover a stuck worker, and the `endpoints.json` format. The file is read-only and is restored to the packaged text on every startup; other skills in that directory are left alone. If QiYan cannot write there, for example because `.agents` is a symlink, it adds the skill's text to `AGENTS.md` and sends a warning.
+
 The assistant also does not inherit home-scoped user skills. Put assistant-only configuration in `<DATA_DIR>/assistant-profile/codex/config.toml`, home skills in `<DATA_DIR>/assistant-profile/home/.agents/skills`, or project-scoped skills in the assistant workdir. Workers continue to use your normal Codex configuration and skills unchanged.
 
 ## State and backup
@@ -202,6 +236,7 @@ The assistant also does not inherit home-scoped user skills. Put assistant-only 
 - `<DATA_DIR>/assistant-profile/`: isolated authentication, configuration, and assistant thread storage
 - `<DATA_DIR>/logs/cursor-host.<hostname>.log` (mode 0600, rotated to `.1` at 5 MB, one file per machine since the data directory may be shared): the Cursor host's stderr in full, including the Cursor SDK's own diagnostics (`[AGENT_ERROR_DIAGNOSTICS]` names the request id and failure kind of each attempt it retried or gave up). The journal records only `event=cursor_plugin_stderr`, at most once a minute, because it never takes free text
 - `<assistant-workdir>/AGENTS.md`: managed assistant policy
+- `<assistant-workdir>/.agents/skills/qiyan-workers/SKILL.md`: mode-0400 built-in worker management skill
 - `<assistant-workdir>/AGENTS.append.md`: optional user-owned additions composed into the managed policy on startup
 - `<assistant-workdir>/assistant-context.json`: mode-0400 real-home/QiYan-home context
 - `<assistant-workdir>/session-status.json`: mode-0400 session dashboard

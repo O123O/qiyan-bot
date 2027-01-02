@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { AppError } from "../../src/core/errors.ts";
-import { excludeLocally, PROJECT_RULES_DIR, readProjectRules, writeProjectRules } from "../../src/sessions/project-rules.ts";
+import { excludeLocally, PROJECT_RULES_DIR, readEndpointProjectRules, readProjectRules, writeProjectRules } from "../../src/sessions/project-rules.ts";
 
 // Restores permissions a test had to take away, whatever that test did.
 const t_cleanup: Array<() => Promise<unknown>> = [];
@@ -383,4 +383,23 @@ test("retries the local ignore for a project whose rule was copied before git ex
   assert.equal(after.outcome, "already-identical");
   assert.equal(after.exclude, "added");
   assert.match(await readFile(join(dir, ".git", "info", "exclude"), "utf8"), /^\/\.cursor\/rules\/global\.mdc$/mu);
+});
+
+test("only a Cursor endpoint's rules_file is copied into the project", async () => {
+  const { userHome } = await fixture();
+  const source = join(userHome, "global.mdc");
+  await writeFile(source, RULE);
+  assert.equal((await readEndpointProjectRules({ provider: "cursor", transport: "local", rulesFile: source }, userHome))?.filename, "global.mdc");
+  // Pi passes its rules_file to the process itself, in any format.
+  await writeFile(join(userHome, "rules.md"), "Be brief.\n");
+  assert.equal(await readEndpointProjectRules({ provider: "pi", transport: "local", rulesFile: "~/rules.md" }, userHome), undefined);
+  assert.equal(await readEndpointProjectRules({ provider: "cursor", transport: "local" }, userHome), undefined);
+  assert.equal(await readEndpointProjectRules(undefined, userHome), undefined);
+});
+
+test("a Pi rules_file that cannot be read fails creation", async () => {
+  const { userHome } = await fixture();
+  for (const rulesFile of [join(userHome, "missing.md"), userHome]) {
+    await assert.rejects(readEndpointProjectRules({ provider: "pi", transport: "local", rulesFile }, userHome), /pi rules_file could not be read/u);
+  }
 });

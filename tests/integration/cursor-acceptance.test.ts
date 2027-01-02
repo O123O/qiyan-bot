@@ -13,6 +13,7 @@ import type { ChatAdapter } from "../../src/chat-apps/shared/contracts.ts";
 import type { BotConfig } from "../../src/config.ts";
 import { readLinuxProcessIdentity } from "../../src/core/process-identity.ts";
 import { LoopbackMcpServer } from "../../src/mcp/server.ts";
+import { importCursorSdk } from "../../src/cursor-host/requirements.ts";
 import { buildProductionApp } from "../../src/production-app.ts";
 import { openDatabase } from "../../src/storage/database.ts";
 import { OperationStore } from "../../src/storage/operation-store.ts";
@@ -58,9 +59,9 @@ async function skipReason(): Promise<string | undefined> {
   // The SDK is the machine's, like the Claude Agent SDK: a prerequisite rather than a bundled
   // dependency, so its absence is a stated skip and not a failure.
   try {
-    await import(process.env.CURSOR_SDK_PATH ?? "@cursor/sdk");
+    await importCursorSdk();
   } catch {
-    return "@cursor/sdk is not installed (npm i -g @cursor/sdk, then set CURSOR_SDK_PATH)";
+    return "@cursor/sdk is not installed (install cursor-sdk-subagents under ~/.local, or set CURSOR_SDK_PATH)";
   }
   return undefined;
 }

@@ -77,8 +77,16 @@ test("a model is named <provider>/<modelId>, split at the first slash", () => {
   assert.deepEqual(thinkingLevels({ provider: "p", id: "i", reasoning: false }), []);
 });
 
+test("no pi starts while its rules_file cannot be read", async () => {
+  const { processes, started } = await setup({ rulesFile: join(tmpdir(), "qiyan-no-such-rules.md") });
+  await assert.rejects(started(), (error: unknown) => error instanceof AppError && error.code === "CONFIGURATION_ERROR");
+  assert.equal(processes.length, 0);
+});
+
 test("starting a worker starts its pi on a session QiYan names, with the extension, and reports its settings", async () => {
-  const { runtime, started, agentDir } = await setup({ model: "nv/m/b", rulesFile: "/rules.md" });
+  const rulesFile = join(await mkdtemp(join(tmpdir(), "qiyan-pi-rules-")), "rules.md");
+  await writeFile(rulesFile, "Be brief.\n");
+  const { runtime, started, agentDir } = await setup({ model: "nv/m/b", rulesFile });
   const { threadId, view, pi } = await started();
   const args = pi.options.args;
   assert.deepEqual(args.slice(0, 2), ["--mode", "rpc"]);
@@ -86,7 +94,7 @@ test("starting a worker starts its pi on a session QiYan names, with the extensi
   assert.equal(args[args.indexOf("--session-id") + 1], threadId);
   assert.equal(args[args.indexOf("--session-dir") + 1], sessionDir(agentDir, "/proj"));
   assert.equal(args[args.indexOf("-e") + 1], "/ext.mjs");
-  assert.equal(args[args.indexOf("--append-system-prompt") + 1], "/rules.md");
+  assert.equal(args[args.indexOf("--append-system-prompt") + 1], rulesFile);
   assert.deepEqual(pi.sent(), ["set_steering_mode", "get_commands", "get_state", "set_model"]);
   assert.equal(pi.options.env.MYPI_SCHEDULES, "1", "mypi fires schedules: QiYan keeps the process running for them");
   assert.equal(pi.options.env.MYPI_GOAL_LAP_RUNS, "1", "each goal lap is a run of its own");

@@ -12,6 +12,7 @@
     "assets/brand/qiyan-overview.svg",
     "assets/assistant/AGENTS.md",
     "assets/assistant/session-status.example.json",
+    "assets/assistant/skills/qiyan-workers/SKILL.md",
     "assets/endpoints.example.jsonc",
     "assets/qiyan-cursor-host.mjs",
     "assets/qiyan-pi-extension.mjs",

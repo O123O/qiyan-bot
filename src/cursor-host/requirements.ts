@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { AppError } from "../core/errors.ts";
 import type { CursorSdk } from "./sdk.ts";
+import { cursorSdkPath } from "./sdk-location.ts";
 
 // Where `Cursor.auth.login()` persists the key it mints. Its own default, not a path QiYan
 // chooses: a key minted by `qiyan-bot cursor-login` must be the same key the SDK finds on its
@@ -24,7 +25,7 @@ export async function loadCursorSdk(importer: () => Promise<unknown>): Promise<C
   } catch (error) {
     // Actionable, because the alternative is an endpoint that accepts turns and drops them.
     throw new AppError("UNSUPPORTED_CAPABILITY",
-      `@cursor/sdk is not installed on this machine: ${error instanceof Error ? error.message : String(error)}`);
+      `@cursor/sdk is not installed on this machine (install cursor-sdk-subagents under ~/.local or set CURSOR_SDK_PATH): ${error instanceof Error ? error.message : String(error)}`);
   }
   const sdk = module as Partial<CursorSdk>;
   if (!sdk.Agent || typeof sdk.Agent.create !== "function") {
@@ -98,23 +99,20 @@ export function cursorKeyExpiryWarning(expiresAtMs: number | undefined, now = Da
   return `the Cursor API key expires in ${days} day${days === 1 ? "" : "s"}: run \`qiyan-bot cursor-login\``;
 }
 
-// How a process that is NOT the plugin finds the SDK — the `cursor-login` command, which runs
-// from the bundled `dist/qiyan-bot` and so cannot resolve a bare specifier any more than the
-// plugin can. `CURSOR_SDK_PATH` is the explicit answer; the bare import is tried first because
-// it works when QiYan runs from source, which is how it is developed.
+// How a process that is NOT the plugin finds the SDK: the `cursor-login` command. It looks where
+// the plugin does, so both use the same SDK. A failure is a CONFIGURATION_ERROR because the CLI
+// shows the operator no other top-level message.
 export async function importCursorSdk(env: NodeJS.ProcessEnv = process.env): Promise<unknown> {
-  const explicit = env.CURSOR_SDK_PATH;
-  if (explicit) return await importCursorModule(explicit);
+  const located = cursorSdkPath(env);
   try {
-    // A dynamic specifier, so TypeScript does not demand a package this project deliberately
-    // does not depend on. The SDK is the machine's, not QiYan's — exactly as the Claude Agent
-    // SDK is.
-    const specifier = "@cursor/sdk";
-    return await import(specifier);
+    // The SDK is the machine's, not QiYan's — exactly as the Claude Agent SDK is.
+    return await importCursorModule(located);
   } catch (error) {
-    throw new AppError("UNSUPPORTED_CAPABILITY",
-      "@cursor/sdk could not be resolved: install it and set CURSOR_SDK_PATH to its entry file "
-      + `(${error instanceof Error ? error.message : String(error)})`);
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new AppError("CONFIGURATION_ERROR", located === "@cursor/sdk"
+      ? "@cursor/sdk could not be resolved: install cursor-sdk-subagents under ~/.local, or install "
+        + `@cursor/sdk and set CURSOR_SDK_PATH to its entry file (${reason})`
+      : `the Cursor SDK at ${located} could not be loaded: ${reason}`);
   }
 }
 
