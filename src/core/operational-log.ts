@@ -44,6 +44,9 @@ export type OperationalEventCode =
   // the SDK. Surfaced rather than swallowed, because the plugin is a separate process whose
   // output nobody else is reading.
   | "cursor_plugin_stderr"
+  // Which SDK the Cursor plugin loads. reason is wrapper, stock, override, or wrapper_overridden;
+  // the path itself is in the private cursor host log.
+  | "cursor_sdk_selected"
   // A worker's pi writing to stderr (the full text is in the private pi log), and a dialog its
   // extensions or tools opened that was declined because nobody is there to answer it.
   | "pi_stderr"

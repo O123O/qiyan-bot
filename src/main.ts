@@ -5,6 +5,7 @@ import { loadConfigSource } from "./config-source.ts";
 import { runAssistantLogin } from "./assistant/login.ts";
 import { runCursorLogin, resolveCursorAuth } from "./cursor-host/login.ts";
 import { importCursorSdk } from "./cursor-host/requirements.ts";
+import { cursorSdkChoice, describeCursorSdk } from "./cursor-host/sdk-location.ts";
 import { readPackageInfo } from "./distribution/package-info.ts";
 import { updateFromLatestRelease } from "./distribution/update.ts";
 import { validateAssistantWorkspacePaths } from "./assistant/workspace.ts";
@@ -74,8 +75,9 @@ export async function main(
     const module = await importCursorSdk(env);
     const auth = resolveCursorAuth(module);
     if (!auth) {
-      throw new AppError("UNSUPPORTED_CAPABILITY", "@cursor/sdk exposes no auth.login on this machine");
+      throw new AppError("CONFIGURATION_ERROR", "@cursor/sdk exposes no auth.login on this machine");
     }
+    process.stdout.write(`${describeCursorSdk(cursorSdkChoice(env), module)}\n`);
     await runCursorLogin({
       sdk: { auth },
       print: (line) => { process.stdout.write(`${line}\n`); },

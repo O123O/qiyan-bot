@@ -20,23 +20,19 @@
       "projects_root": "~/qiyan-projects"
     },
 
-    // Cursor on this machine, driven through `cursor-agent acp`.
+    // Cursor on this machine, driven through `cursor-sdk-subagents`, a wrapper around
+    // `@cursor/sdk`. Install it beside QiYan (see "Cursor workers" in the README) and run
+    // `qiyan-bot cursor-login` once. The Cursor CLI's own login does not work here.
     //
-    // One prerequisite, and it is the CLI's own: `cursor-agent login`. QiYan holds no Cursor
-    // credential of its own and mints no API key — if `cursor-agent` works for you here, this
-    // endpoint works.
-    //
-    // `model` is OPTIONAL: ACP reports your account's catalogue and picks a default, so an
-    // endpoint without one is configured correctly rather than broken. Name one and it is
-    // applied to every session this endpoint opens, and it can still be changed per session
-    // afterwards. `mode` is Cursor's own: agent (default), plan, or ask.
+    // `model` is REQUIRED. It applies to every session this endpoint opens and can still be
+    // changed per session afterwards.
     //
     // Local only — a remote Cursor endpoint would need a supervised runtime on the far machine,
     // which does not exist yet.
     "cursor-local": {
       "provider": "cursor",
       "transport": "local",
-      "model": "composer-1",
+      "model": "composer-2.5",
       "projects_root": "~/qiyan-projects"
     },
     // Pi (`@earendil-works/pi-coding-agent`): one `pi --mode rpc` per worker, using your own ~/.pi/agent setup.

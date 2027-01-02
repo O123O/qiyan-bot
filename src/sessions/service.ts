@@ -589,10 +589,12 @@ export class SessionService {
     if (!model) {
       throw new AppError("UNSUPPORTED_CAPABILITY", `current model is unavailable on ${endpointId}: ${configuredModel}`);
     }
+    const parameter = model?.effortParameter;
+    // What `get_options` lists, including names outside QiYan's ladder (`extra-high`, `none`).
+    if (parameter && declaredEffortValues(parameter.values).includes(effort)) return effort;
     if (model?.supportedReasoningEfforts && !model.supportedReasoningEfforts.some((candidate: any) => candidate.reasoningEffort === effort || candidate === effort)) {
       throw new AppError("UNSUPPORTED_CAPABILITY", `reasoning effort ${effort} is not supported by ${model.id ?? model.model}`);
     }
-    const parameter = model?.effortParameter;
     if (!parameter || !isCanonicalEffort(effort)) return effort;
     return resolveEffort({ id: parameter.id, values: declaredEffortValues(parameter.values) }, effort);
   }

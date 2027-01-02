@@ -121,13 +121,14 @@ import { WeixinDeliveryAdapter } from "./chat-apps/weixin/delivery-adapter.ts";
 import { authorizationIncident, WeixinChatAdapter } from "./chat-apps/weixin/chat-adapter.ts";
 import { WeixinIncidentRouter } from "./chat-apps/weixin/incident-router.ts";
 import { EndpointCatalog } from "./endpoints/catalog.ts";
-import { readProjectRules, writeProjectRules } from "./sessions/project-rules.ts";
+import { readEndpointProjectRules, writeProjectRules } from "./sessions/project-rules.ts";
 import { ProviderRegistry } from "./endpoints/provider-registry.ts";
 import { CursorRuntime } from "./endpoints/cursor-runtime.ts";
 import { BOT_SECRET_ENV_NAMES } from "./config-source.ts";
 import { PiRuntime } from "./endpoints/pi-runtime.ts";
 import { piAgentDir } from "./pi/session-file.ts";
 import type { CursorSessionEvent } from "./cursor-host/session.ts";
+import { cursorSdkChoice, describeCursorSdk } from "./cursor-host/sdk-location.ts";
 import { PluginProcess } from "./plugins/process-host.ts";
 import { EndpointBindingStore } from "./endpoints/binding-store.ts";
 import { EndpointManager, type EndpointLifecycleObservation, type EndpointLifecycleOutcome, type EndpointRecoveryPause } from "./endpoints/manager.ts";
@@ -186,19 +187,6 @@ const webuiStaticRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../ass
 // over ssh.
 const cursorHostAsset = resolve(dirname(fileURLToPath(import.meta.url)), "../assets/qiyan-cursor-host.mjs");
 
-// Where the plugin finds @cursor/sdk. The bundle lives outside any node_modules tree, so a bare
-// specifier cannot resolve there and NODE_PATH does not apply to ESM — the path is resolved here
-// and passed down, exactly as the ssh helper does for the Claude SDK.
-function cursorSdkPath(env: NodeJS.ProcessEnv): string {
-  const explicit = env.CURSOR_SDK_PATH;
-  if (explicit) return explicit;
-  // The bare specifier, which resolves ONLY when QiYan runs from source with the SDK installed
-  // in this tree — it cannot reach a global install from the bundle, for the reason above. It is
-  // tried anyway because running from source is how this is developed; from the bundle it fails
-  // closed inside the plugin with a message naming CURSOR_SDK_PATH.
-  return "@cursor/sdk";
-}
-
 // What the Cursor plugin inherits. An allowlist rather than a few hard-coded keys, because the
 // absences that hurt are the ones that turn a configured machine into a confusing failure:
 // without the proxy and CA variables, a corporate network produces hangs and
@@ -219,6 +207,8 @@ const CURSOR_PLUGIN_ENV_PASSTHROUGH = [
   // If the credential is stored under XDG rather than directly beneath HOME, HOME alone does not
   // find it and the failure reads as "not logged in" when the login exists.
   "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+  // The wrapper's own CLI reads this, so the host has to as well.
+  "CURSOR_SDK_SUBAGENTS_CONFIG",
 ] as const;
 
 // QiYan's extension for Pi, loaded into every worker's pi with `-e`. Local, like the Cursor host.
@@ -238,7 +228,7 @@ export function piWorkerEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   return passed;
 }
 
-function cursorPluginEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+export function cursorPluginEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const passed: Record<string, string> = {};
   for (const name of CURSOR_PLUGIN_ENV_PASSTHROUGH) {
     const value = env[name];
@@ -3387,6 +3377,7 @@ export async function buildProductionApp(
           dataDir: config.dataDir,
           registryPath: config.sessionRegistryPath,
           policyTemplatePath: join(assistantAssetRoot, "AGENTS.md"),
+          skillsTemplateDir: join(assistantAssetRoot, "skills"),
           userHome: config.userHome,
           qiyanHome: config.qiyanHome,
         });
@@ -4025,13 +4016,21 @@ export async function buildProductionApp(
         // lines (it prints whole error objects), each of which would otherwise be its own
         // `reason=unknown` event; the journal only needs to know the file has something new.
         let cursorStderrReportedAt = Number.NEGATIVE_INFINITY;
+        const cursorSdk = cursorSdkChoice(process.env);
+        if (localCursorDef) {
+          cursorHostLog?.write(describeCursorSdk(cursorSdk));
+          reportOperationalSafely(report, {
+            level: cursorSdk.ignoredWrapper === undefined ? "info" : "warn", code: "cursor_sdk_selected", component: "cursor_host",
+            reason: cursorSdk.ignoredWrapper === undefined ? cursorSdk.source : "wrapper_overridden",
+          });
+        }
         cursorEndpoint = localCursorDef === undefined ? undefined : new CursorRuntime({
           id: localCursorDef.id,
           model: localCursorDef.model!,
           createPlugin: (handlers) => new PluginProcess({
             id: "cursor",
             command: process.execPath,
-            args: [cursorHostAsset, "--sdk", cursorSdkPath(process.env), "--self", cursorHostAsset],
+            args: [cursorHostAsset, "--sdk", cursorSdk.path, "--self", cursorHostAsset],
             // The plugin inherits an explicit allowlist, not this process's whole environment.
             env: cursorPluginEnv(process.env),
             // Frames are forwarded, not vetted: `CursorRuntime.project` owns the event type and
@@ -5028,12 +5027,9 @@ export async function buildProductionApp(
           // The owner's standing rules, copied into the new project before the worker ever opens it.
           // Read FIRST, before the project directory exists: an unreadable `rules_file` then fails
           // creation with nothing to clean up, and the retry reads the same way instead of finding
-          // the directory already there and skipping the copy. Only Cursor endpoints can carry
-          // `rules_file`; the catalog enforces it.
+          // the directory already there and skipping the copy. Only Cursor endpoints copy one.
           const endpointDefinition = endpointCatalog.definitions().find((definition) => definition.id === endpointId);
-          const projectRules = endpointDefinition?.rulesFile === undefined
-            ? undefined
-            : await readProjectRules({ rulesFile: endpointDefinition.rulesFile, transport: endpointDefinition.transport, userHome: config.userHome });
+          const projectRules = await readEndpointProjectRules(endpointDefinition, config.userHome);
           const project = await workspaceRouter.prepareCreate(endpointId, args.nickname, args.project_dir, lease);
           // Into every project, the owner's own checkouts included: the copy lands in
           // `.cursor/rules/`, which is additive, so a project keeps its own `AGENTS.md` and its own

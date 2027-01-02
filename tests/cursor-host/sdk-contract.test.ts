@@ -38,13 +38,15 @@ import { contextParameter, defaultSelection, effortParameter } from "../../src/c
 async function declarations(): Promise<{ dir: string } | undefined> {
   const entry = process.env.CURSOR_SDK_PATH;
   if (!entry || !entry.includes("/")) return undefined;
-  const dir = dirname(entry);
-  try {
-    await readFile(join(dir, "agent.d.ts"), "utf8");
-    return { dir };
-  } catch {
-    return undefined;
+  // The stock SDK's own entry, or the cursor-sdk-subagents wrapper and the SDK it depends on.
+  for (const dir of [dirname(entry), join(dirname(entry), "..", "node_modules", "@cursor", "sdk", "dist", "esm"),
+    join(dirname(entry), "..", "..", "@cursor", "sdk", "dist", "esm")]) {
+    try {
+      await readFile(join(dir, "agent.d.ts"), "utf8");
+      return { dir };
+    } catch { /* try the next layout */ }
   }
+  return undefined;
 }
 
 const sdk = await declarations();

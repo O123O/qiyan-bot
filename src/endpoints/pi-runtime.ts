@@ -10,6 +10,7 @@ import {
   readSessionEntries, requestItemId, saysSomething, sessionDir, terminalOf, TURN_MARKER, traceOf, turnsOf,
   type PiEntry, type PiGoal, type PiHistoryTurn, type PiMessage, type PiSessionSummary, visibleCustomText,
 } from "../pi/session-file.ts";
+import { assertPiRulesReadable } from "../sessions/project-rules.ts";
 import { carriesFinalAnswer, failureItemId, failureText, type TurnTerminal } from "./turn-terminal.ts";
 import type { EndpointLossKind, ManagedAppServerEndpoint } from "./types.ts";
 
@@ -837,6 +838,7 @@ export class PiRuntime implements ManagedAppServerEndpoint {
   }
 
   private async startProcess(threadId: string, state: ThreadState): Promise<PiProcessLike> {
+    if (this.options.rulesFile) await assertPiRulesReadable(this.options.rulesFile);
     const args = [
       "--approve",
       "--session-dir", sessionDir(this.options.agentDir, state.cwd),

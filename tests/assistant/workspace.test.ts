@@ -227,3 +227,70 @@ test("reports an unusable workdir without exposing the raw filesystem failure", 
   assert.equal(formatStartupError(failure), `CONFIGURATION_ERROR: cannot prepare assistant workdir ${join(blockingFile, "manager")}`);
   assert.doesNotMatch(formatStartupError(failure), /ENOTDIR|private contents/);
 });
+
+async function fixtureWithSkill(skill: string) {
+  const fixture = await fixtureWithTemplates("policy-v1\n");
+  const skillsTemplateDir = join(dirname(fixture.policyTemplate), "skills");
+  await mkdir(join(skillsTemplateDir, "qiyan-workers"), { recursive: true });
+  const template = join(skillsTemplateDir, "qiyan-workers", "SKILL.md");
+  await writeFile(template, skill);
+  return {
+    ...fixture,
+    template,
+    installed: join(fixture.workdir, ".agents", "skills", "qiyan-workers", "SKILL.md"),
+    options: { ...fixture.options, skillsTemplateDir },
+  };
+}
+
+test("installs built-in skills where Codex discovers them and keeps them current", async () => {
+  const fixture = await fixtureWithSkill("skill-v1\n");
+  const own = join(fixture.workdir, ".agents", "skills", "mine", "SKILL.md");
+  await mkdir(dirname(own), { recursive: true });
+  await writeFile(own, "user skill\n");
+
+  await prepareAssistantWorkspace(fixture.options);
+  assert.equal(await readFile(fixture.installed, "utf8"), "skill-v1\n");
+  assert.equal((await stat(fixture.installed)).mode & 0o777, 0o400);
+
+  await writeFile(fixture.template, "skill-v2\n");
+  await prepareAssistantWorkspace(fixture.options);
+  assert.equal(await readFile(fixture.installed, "utf8"), "skill-v2\n");
+
+  await rm(fixture.installed);
+  await prepareAssistantWorkspace(fixture.options);
+  assert.equal(await readFile(fixture.installed, "utf8"), "skill-v2\n");
+  assert.equal(await readFile(own, "utf8"), "user skill\n");
+});
+
+test("never writes a built-in skill through a symlink", async () => {
+  const fixture = await fixtureWithSkill("skill-v1\n");
+  const outside = join(dirname(fixture.workdir), "outside");
+  await mkdir(outside);
+  await mkdir(fixture.workdir);
+  await symlink(outside, join(fixture.workdir, ".agents"));
+  const prepared = await prepareAssistantWorkspace(fixture.options);
+  await assert.rejects(stat(join(outside, "skills")), { code: "ENOENT" });
+  // Startup goes on, and the guidance the policy relies on is carried in the policy itself.
+  assert.match(prepared.warnings.join("\n"), /\.agents must be a real directory/u);
+  assert.match(await readFile(join(fixture.workdir, "AGENTS.md"), "utf8"), /^policy-v1\n[\s\S]*skill-v1\n/u);
+
+  await rm(join(fixture.workdir, ".agents"));
+  assert.deepEqual((await prepareAssistantWorkspace(fixture.options)).warnings, []);
+  assert.equal(await readFile(join(fixture.workdir, "AGENTS.md"), "utf8"), "policy-v1\n");
+});
+
+test("restores a built-in skill that can no longer be read", { skip: process.getuid?.() === 0 }, async () => {
+  const fixture = await fixtureWithSkill("skill-v1\n");
+  await prepareAssistantWorkspace(fixture.options);
+  await chmod(fixture.installed, 0o000);
+  await prepareAssistantWorkspace(fixture.options);
+  assert.equal(await readFile(fixture.installed, "utf8"), "skill-v1\n");
+});
+
+test("writes no built-in skill into a workdir whose policy is refused", async () => {
+  const fixture = await fixtureWithSkill("skill-v1\n");
+  await mkdir(fixture.workdir);
+  await writeFile(join(fixture.workdir, "AGENTS.md"), "someone else's\n");
+  await assert.rejects(prepareAssistantWorkspace(fixture.options), /no bot digest/u);
+  await assert.rejects(stat(join(fixture.workdir, ".agents")), { code: "ENOENT" });
+});
